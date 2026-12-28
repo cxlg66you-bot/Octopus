@@ -81,7 +81,8 @@ public sealed class AwPluginRuntimeHost : IAsyncDisposable, IDisposable
         GitModule? gitModule = null,
         AwPluginTextEditorBridge? textEditorBridge = null,
         Func<bool, string?, Task<string?>>? pathPicker = null,
-        IGitService? gitService = null)
+        IGitService? gitService = null,
+        PluginMcpServer? pluginMcp = null)
     {
         ArgumentNullException.ThrowIfNull(projectContext);
         ArgumentNullException.ThrowIfNull(deferredWorkbench);
@@ -136,6 +137,7 @@ public sealed class AwPluginRuntimeHost : IAsyncDisposable, IDisposable
         Composer = new AwPluginComposerHost(Surfaces, _settings);
         Timeline = new AwPluginTimelineHost(() => Manager, Surfaces, _settings);
         ToolMiddleware = new AwPluginToolMiddlewareHost(_settings);
+        Agents = new AwPluginAgentHost(() => Manager, _settings, ToolMiddleware, projectContext);
         Keybindings = new AwPluginKeybindingsHost(Manager, Context);
         _ownedDisposables.Add(Panels);
         _ownedDisposables.Add(Views);
@@ -165,7 +167,9 @@ public sealed class AwPluginRuntimeHost : IAsyncDisposable, IDisposable
             _stateStore,
             Composer,
             Timeline,
-            ToolMiddleware);
+            ToolMiddleware,
+            Agents,
+            pluginMcp);
         _ownedDisposables.Add(WorkbenchModule);
 
         // Bind the live AwAUI workbench module onto the shared manager's router now that every bridge exists.
@@ -345,6 +349,7 @@ public sealed class AwPluginRuntimeHost : IAsyncDisposable, IDisposable
         Composer = new AwPluginComposerHost(Surfaces, _settings);
         Timeline = new AwPluginTimelineHost(() => managerRef, Surfaces, _settings);
         ToolMiddleware = new AwPluginToolMiddlewareHost(_settings);
+        Agents = new AwPluginAgentHost(() => managerRef, _settings, ToolMiddleware, projectContext);
         Keybindings = new AwPluginKeybindingsHost(Manager, Context);
         _ownedDisposables.Add(Panels);
         _ownedDisposables.Add(Views);
@@ -374,7 +379,9 @@ public sealed class AwPluginRuntimeHost : IAsyncDisposable, IDisposable
             _stateStore,
             Composer,
             Timeline,
-            ToolMiddleware);
+            ToolMiddleware,
+            Agents,
+            options.PluginMcpServer);
         _ownedDisposables.Add(WorkbenchModule);
 
         // Bind the live AwAUI workbench module onto the manager's router now that every bridge exists.
@@ -447,6 +454,8 @@ public sealed class AwPluginRuntimeHost : IAsyncDisposable, IDisposable
     public AwPluginTimelineHost Timeline { get; }
 
     public AwPluginToolMiddlewareHost ToolMiddleware { get; }
+
+    public AwPluginAgentHost Agents { get; }
 
     public AwPluginKeybindingsHost Keybindings { get; }
 
@@ -599,8 +608,21 @@ public sealed class AwPluginRuntimeHost : IAsyncDisposable, IDisposable
         string? languageId = null,
         string? projectId = null,
         bool isReadOnly = false,
-        bool setActive = true) =>
-        TextEditors.RegisterEditor(editorId, filePath, editor, languageId, projectId, isReadOnly, setActive);
+        bool setActive = true,
+        bool isRemote = false,
+        string? remoteHostId = null,
+        string? remotePath = null) =>
+        TextEditors.RegisterEditor(
+            editorId,
+            filePath,
+            editor,
+            languageId,
+            projectId,
+            isReadOnly,
+            setActive,
+            isRemote,
+            remoteHostId,
+            remotePath);
 
     public void UnregisterEditor(string editorId) => TextEditors.UnregisterEditor(editorId);
 
@@ -701,12 +723,19 @@ public sealed class AwPluginRuntimeHost : IAsyncDisposable, IDisposable
             throw PluginApiException.Invalid("Valid startLine/endLine is required.");
         }
 
+        var openBuffer = !string.IsNullOrWhiteSpace(editorId) ? TextEditors.TryReadBuffer(editorId) : null;
+        if (openBuffer is { IsRemote: true }
+            || AwPluginLiveHelpers.Bool(payload, "isRemote") == true
+            || (openBuffer is null && IsUnderActiveRemoteProject(projectContext, rawPath)))
+        {
+            return new JsonObject { ["staged"] = false, ["reason"] = "remoteUnsupported" };
+        }
+
         if (gitService is null)
         {
             return new JsonObject { ["staged"] = false, ["reason"] = "gitUnavailable" };
         }
 
-        var openBuffer = !string.IsNullOrWhiteSpace(editorId) ? TextEditors.TryReadBuffer(editorId) : null;
         if (openBuffer is { IsDirty: true })
         {
             return new JsonObject { ["staged"] = false, ["reason"] = "unsavedChanges" };
@@ -772,6 +801,44 @@ public sealed class AwPluginRuntimeHost : IAsyncDisposable, IDisposable
         return new JsonObject { ["staged"] = true };
     }
 
+    private static bool IsRemoteProject(PluginProjectInfo project) =>
+        !string.IsNullOrWhiteSpace(project.RemoteHost)
+        || !string.IsNullOrWhiteSpace(project.SshHost)
+        || (!string.IsNullOrWhiteSpace(project.LocationKind)
+            && !string.Equals(project.LocationKind, "local", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsUnderActiveRemoteProject(IPluginProjectContext projectContext, string rawPath)
+    {
+        var current = projectContext.Current;
+        if (current is null || !IsRemoteProject(current))
+        {
+            return false;
+        }
+
+        var normalizedPath = rawPath.Replace('\\', '/');
+        static bool MatchesRemoteRoot(string? root, string candidate)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                return false;
+            }
+
+            var normalizedRoot = root.Replace('\\', '/').TrimEnd('/');
+            if (normalizedRoot.Length == 0)
+            {
+                return candidate.StartsWith('/');
+            }
+
+            return string.Equals(candidate, normalizedRoot, StringComparison.Ordinal)
+                || (candidate.Length > normalizedRoot.Length
+                    && candidate.StartsWith(normalizedRoot, StringComparison.Ordinal)
+                    && candidate[normalizedRoot.Length] == '/');
+        }
+
+        return MatchesRemoteRoot(current.Path, normalizedPath)
+            || (current.WorkspacePaths is { } workspaces && workspaces.Any(w => MatchesRemoteRoot(w, normalizedPath)));
+    }
+
     private static bool IsWithinLocalProject(IPluginProjectContext projectContext, string canonicalFilePath)
     {
         var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
@@ -786,18 +853,26 @@ public sealed class AwPluginRuntimeHost : IAsyncDisposable, IDisposable
             return canonicalFilePath.StartsWith(root + Path.DirectorySeparatorChar, comparison);
         }
 
-        if (projectContext.Current is { } current && CheckRoot(current.Path))
+        if (projectContext.Current is { } current && !IsRemoteProject(current))
         {
-            return true;
-        }
+            if (CheckRoot(current.Path))
+            {
+                return true;
+            }
 
-        if (projectContext.Current?.WorkspacePaths is { } currentWorkspaces && currentWorkspaces.Any(CheckRoot))
-        {
-            return true;
+            if (current.WorkspacePaths is { } currentWorkspaces && currentWorkspaces.Any(CheckRoot))
+            {
+                return true;
+            }
         }
 
         foreach (var proj in projectContext.All)
         {
+            if (IsRemoteProject(proj))
+            {
+                continue;
+            }
+
             if (CheckRoot(proj.Path))
             {
                 return true;

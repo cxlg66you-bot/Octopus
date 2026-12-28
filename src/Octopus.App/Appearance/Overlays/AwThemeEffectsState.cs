@@ -1,5 +1,7 @@
 using AwA.Arc;
 using AwAUI;
+using AwAUI.Platform;
+using AwAUI.UI;
 using Octopus.Core.Plugins;
 using Octopus.Plugins.Themes;
 
@@ -29,6 +31,9 @@ public sealed class AwThemeEffectsState
 
     public AwWindowGlassRuntime GlassRuntime => _glassRuntime;
 
+    /// <summary>Corner radius of the composer cards, the same value as <c>--octopus-theme-composer-corner-radius</c>.</summary>
+    public double ComposerCornerRadius { get; private set; } = AwWorkbenchThemeResources.ResolveComposerCornerRadius(null);
+
     public bool IsDark => ArcThemeManager.Current.Appearance == ArcAppearance.Dark;
 
     public bool IsWindowActive => _glassRuntime.WindowActive;
@@ -38,7 +43,27 @@ public sealed class AwThemeEffectsState
     public bool IsReduceTransparencyEnabled => _glassRuntime.ReduceTransparency;
 
     public bool IsReduceMotionEnabled =>
-        _glassRuntime.ReduceMotion || ArcThemeManager.MotionLevel == ArcMotionLevel.Reduced;
+        _glassRuntime.ReduceMotion || ArcThemeManager.MotionLevel is ArcMotionLevel.Reduced or ArcMotionLevel.Off;
+
+    /// <summary>
+    /// Returns true when reduced motion is enabled via the theme/effects state or the mounted host's OS preference
+    /// (for example Windows <c>SPI_GETCLIENTAREAANIMATION</c> surfaced through <see cref="IReducedMotionPreference"/>).
+    /// </summary>
+    public static bool IsReduceMotionActive(UIRoot? root)
+    {
+        if (Current.IsReduceMotionEnabled)
+        {
+            return true;
+        }
+
+        if (root?.Host?.Window.GetFeature<IReducedMotionPreference>()?.PrefersReducedMotion == true)
+        {
+            return true;
+        }
+
+        return root?.Pipeline is RenderPipeline pipeline
+            && pipeline.StyleEngine.Environment.Media.PrefersReducedMotion;
+    }
 
     public event EventHandler? EffectsChanged;
 
@@ -48,6 +73,7 @@ public sealed class AwThemeEffectsState
     {
         _effects = theme?.Effects;
         _accentHex = theme?.Accent;
+        ComposerCornerRadius = AwWorkbenchThemeResources.ResolveComposerCornerRadius(theme?.Chrome);
         if (glassRuntime is { } runtime)
         {
             _glassRuntime = runtime;

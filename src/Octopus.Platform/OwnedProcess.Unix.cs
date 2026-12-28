@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -18,6 +19,7 @@ public sealed partial class OwnedProcess
         private const int EPERM = 1;
         private const int ESrch = 3;
         private const int EChild = 10;
+        private static int EAgain => OperatingSystem.IsMacOS() ? 35 : 11;
         private const int SigTerm = 15;
         private const int SigKill = 9;
         private const int SigPipe = 13;
@@ -243,7 +245,7 @@ public sealed partial class OwnedProcess
                 var spawnResult = PosixSpawn(ref pid, executablePath.Pointer, actions.Pointer, attributes.Pointer, argv.Pointer, envp.Pointer);
                 if (spawnResult != 0)
                 {
-                    throw new System.ComponentModel.Win32Exception(spawnResult, $"posix_spawn failed for '{executable}'.");
+                    throw new System.ComponentModel.Win32Exception(spawnResult, FormatPosixSpawnFailure(executable, spawnResult));
                 }
                 stdinRead.Dispose();
                 stdoutWrite.Dispose();
@@ -251,9 +253,9 @@ public sealed partial class OwnedProcess
 
                 try
                 {
-                    stdin = CreatePipeStream(stdinWrite, FileAccess.Write);
-                    stdout = CreatePipeStream(stdoutRead, FileAccess.Read);
-                    stderr = CreatePipeStream(stderrRead, FileAccess.Read);
+                    stdin = CreatePipeStream(stdinWrite, PipeDirection.Out);
+                    stdout = CreatePipeStream(stdoutRead, PipeDirection.In);
+                    stderr = CreatePipeStream(stderrRead, PipeDirection.In);
                     var backend = new UnixOwnedProcessBackend(pid, stdin, stdout, stderr);
                     backend.StartWaiter();
                     return backend;
@@ -539,12 +541,14 @@ public sealed partial class OwnedProcess
             return [.. result];
         }
 
-        private static Stream CreatePipeStream(UnixFd fd, FileAccess access)
+        // Not a FileStream: on Unix its ReadAsync parks a thread pool thread in read() until the child writes, so two
+        // idle pipes per agent used up the pool and stalled every timer in the app. Pipe streams wait on kqueue/epoll.
+        private static AnonymousPipeClientStream CreatePipeStream(UnixFd fd, PipeDirection direction)
         {
-            var handle = new SafeFileHandle(fd.Fd, ownsHandle: true);
+            var handle = new SafePipeHandle(fd.Fd, ownsHandle: true);
             try
             {
-                var stream = new FileStream(handle, access, bufferSize: 4096, isAsync: true);
+                var stream = new AnonymousPipeClientStream(direction, handle);
                 fd.ReleaseOwnership();
                 return stream;
             }
@@ -560,8 +564,20 @@ public sealed partial class OwnedProcess
         {
             if (result != 0)
             {
-                throw new System.ComponentModel.Win32Exception(result, $"posix_spawn failed to {operation}.");
+                var reason = Marshal.GetPInvokeErrorMessage(result);
+                throw new System.ComponentModel.Win32Exception(result, $"posix_spawn failed to {operation}: {reason} (errno {result}).");
             }
+        }
+
+        private static string FormatPosixSpawnFailure(string executable, int error)
+        {
+            var reason = Marshal.GetPInvokeErrorMessage(error);
+            if (error == EAgain)
+            {
+                return $"posix_spawn failed for '{executable}': {reason} (errno {error}; process or thread limit reached).";
+            }
+
+            return $"posix_spawn failed for '{executable}': {reason} (errno {error}).";
         }
 
         private static bool IsSafeUnixProcessGroup(int processGroupId)

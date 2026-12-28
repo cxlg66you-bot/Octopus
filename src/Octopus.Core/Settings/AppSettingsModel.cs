@@ -1,4 +1,6 @@
+using System.Text.Json.Serialization;
 using Octopus.Core.Agents;
+using Octopus.Core.Fleet;
 using Octopus.Core.Mcp;
 using Octopus.Core.Usage;
 
@@ -30,6 +32,8 @@ public sealed class AppSettingsModel
     /// <summary>Progress of the first-run setup guide (welcome → layout → project → agent → backend → first session).</summary>
     public OnboardingSettings Onboarding { get; set; } = new();
     public UsageBudgetSettings UsageBudget { get; set; } = new();
+    /// <summary>Layout, looks and zones of the fleet workbench.</summary>
+    public FleetSettings Fleet { get; set; } = new();
     /// <summary>Preferred provider and model for in-editor Cmd/Ctrl+K inline AI edit and ask (Issue #73).</summary>
     public InlineAiSettings InlineAi { get; set; } = new();
     /// <summary>Custom keyboard shortcut overrides keyed by <c>AppCommand</c> name (empty string clears/disables the shortcut).</summary>
@@ -373,6 +377,8 @@ public sealed class UpdateSettings
     public bool AllowRemoteUpdate { get; set; }
     /// <summary>Allow a remote update command with action=install to automatically restart Octopus once downloaded. Disabled by default.</summary>
     public bool AllowRemoteRestart { get; set; }
+    /// <summary>Automatically upgrade an installed official Octopus CLI to match the desktop channel after the desktop client updates (#491).</summary>
+    public bool AutoUpdateCliWithApp { get; set; } = true;
 }
 
 /// <summary>The layout style (density) of the desktop interface.</summary>
@@ -491,11 +497,16 @@ public sealed class SidebarSettings
     public bool IsPluginMarketplacePinned { get; set; }
     /// <summary>Saved sidebar status filter per project id; entries with <see cref="SessionStatusFilter.All"/> are omitted.</summary>
     public Dictionary<string, SessionStatusFilter> ProjectStatusFilters { get; set; } = [];
+    /// <summary>Projects the user opened (true) or folded (false) in the inset sidebar, by id. Others are open while they are current.</summary>
+    public Dictionary<string, bool> ProjectFolding { get; set; } = [];
 }
 
 /// <summary>Well-known built-in workbench layout preset ids.</summary>
 public static class WorkbenchLayoutPresets
 {
+    /// <summary>One sidebar with projects as collapsible groups, and the workspace as a bordered card inset in the window (default).</summary>
+    public const string Inset = "inset";
+    /// <summary>The project icon rail with the session panel next to it.</summary>
     public const string Classic = "classic";
     public const string Codex = "codex";
     public const string Focus = "focus";
@@ -505,6 +516,7 @@ public static class WorkbenchLayoutPresets
 /// <summary>Well-known primary sidebar rendering modes (<c>plugin:&lt;layoutId&gt;</c> delegates to a plugin).</summary>
 public static class SidebarLayoutModes
 {
+    public const string Inset = "inset";
     public const string Classic = "classic";
     public const string CodexTree = "codex-tree";
     public const string PluginPrefix = "plugin:";
@@ -526,17 +538,22 @@ public static class SidebarLayoutModes
 /// <summary>Slot-based workbench layout, sidebar sections, custom project menus, and status bar preferences.</summary>
 public sealed class WorkbenchLayoutSettings
 {
-    public string Preset { get; set; } = WorkbenchLayoutPresets.Classic;
-    /// <summary>Whether the 54 px leftmost activity rail is shown (false enters single-column Codex-style mode).</summary>
-    public bool ShowActivityBar { get; set; } = true;
+    public string Preset { get; set; } = WorkbenchLayoutPresets.Inset;
+    /// <summary>Whether the 54 px leftmost activity rail is shown (false leaves a single sidebar column).</summary>
+    public bool ShowActivityBar { get; set; }
     /// <summary>Whether the primary sidebar (session list or a plugin sidebar layout) is shown next to the activity rail.</summary>
     public bool ShowPrimarySidebar { get; set; } = true;
-    /// <summary>Primary sidebar mode: <c>classic</c>, <c>codex-tree</c>, or <c>plugin:&lt;layoutId&gt;</c>.</summary>
-    public string SidebarMode { get; set; } = SidebarLayoutModes.Classic;
+    /// <summary>Primary sidebar mode: <c>inset</c>, <c>classic</c>, <c>codex-tree</c>, or <c>plugin:&lt;layoutId&gt;</c>.</summary>
+    public string SidebarMode { get; set; } = SidebarLayoutModes.Inset;
     /// <summary>Whether the optional bottom status bar is visible (hidden by default in favor of the minimal composer footer).</summary>
     public bool ShowStatusBar { get; set; }
     /// <summary>Marks whether legacy default <c>ShowStatusBar = true</c> settings have been migrated to the new hidden default.</summary>
     public bool StatusBarDefaultMigrated { get; set; }
+    /// <summary>Marks whether the former default layout (<c>classic</c>) has been moved to <c>inset</c> once; a later choice of classic is kept.</summary>
+    public bool InsetLayoutMigrated { get; set; }
+    /// <summary>Whether the window uses the inset card look, which follows the sidebar mode.</summary>
+    [JsonIgnore]
+    public bool IsInset => string.Equals(SidebarMode, SidebarLayoutModes.Inset, StringComparison.OrdinalIgnoreCase);
     /// <summary>Ordered sidebar section ids (built-in: <c>projects</c>, <c>recent</c>, <c>bots</c>, plus plugin section ids).</summary>
     public List<string> SidebarSectionOrder { get; set; } = [];
     /// <summary>Sidebar section ids hidden by the user.</summary>
@@ -593,7 +610,9 @@ public sealed class TerminalSettings
             : Math.Round(Math.Clamp(value, MinLineHeight, MaxLineHeight), 2);
     /// <summary>Absolute path of the shell; null detects the user's shell.</summary>
     public string? Shell { get; set; }
-    /// <summary>Default idle timeout in days before background ACP agent child processes are suspended (#431).</summary>
+    /// <summary>Default idle timeout in minutes before background ACP agent child processes are suspended.</summary>
+    public const int DefaultIdleDisconnectMinutes = 60;
+    /// <summary>Default of the day-based setting that <see cref="IdleDisconnectAgentsMinutes"/> replaced (#431).</summary>
     public const int DefaultIdleDisconnectDays = 7;
     public const int MinIdleDisconnectDays = 0;
     public const int MaxIdleDisconnectDays = 365;
@@ -606,11 +625,32 @@ public sealed class TerminalSettings
     public bool AutoResumeInterruptedTurns { get; set; } = true;
     /// <summary>Automatically disconnect idle background ACP sessions to release child processes without deleting history (#431).</summary>
     public bool AutoDisconnectIdleAgents { get; set; } = true;
-    /// <summary>Idle duration in days before auto-disconnecting an inactive ACP session (0 = never, 1..365, default 7) (#431).</summary>
+    /// <summary>Day-based idle timeout written by older versions; only read while <see cref="IdleDisconnectAgentsMinutes"/> is null (#431).</summary>
     public int IdleDisconnectAgentsDays { get; set; } = DefaultIdleDisconnectDays;
+    /// <summary>Idle duration in minutes before auto-disconnecting an inactive ACP session (0 = never); null until the user picks one.</summary>
+    public int? IdleDisconnectAgentsMinutes { get; set; }
 
     public static int NormalizeIdleDisconnectDays(int days) =>
         days <= 0 ? 0 : Math.Clamp(days, 1, MaxIdleDisconnectDays);
+
+    public static int NormalizeIdleDisconnectMinutes(int minutes) =>
+        Math.Clamp(minutes, 0, MaxIdleDisconnectDays * 24 * 60);
+
+    /// <summary>
+    /// Idle timeout in minutes (0 = never). Older versions always saved the day value, so their default of 7 days cannot
+    /// be told apart from a choice and moves to the new default; any other day value was chosen and is kept.
+    /// </summary>
+    public int EffectiveIdleDisconnectMinutes()
+    {
+        if (IdleDisconnectAgentsMinutes is { } minutes)
+        {
+            return NormalizeIdleDisconnectMinutes(minutes);
+        }
+
+        return IdleDisconnectAgentsDays == DefaultIdleDisconnectDays
+            ? DefaultIdleDisconnectMinutes
+            : NormalizeIdleDisconnectDays(IdleDisconnectAgentsDays) * 24 * 60;
+    }
 
     public TimeSpan? EffectiveAgentIdleDisconnectTimeout()
     {
@@ -619,8 +659,8 @@ public sealed class TerminalSettings
             return null;
         }
 
-        var normalized = NormalizeIdleDisconnectDays(IdleDisconnectAgentsDays);
-        return normalized <= 0 ? null : TimeSpan.FromDays(normalized);
+        var minutes = EffectiveIdleDisconnectMinutes();
+        return minutes <= 0 ? null : TimeSpan.FromMinutes(minutes);
     }
     /// <summary>Ask before pasting text with several lines into a program that does not use bracketed paste.</summary>
     public bool ConfirmMultilinePaste { get; set; } = true;
@@ -670,7 +710,7 @@ public sealed class AgentSettings
 {
     public string? DefaultAgentId { get; set; }
     /// <summary>Global default surface for ACP-capable agents (<see cref="AgentSurface.Gui"/> or <see cref="AgentSurface.Terminal"/>). Non-ACP agents always use Terminal.</summary>
-    public AgentSurface DefaultSurface { get; set; } = AgentSurface.Terminal;
+    public AgentSurface DefaultSurface { get; set; } = AgentSurface.Gui;
     /// <summary>How ACP adapters (e.g. Claude/Codex official adapters) are resolved when not installed natively.</summary>
     public AcpAdapterPolicy AcpAdapterPolicy { get; set; } = AcpAdapterPolicy.UseLocalRunners;
     /// <summary>Advertises <c>elicitation.form</c> to ACP agents whose dialect supports structured form questions.</summary>
@@ -700,14 +740,44 @@ public sealed class AgentSettings
     /// one (<c>HTTP_PROXY</c>, <c>HTTPS_PROXY</c> or <c>ALL_PROXY</c>). Off: they start with the environment as it is.
     /// </summary>
     public bool UseSystemProxy { get; set; } = true;
+    /// <summary>Hours between checks for newer agent versions; 0 checks only when the user asks.</summary>
+    public int UpdateCheckHours { get; set; } = 1;
+    /// <summary>The update policy of every agent that has none of its own.</summary>
+    public AgentUpdatePolicy DefaultUpdatePolicy { get; set; } = AgentUpdatePolicy.Notify;
+    /// <summary>An automatic update waits until no session of that agent is open.</summary>
+    public bool DeferUpdatesWhileRunning { get; set; } = true;
+    /// <summary>The npm registry for installs Octopus starts; null follows the user's own npm configuration.</summary>
+    public string? NpmRegistry { get; set; }
     public Dictionary<string, AgentProfile> Profiles { get; set; } = [];
+
+    /// <summary>Agent ids in the order the user dragged them in the agents settings list; agents not named here follow in catalog order.</summary>
+    public List<string> ListOrder { get; set; } = [];
+
+    /// <summary>
+    /// Favorite (pinned) models in the engine picker, keyed by <see cref="PinnedModelKey"/> so the same model id
+    /// offered by two agents does not collide. Persisted so favorites survive picker rebuilds and app restarts.
+    /// </summary>
+    public List<string> PinnedModels { get; set; } = [];
 
     /// <summary>The last expanded/collapsed choice for each agent on the settings page.</summary>
     public Dictionary<string, bool> ExpansionStates { get; set; } = [];
 
+    /// <summary>Stable key of one favorite model within an agent.</summary>
+    public static string PinnedModelKey(string engineId, string modelId) =>
+        $"{engineId.Trim().ToLowerInvariant()}\u001f{modelId}";
+
+    /// <summary>True when the model is pinned in the engine picker.</summary>
+    public bool IsModelPinned(string engineId, string modelId) =>
+        !string.IsNullOrWhiteSpace(engineId)
+        && !string.IsNullOrWhiteSpace(modelId)
+        && PinnedModels.Contains(PinnedModelKey(engineId, modelId), StringComparer.Ordinal);
+
     /// <summary>The profile of an agent; a new, unsaved one when the user has not configured it.</summary>
     public AgentProfile ProfileOf(string agentId) =>
         Profiles.TryGetValue(agentId, out var profile) ? profile : new AgentProfile();
+
+    /// <summary>The update policy that applies to <paramref name="agentId"/>.</summary>
+    public AgentUpdatePolicy UpdatePolicyOf(string agentId) => ProfileOf(agentId).UpdatePolicy ?? DefaultUpdatePolicy;
 
     /// <summary>
     /// Resolves whether native prompt suggestions are enabled for <paramref name="agentId"/>.

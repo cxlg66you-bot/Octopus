@@ -238,6 +238,11 @@ public sealed class BotService : IBotService
             LastActivityAt = now,
         };
 
+        var backendRef = !string.IsNullOrWhiteSpace(request.BackendRef)
+            ? request.BackendRef.Trim()
+            : NormalizeProviderBackendRef(request.ProviderId);
+        var permissionMode = NormalizePermissionMode(request.PermissionMode) ?? "same_as_chat";
+
         var bot = new BotDefinition
         {
             Id = botId,
@@ -245,7 +250,7 @@ public sealed class BotService : IBotService
             Slug = JsonBotStore.SanitizeSlug(null, name),
             AgentId = agentId,
             Model = string.IsNullOrWhiteSpace(request.Model) ? null : request.Model.Trim(),
-            BackendRef = string.IsNullOrWhiteSpace(request.BackendRef) ? null : request.BackendRef.Trim(),
+            BackendRef = backendRef,
             HostDeviceKey = string.IsNullOrWhiteSpace(request.HostDeviceKey) ? "local" : request.HostDeviceKey.Trim(),
             WorkingDirectory = NormalizeWorkingDirectory(request.WorkingDirectory),
             Group = NormalizeGroup(request.Group),
@@ -253,6 +258,9 @@ public sealed class BotService : IBotService
             Image = string.IsNullOrWhiteSpace(request.Image) ? null : request.Image.Trim(),
             TemplateId = request.TemplateId,
             Soul = string.IsNullOrWhiteSpace(request.Soul) ? null : request.Soul.Trim(),
+            PermissionMode = permissionMode,
+            CreatedByBotId = string.IsNullOrWhiteSpace(request.CreatedByBotId) ? null : request.CreatedByBotId.Trim(),
+            CreationDepth = Math.Max(0, request.CreationDepth),
             IsPaused = false,
             IsExpanded = true,
             LookAroundEnabled = request.LookAroundEnabled,
@@ -528,6 +536,7 @@ public sealed class BotService : IBotService
             if (backing.ActiveItemId == replacedHomeId) backing.ActiveItemId = updated.HomeChatId;
         }
         SyncBackingItemModels(updated);
+        SyncBackingItemPermissions(updated);
         SyncBackingItemWorkingDirectories(updated);
         Home.SyncManagedFiles(updated);
         Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Bots, updated));
@@ -1233,6 +1242,74 @@ public sealed class BotService : IBotService
         {
             SyncBackingItemLaunch(updatedBot, updatedChat, item);
         }
+        return true;
+    }
+
+    public bool SetChatDelegationOrigin(string botId, string chatId, string fromBotId, string fromBotName, string? fromChatId)
+    {
+        if (string.IsNullOrWhiteSpace(botId) || string.IsNullOrWhiteSpace(chatId)) return false;
+        EnsureLoaded();
+
+        var found = false;
+        var now = DateTimeOffset.UtcNow;
+        var normalizedFromBotId = string.IsNullOrWhiteSpace(fromBotId) ? null : fromBotId.Trim();
+        var normalizedFromBotName = string.IsNullOrWhiteSpace(fromBotName) ? null : fromBotName.Trim();
+        var normalizedFromChatId = string.IsNullOrWhiteSpace(fromChatId) ? null : fromChatId.Trim();
+
+        _store.TryUpdate(d =>
+        {
+            if (d.Bots.FirstOrDefault(b => b.Id == botId)?.Chats.FirstOrDefault(c => c.Id == chatId) is not { } target)
+            {
+                return false;
+            }
+            found = true;
+            if (!target.IsOpen)
+            {
+                target.IsOpen = true;
+            }
+            if (target.Status == BotChatStatus.Closed)
+            {
+                target.Status = BotChatStatus.Idle;
+            }
+            if (target.ClosedAt is not null)
+            {
+                target.ClosedAt = null;
+            }
+            if (!string.Equals(target.DelegatedFromBotId, normalizedFromBotId, StringComparison.Ordinal))
+            {
+                target.DelegatedFromBotId = normalizedFromBotId;
+            }
+            if (!string.Equals(target.DelegatedFromBotName, normalizedFromBotName, StringComparison.Ordinal))
+            {
+                target.DelegatedFromBotName = normalizedFromBotName;
+            }
+            if (!string.Equals(target.DelegatedFromChatId, normalizedFromChatId, StringComparison.Ordinal))
+            {
+                target.DelegatedFromChatId = normalizedFromChatId;
+            }
+            target.LastActivityAt = now;
+            return true;
+        });
+
+        if (!found) return false;
+        var updatedBot = FindBot(botId);
+        var updatedChat = updatedBot?.Chats.FirstOrDefault(c => c.Id == chatId);
+        if (updatedBot is null || updatedChat is null) return false;
+
+        // Always keep the cross-bot working session hosted inside the target bot's own backing project.
+        var backing = EnsureBackingProject(updatedBot);
+        var backingItem = backing.Items.FirstOrDefault(i => i.Id == chatId);
+        if (backingItem is null)
+        {
+            backingItem = ToProjectItem(updatedBot, updatedChat);
+            backing.Items.Add(backingItem);
+        }
+        else
+        {
+            backingItem.WorkingDirectory = EffectiveWorkingDirectory(updatedBot, updatedChat);
+        }
+
+        Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Chats, updatedBot, updatedChat, backingItem));
         return true;
     }
 
@@ -2602,7 +2679,9 @@ public sealed class BotService : IBotService
         var effectiveModel = ResolveEffectiveModel(bot, chat, agentId);
         var effectivePermission = !string.IsNullOrWhiteSpace(chat.Permission)
             ? chat.Permission.Trim()
-            : BotGroupPermissionModes.ToAgentPermissionMode(bot.PermissionMode);
+            : string.Equals(bot.PermissionMode, PermissionModes.DontAsk, StringComparison.OrdinalIgnoreCase)
+                ? PermissionModes.DontAsk
+                : BotGroupPermissionModes.ToAgentPermissionMode(bot.PermissionMode);
         var sessionId = string.IsNullOrWhiteSpace(chat.SessionId) ? null : chat.SessionId;
         var effort = string.IsNullOrWhiteSpace(chat.Effort) ? null : chat.Effort.Trim();
         var accountId = string.IsNullOrWhiteSpace(chat.AccountId) ? null : chat.AccountId.Trim();
@@ -2663,6 +2742,33 @@ public sealed class BotService : IBotService
     private static string? NormalizeGroup(string? group) =>
         string.IsNullOrWhiteSpace(group) ? null : group.Trim();
 
+    private static string? NormalizeProviderBackendRef(string? providerId)
+    {
+        if (string.IsNullOrWhiteSpace(providerId)) return null;
+        var trimmed = providerId.Trim();
+        if (AgentBackendRefs.IsPool(trimmed)) return AgentBackendRefs.PoolBackendRef;
+        return trimmed.StartsWith(AgentBackendRefs.ProviderPrefix, StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith(AgentBackendRefs.AccountPrefix, StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith(AgentBackendRefs.TunnelPrefix, StringComparison.OrdinalIgnoreCase)
+            ? trimmed
+            : AgentBackendRefs.Provider(trimmed);
+    }
+
+    internal static string? NormalizePermissionMode(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "same_as_chat" or "follow_bot" or "inherit" => "same_as_chat",
+            "default" or "ask" => BotGroupPermissionModes.Ask,
+            "acceptedits" or "accept_edits" => BotGroupPermissionModes.AcceptEdits,
+            "plan" or "read_only" or "readonly" => BotGroupPermissionModes.ReadOnly,
+            "auto" or "auto_approve" or "autoapprove" or "full" or "full_access" or "fullaccess" or "bypass" => BotGroupPermissionModes.Auto,
+            "dontask" or "dont_ask" => PermissionModes.DontAsk,
+            _ => null,
+        };
+    }
+
     private void SyncBackingItemWorkingDirectories(BotDefinition bot)
     {
         if (_backingProjects.TryGetValue(bot.Id, out var backing))
@@ -2709,6 +2815,47 @@ public sealed class BotService : IBotService
             return bot.BackendRef.Trim();
         }
         return null;
+    }
+
+    private void SyncBackingItemPermissions(BotDefinition bot)
+    {
+        if (_backingProjects.TryGetValue(bot.Id, out var backing))
+        {
+            foreach (var item in backing.Items)
+            {
+                if (item.Kind != ProjectItemKind.Agent) continue;
+                SyncItemPermission(bot, item);
+            }
+        }
+        foreach (var chat in bot.Chats)
+        {
+            if (_groupMemberItems.TryGetValue(chat.Id, out var groupItem))
+            {
+                SyncItemPermission(bot, groupItem, chat);
+            }
+        }
+    }
+
+    private static void SyncItemPermission(BotDefinition bot, ProjectItem item, BotChat? knownChat = null)
+    {
+        var chat = knownChat ?? bot.Chats.FirstOrDefault(c => c.Id == item.Id);
+        if (chat is null || !string.IsNullOrWhiteSpace(chat.Permission))
+        {
+            return;
+        }
+
+        var effectivePermission = string.Equals(bot.PermissionMode, PermissionModes.DontAsk, StringComparison.OrdinalIgnoreCase)
+            ? PermissionModes.DontAsk
+            : BotGroupPermissionModes.ToAgentPermissionMode(bot.PermissionMode);
+        if (effectivePermission is not null)
+        {
+            item.Launch ??= new AgentLaunchOptions();
+            item.Launch.Permission = effectivePermission;
+        }
+        else
+        {
+            item.Launch?.Permission = null;
+        }
     }
 
     private void SyncBackingItemModels(BotDefinition bot)

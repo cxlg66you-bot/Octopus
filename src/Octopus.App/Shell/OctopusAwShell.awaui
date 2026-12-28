@@ -22,6 +22,7 @@
 @using Octopus.App.Onboarding
 @using Octopus.App.Plugins
 @using Octopus.App.Plugins.Live
+@using Octopus.App.Fleet
 @using Octopus.App.Plugins.Marketplace
 @using Octopus.App.Prompts
 @using Octopus.App.RunConfigs
@@ -35,18 +36,18 @@
 @using Octopus.App.Localization
 @using Octopus.Core.Projects
 @using Octopus.Core.Settings
+@using Octopus.Core.Usage
 @using Octopus.Git
 @using Octopus.Remote.Client
 @using Octopus.Storage
 
-<div class="octopus-shell octopus-shell-root"
+<div class="@ShellRootClass"
      tabindex="-1"
      data-slot="octopus-shell"
      data-render-version="@RenderVersion"
+     @onpointerdown="HandleShellPointerDown"
      @onkeydown="HandleShellKeyDown">
     <AwThemeAmbientGridOverlay EffectsState="@EffectsState" />
-    <AwThemeSnowOverlay EffectsState="@EffectsState" />
-    <AwThemeMascotOverlay EffectsState="@EffectsState" />
     <AwPluginOverlayLayer IsComposerHost="false" EffectsState="@EffectsState" />
 
     @if (IsSettingsOpen)
@@ -88,8 +89,9 @@
                                     CustomizationService="@settingsRuntime.CustomizationService"
                                     RelayAccess="@settingsRuntime.RelayAccess"
                                     CloudAutoStartService="@settingsRuntime.CloudAutoStartService"
-                                    ProjectRoot="@(settingsRuntime.CurrentProject?.Path)"
+                                    ProjectRoot="@(settingsRuntime.CurrentProject is { } cp && ProjectLocation.IsOnThisComputer(cp) ? cp.Path : null)"
                                     InitialSection="@settingsRuntime.SettingsSection"
+                                    InitialHostId="@settingsRuntime.SettingsHostId"
                                     PendingProviderImportUri="@settingsRuntime.PendingProviderImportUri"
                                     PendingProviderImportVersion="@settingsRuntime.ProviderImportRequestVersion"
                                     OnPendingProviderImportHandled="@(() => settingsRuntime.ClearPendingProviderImport())"
@@ -101,7 +103,7 @@
                 {
                     <AwSettingsView AgentUpdates="@AgentUpdates"
                                     ThemeService="@EffectiveThemeService"
-                                    ProjectRoot="@(Runtime?.CurrentProject?.Path)"
+                                    ProjectRoot="@(Runtime?.CurrentProject is { } cp && ProjectLocation.IsOnThisComputer(cp) ? cp.Path : null)"
                                     InitialSection="@LocalSettingsSection"
                                     OnSignInRequested="OpenAccountSignIn"
                                     OnOpenQrPairingRequested="OpenAccountQrPairing"
@@ -127,55 +129,79 @@
                     <div class="octopus-sidebar-island octopus-chrome-island" data-slot="octopus-sidebar-island" style="@SidebarIslandStyle">
                         <AwThemeGlassBackdrop CornerRadius="12" BlurSigma="0" SheenOpacity="0.82" EffectsState="@EffectsState" />
 
+                        @if (IsInsetLayout)
+                        {
+                            @* The window buttons get a row of their own; without them the sidebar's title row is the drag area. *@
+                            @if (LeftTrafficLightInset > 0 || ShowMacCustomCaptions)
+                            {
+                                <AwWindowDragStrip Chrome="@ChromeController" Class="octopus-inset-lead" DataSlot="octopus-sidebar-lead">
+                                    @if (LeftTrafficLightInset > 0)
+                                    {
+                                        <div data-slot="octopus-traffic-inset" data-window-region="client" style="@TrafficInsetStyle"></div>
+                                    }
+                                    else
+                                    {
+                                        <AwWindowCaptionHost Chrome="@ChromeController" />
+                                    }
+                                </AwWindowDragStrip>
+                            }
+                        }
+                        else
+                        {
                         <AwWindowDragStrip Chrome="@ChromeController" Class="octopus-sidebar-lead" DataSlot="octopus-sidebar-lead">
-                            <div style="display: flex; flex-direction: row; align-items: center; flex: 1; min-width: 0; height: 100%;">
-                                @if (LeftTrafficLightInset > 0)
-                                {
-                                    <div data-slot="octopus-traffic-inset" data-window-region="client" style="@TrafficInsetStyle"></div>
-                                }
-                                else if (ShowMacCustomCaptions)
-                                {
-                                    <AwWindowCaptionHost Chrome="@ChromeController" />
-                                }
+                            @* The rail alone is narrower than the window buttons: they get the strip, and the page's own title starts after them. *@
+                            @if (!IsFleetMode)
+                            {
+                                <div style="display: flex; flex-direction: row; align-items: center; flex: 1; min-width: 0; height: 100%;">
+                                    @if (LeftTrafficLightInset > 0)
+                                    {
+                                        <div data-slot="octopus-traffic-inset" data-window-region="client" style="@TrafficInsetStyle"></div>
+                                    }
+                                    else if (ShowMacCustomCaptions)
+                                    {
+                                        <AwWindowCaptionHost Chrome="@ChromeController" />
+                                    }
 
-                                <div class="octopus-sidebar-device-btn"
-                                     data-slot="panel-device-echo"
-                                     data-action="toggle-device-switcher"
-                                     data-window-region="client"
-                                     title="@AppLangResources.Get(AppLangResourceKind.DeviceSwitchHeader)"
-                                     aria-label="@AppLangResources.Get(AppLangResourceKind.DeviceSwitchHeader)"
-                                     @onpointerdown="@(e => e.StopPropagation())"
-                                     @onclick="ToggleDeviceSwitcherFromLead">
-                                    <div class="@ActiveDeviceDotClass" style="@ActiveDeviceDotStyle"></div>
-                                    <text class="octopus-sidebar-device-name">@ActiveDeviceLabel</text>
-                                    @if (!string.IsNullOrWhiteSpace(ActiveDeviceStatusText))
-                                    {
-                                        <text class="octopus-sidebar-device-status">@ActiveDeviceStatusText</text>
-                                    }
-                                    @if (OtherDevicesWaitingCount > 0)
-                                    {
-                                        <div class="octopus-sidebar-device-badge">
-                                            <text>@(OtherDevicesWaitingCount > 9 ? "9+" : OtherDevicesWaitingCount.ToString(System.Globalization.CultureInfo.InvariantCulture))</text>
+                                    <div class="octopus-sidebar-device-btn"
+                                         data-slot="panel-device-echo"
+                                         data-action="toggle-device-switcher"
+                                         data-window-region="client"
+                                         title="@AppLangResources.Get(AppLangResourceKind.DeviceSwitchHeader)"
+                                         aria-label="@AppLangResources.Get(AppLangResourceKind.DeviceSwitchHeader)"
+                                         @onpointerdown="@(e => e.StopPropagation())"
+                                         @onclick="ToggleDeviceSwitcherFromLead">
+                                        <div class="@ActiveDeviceDotClass" style="@ActiveDeviceDotStyle"></div>
+                                        <text class="octopus-sidebar-device-name">@ActiveDeviceLabel</text>
+                                        @if (!string.IsNullOrWhiteSpace(ActiveDeviceStatusText))
+                                        {
+                                            <text class="octopus-sidebar-device-status">@ActiveDeviceStatusText</text>
+                                        }
+                                        @if (OtherDevicesWaitingCount > 0)
+                                        {
+                                            <div class="octopus-sidebar-device-badge">
+                                                <text>@(OtherDevicesWaitingCount > 9 ? "9+" : OtherDevicesWaitingCount.ToString(System.Globalization.CultureInfo.InvariantCulture))</text>
+                                            </div>
+                                        }
+                                        <div class="octopus-sidebar-device-chevron">
+                                            <Icon Document="@ArcIcons.ChevronDown" Size="11px" />
                                         </div>
-                                    }
-                                    <div class="octopus-sidebar-device-chevron">
-                                        <Icon Document="@ArcIcons.ChevronDown" Size="11px" />
                                     </div>
                                 </div>
-                            </div>
 
-                            <div style="display: flex; flex-direction: row; align-items: center; flex-shrink: 0;"
-                                 data-window-region="client"
-                                 @onpointerdown="@(e => e.StopPropagation())">
-                                <div class="octopus-titlebar-icon-btn"
-                                     data-action="toggle-sidebar"
+                                <div style="display: flex; flex-direction: row; align-items: center; flex-shrink: 0;"
                                      data-window-region="client"
-                                     aria-label="@AppLangResources.Get(AppLangResourceKind.ToggleSidebar)"
-                                     @onclick="ToggleSidebar">
-                                    <Icon Document="@AwShellIcons.PanelLeftClose" Size="14px" />
+                                     @onpointerdown="@(e => e.StopPropagation())">
+                                    <div class="octopus-titlebar-icon-btn"
+                                         data-action="toggle-sidebar"
+                                         data-window-region="client"
+                                         aria-label="@AppLangResources.Get(AppLangResourceKind.ToggleSidebar)"
+                                         @onclick="ToggleSidebar">
+                                        <Icon Document="@AwShellIcons.PanelLeftClose" Size="14px" />
+                                    </div>
                                 </div>
-                            </div>
+                            }
                         </AwWindowDragStrip>
+                        }
 
                         <div class="octopus-sidebar-body">
                             @if (ShowActivityBar)
@@ -186,6 +212,10 @@
                             @if (ShowPrimarySidebar)
                             {
                                 <div class="octopus-primary-panel-slot" data-slot="octopus-primary-sidebar">
+                                    @if (IsInsetLayout && (IsPluginMarketplaceMode || IsBotMode))
+                                    {
+                                        @BuildInsetBackRow()
+                                    }
                                     @if (IsPluginMarketplaceMode)
                                     {
                                         <AwPluginMarketplaceSidebarView State="@EffectiveMarketplaceState"
@@ -225,14 +255,27 @@
                                     }
                                     else
                                     {
-                                        <AwTeamSpaceBarView State="@EffectiveSidebarState" OnActivateMachine="HandleActivateTeamMachine" />
-                                        @if (IsCodexSidebarMode)
+                                        @if (!IsInsetLayout)
+                                        {
+                                            <AwTeamSpaceBarView State="@EffectiveSidebarState" OnActivateMachine="HandleActivateTeamMachine" />
+                                        }
+                                        @if (IsInsetLayout)
+                                        {
+                                            <AwInsetSidebarView State="@EffectiveSidebarState"
+                                                                Chrome="@ChromeController"
+                                                                OnActivateTeamMachine="HandleActivateTeamMachine" />
+                                        }
+                                        else if (IsCodexSidebarMode)
                                         {
                                             <AwCodexSidebarView State="@EffectiveSidebarState" ShowCompactFooter="@(!ShowActivityBar)" />
                                         }
                                         else
                                         {
                                             <AwProjectPanelView State="@EffectiveSidebarState" />
+                                        }
+                                        @if (Runtime?.PluginHost is { } sidebarPluginHost)
+                                        {
+                                            <AwPluginSidebarSectionsView PluginHost="@sidebarPluginHost" />
                                         }
                                     }
                                 </div>
@@ -252,11 +295,22 @@
                 }
             }
 
+            @* In the inset layout the workspace and the right panel share one bordered card; otherwise this row adds nothing. *@
+            <div @key="@("workbench-main-card")" class="@MainCardClass" data-slot="octopus-main-card">
             <div @key="@("workbench-workspace-island")"
                  class="octopus-workspace-island octopus-chrome-island"
                  data-slot="octopus-workspace-island">
                 <div style="display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden;">
-                    @if (IsPluginMarketplaceMode)
+                    @if (IsFleetMode && Runtime?.FleetState is { } fleetState)
+                    {
+                        <AwFleetWorkbenchView State="@fleetState"
+                                              Chrome="@ChromeController"
+                                              TopLeadingContent="@BuildFleetTopLeading()"
+                                              TopTrailingContent="@BuildWorkspaceTopTrailing()"
+                                              OnClose="CloseFleet"
+                                              Revision="@ComputeWorkspaceChromeKey()" />
+                    }
+                    else if (IsPluginMarketplaceMode)
                     {
                         <AwPluginMarketplaceWorkspaceView State="@EffectiveMarketplaceState"
                                                           Chrome="@ChromeController"
@@ -297,7 +351,7 @@
                                                             OnConnectorToggled="HandleBotConnectorToggled" />
                                 </div>
                             }
-                            else if (BotSubMode == "roots")
+                            else if (BotSubMode == "roots" && !(SelectedBot is { } rootsBot && AwBotUiHelpers.IsRemote(rootsBot)))
                             {
                                 <div @key="@($"roots-{EffectiveSelectedBotId}")" style="flex: 1; padding: 20px; overflow-y: auto;">
                                     <AwBotAuthorizedRootsView InitialRoots="@GetSelectedBotAuthorizedRoots()"
@@ -334,17 +388,21 @@
                                         @BuildWorkspaceTopTrailing()
                                     </div>
                                 </div>
-                                <AwRemoteBotConversationView @key="@($"remote-bot-{remoteBot.Id}-{ResolveRemoteBotItemId(remoteBot)}")"
-                                                             Bot="@remoteBot"
-                                                             Client="@ResolveRemoteBotClient(remoteBot)"
-                                                             RemoteHostId="@ResolveRemoteBotHostId(remoteBot)"
-                                                             RemoteItemId="@ResolveRemoteBotItemId(remoteBot)"
-                                                             BotName="@remoteBot.Name"
-                                                             HostName="@ResolveRemoteBotHostName(remoteBot)"
-                                                             MarkdownServices="@AwMarkdownServicesFactory.Shared"
-                                                             OnLinkClicked="@(target => HandleRemoteBotLinkClicked(remoteBot, target))"
-                                                             OnCopyMessageText="HandleCopyRemoteBotText"
-                                                             OnConfigureRemoteChannel="HandleOpenChannelModal" />
+                                @if (DetachedWindows.IsDetached(ResolveRemoteBotItemId(remoteBot)))
+                                {
+                                    var detachedChatId = ResolveRemoteBotItemId(remoteBot);
+                                    <DetachedSessionPlaceholderView @key="@($"remote-bot-detached-{detachedChatId}")"
+                                                                    SessionTitle="@ResolveRemoteBotChatTitle(remoteBot, detachedChatId)"
+                                                                    OnFocusWindow="@(() => DetachedWindows.Focus(detachedChatId))"
+                                                                    OnReattach="@(() => DetachedWindows.Reattach(detachedChatId))" />
+                                }
+                                else
+                                {
+                                    <div @key="@($"remote-bot-{remoteBot.Id}-{ResolveRemoteBotItemId(remoteBot)}")"
+                                         style="display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0;">
+                                        @BuildRemoteBotConversation(remoteBot, ResolveRemoteBotItemId(remoteBot), isDetached: false)
+                                    </div>
+                                }
                             }
                             else
                             {
@@ -370,6 +428,44 @@
                                                  OnDetachTabRequested="HandleDetachDockPaneRequested" />
                             }
                         </div>
+                    }
+                    else if (GetWarmProjectDocksForRender() is { Count: > 0 } warmDocks)
+                    {
+                        @foreach (var warmDock in warmDocks)
+                        {
+                            var isActiveWarm = ReferenceEquals(warmDock, EffectiveProjectDock);
+                            // data-slot stays constant: component CSS matches it on ancestors, so changing it restyles every warm workspace.
+                            <div @key="@($"project-ws-{warmDock.Project.Id}")"
+                                 data-slot="octopus-warm-workspace"
+                                 data-project-id="@warmDock.Project.Id"
+                                 style="@(isActiveWarm ? "display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0;" : "display: none;")">
+                                <AwWorkspaceView ProjectDock="@warmDock"
+                                                 BotDock="@null"
+                                                 IsBotMode="false"
+                                                 HasProject="true"
+                                                 ShowTopStrip="true"
+                                                 TopLeading="@(isActiveWarm ? BuildWorkspaceTopLeading() : null)"
+                                                 TopTrailing="@(isActiveWarm ? BuildWorkspaceTopTrailing() : null)"
+                                                 TopBarChromeKey="@(isActiveWarm ? ComputeWorkspaceChromeKey() : 0)"
+                                                 OnAddTabRequested="HandleWorkspaceAddTabRequested"
+                                                 OnDragStart="BeginWindowDragMove"
+                                                 OnTitleDoubleClick="ToggleWindowMaximize"
+                                                 OnNewProject="OpenNewProjectDialog"
+                                                 OnNewTerminal="CreateNewTerminalTab"
+                                                 OnNewAgent="HandleEmptyProjectNewAgent"
+                                                 OnNewAgentAnchored="HandleEmptyProjectNewAgentAt"
+                                                 OnOpenFile="HandleLauncherOpenFile"
+                                                 OnStarOnGitHub="HandleOpenGitHubStar"
+                                                 OnOpenOnboarding="HandleLauncherOpenOnboarding"
+                                                 OnRenamePane="HandleRenameDockPane"
+                                                 OnOpenPaneExternal="HandleOpenPaneExternal"
+                                                 OnRevealPaneFile="HandleRevealPaneFile"
+                                                 OnCopyPanePath="HandleCopyPanePath"
+                                                 IsPaneFileTab="IsDockPaneFileTab"
+                                                 IsPaneDetached="IsDockPaneDetached"
+                                                 OnDetachTabRequested="HandleDetachDockPaneRequested" />
+                            </div>
+                        }
                     }
                     else
                     {
@@ -447,6 +543,8 @@
                                                      OnLocateActiveFile="@(() => explorerRuntime.LocateActiveFileInExplorer())"
                                                      OnRevealProject="@(() => explorerRuntime.RevealPathInFileManager(explorerRuntime.ExplorerState.ProjectPath))"
                                                      OnOpenGitDiff="HandleExplorerOpenGitDiff"
+                                                     OnShowGitDiffRequested="@(node => _ = explorerRuntime.OpenFileNodeDiffAsync(node))"
+                                                     OnOpenGitPullRequest="@((_, pullRequest) => explorerRuntime.OpenPullRequestInBrowser(pullRequest))"
                                                      OnOpenGitSourceFile="@((_, change) => explorerRuntime.OpenFileTab(change.FullPath))"
                                                      OnSearchSubmitted="HandleExplorerSearch"
                                                      OnContentReplaceAll="@(replaceText => _ = explorerRuntime.ReplaceAllInExplorerAsync(replaceText, confirm: true))"
@@ -456,6 +554,8 @@
                                                      OnOpenSearchMatch="HandleExplorerOpenSearchMatch"
                                                      OnToggleTunnel="HandleExplorerToggleTunnel"
                                                      OnOpenTunnelPreview="HandleExplorerOpenTunnelPreview"
+                                                     OnOpenTunnelInBrowser="@(row => explorerRuntime.OpenTunnelInBrowser(row))"
+                                                     OnCopyTunnelAddress="@(row => explorerRuntime.CopyTunnelAddress(row))"
                                                      OnAddTunnel="@(() => _ = explorerRuntime.AddTunnelAsync())"
                                                      OnEditTunnel="@(row => _ = explorerRuntime.EditTunnelAsync(row))"
                                                      OnDeleteTunnel="@(row => _ = explorerRuntime.DeleteTunnelAsync(row))"
@@ -463,6 +563,8 @@
                                                      OnStopAllTunnels="@(() => explorerRuntime.StopAllTunnels())"
                                                      OnRefreshSessions="@(() => _ = explorerRuntime.RefreshExplorerSessionsAsync())"
                                                      OnContinueSession="@(row => explorerRuntime.ContinueExplorerSession(row))"
+                                                     OnMigrateSession="@(row => _ = explorerRuntime.MigrateExplorerSessionAsync(row))"
+                                                     OnExportSession="@((row, format) => _ = explorerRuntime.ExportExplorerSessionAsync(row, format))"
                                                      OnOpenCollabFanOut="@(() => _ = explorerRuntime.PromptFanOutDispatchAsync())"
                                                      OnOpenCollabConvergence="@(() => _ = explorerRuntime.PromptWorktreeConvergenceAsync())"
                                                      OnRefreshCollab="@(() => explorerRuntime.RefreshExplorerCollab())"
@@ -473,7 +575,8 @@
                                                      OnRunScheduleNow="@(row => _ = explorerRuntime.RunExplorerScheduleNowAsync(row))"
                                                      OnDeleteSchedule="@(row => _ = explorerRuntime.DeleteExplorerScheduleAsync(row))"
                                                      OnToggleScheduleEnabled="@(row => explorerRuntime.ToggleExplorerScheduleEnabled(row))"
-                                                     OnSaveSchedule="@(_ => explorerRuntime.SaveExplorerScheduleForm())"
+                                                     OnSaveSchedule="@(() => explorerRuntime.SaveExplorerScheduleForm())"
+                                                     OnOpenScheduleRunSession="@(run => explorerRuntime.OpenExplorerScheduleRun(run))"
                                                      OnStageGitChange="@((repo, change) => _ = explorerRuntime.StageGitChangeAsync(repo, change))"
                                                      OnUnstageGitChange="@((repo, change) => _ = explorerRuntime.UnstageGitChangeAsync(repo, change))"
                                                      OnStageAllGitChanges="@(repo => _ = explorerRuntime.StageAllGitChangesAsync(repo))"
@@ -481,6 +584,7 @@
                                                      OnDiscardGitChange="@((repo, change) => _ = explorerRuntime.DiscardGitChangeAsync(repo, change))"
                                                      OnDiscardGitGroup="@((repo, isUntracked) => _ = explorerRuntime.DiscardGitGroupAsync(repo, isUntracked))"
                                                      OnCommitGitRepository="@((repo, msg) => _ = explorerRuntime.CommitGitRepositoryAsync(repo, msg))"
+                                                     OnToggleGitAmend="@((repo, amend) => _ = explorerRuntime.ToggleGitAmendAsync(repo, amend))"
                                                      OnFetchGitRepository="@(repo => _ = explorerRuntime.FetchGitAsync(repo))"
                                                      OnPullGitRepository="@(repo => _ = explorerRuntime.PullGitRepositoryAsync(repo))"
                                                      OnPushGitRepository="@(repo => _ = explorerRuntime.PushGitRepositoryAsync(repo))"
@@ -493,13 +597,15 @@
                                                      OnStashGitRepository="@(repo => _ = explorerRuntime.StashGitAsync(repo))"
                                                      OnStashPopGitRepository="@(repo => _ = explorerRuntime.StashPopGitAsync(repo))"
                                                      OnCreateGitPullRequest="@(repo => { _ = explorerRuntime.PromptCreatePullRequestAsync(); })"
+                                                     OnToggleGitBranchGraph="@(repo => _ = explorerRuntime.ToggleGitBranchGraphAsync(repo))"
+                                                     OnLoadMoreGitBranchGraph="@(repo => _ = explorerRuntime.LoadMoreGitBranchGraphAsync(repo))"
                                                      OnContinueGitOperation="@(repo => _ = explorerRuntime.ContinueGitOperationAsync(repo))"
                                                      OnAbortGitOperation="@(repo => _ = explorerRuntime.AbortGitOperationAsync(repo))"
                                                      OnSkipGitOperation="@(repo => _ = explorerRuntime.SkipGitRebaseAsync(repo))"
                                                      OnResolveGitConflictUseOurs="@((repo, change) => _ = explorerRuntime.ResolveGitConflictOursAsync(repo, change.Path))"
                                                      OnResolveGitConflictUseTheirs="@((repo, change) => _ = explorerRuntime.ResolveGitConflictTheirsAsync(repo, change.Path))"
                                                      OnOpenGitThreeWayMerge="@((repo, change) => _ = explorerRuntime.OpenGitConflictMergeAsync(repo, change.Path))"
-                                                     OnToggleCommitFiles="@((repo, commit) => _ = explorerRuntime.LoadGitCommitFilesAsync(repo, commit.Hash))"
+                                                     OnToggleCommitFiles="@((repo, commit) => _ = explorerRuntime.LoadGitCommitFilesAsync(repo, commit))"
                                                      OnOpenCommitFileDiff="@((repo, commit, file) => _ = explorerRuntime.OpenGitCommitFileDiffAsync(repo, commit.Hash, file))"
                                                      OnLoadMoreCommits="@(repo => _ = explorerRuntime.LoadMoreGitCommitsAsync(repo))" />
                             </div>
@@ -513,7 +619,8 @@
                                                      Channels="@EffectiveBotChannels"
                                                      AuthorizedRoots="@GetSelectedBotAuthorizedRoots()"
                                                      TopBarTrailing="@BuildRightPanelTopTrailing()"
-                                                     OnCloudDesktopExpandRequested="HandleCloudDesktopExpandRequested"
+                                                     IsCloudDesktopFloatingOpen="@IsCloudDesktopFloatingOpenForSelectedBot"
+                                                     OnOpenCloudDesktopRequested="HandleOpenCloudDesktopRequested"
                                                      OnTopBarDragStart="BeginWindowDragMove"
                                                      OnTopBarDoubleClick="ToggleWindowMaximize"
                                                      OnAddWorkItem="HandleOpenWorkItemModal"
@@ -575,6 +682,7 @@
                     </div>
                 </div>
             }
+            </div>
 
             @if (IsSidebarHidden && !IsLeftSliding)
             {
@@ -637,14 +745,25 @@
                                 }
                                 else
                                 {
-                                    <AwTeamSpaceBarView State="@EffectiveSidebarState" OnActivateMachine="HandleActivateTeamMachine" />
-                                    @if (IsCodexSidebarMode)
+                                    @if (!IsInsetLayout)
+                                    {
+                                        <AwTeamSpaceBarView State="@EffectiveSidebarState" OnActivateMachine="HandleActivateTeamMachine" />
+                                    }
+                                    @if (IsInsetLayout)
+                                    {
+                                        <AwInsetSidebarView State="@EffectiveSidebarState" OnActivateTeamMachine="HandleActivateTeamMachine" />
+                                    }
+                                    else if (IsCodexSidebarMode)
                                     {
                                         <AwCodexSidebarView State="@EffectiveSidebarState" ShowCompactFooter="@(!ShowActivityBar)" />
                                     }
                                     else
                                     {
                                         <AwProjectPanelView State="@EffectiveSidebarState" />
+                                    }
+                                    @if (Runtime?.PluginHost is { } floatingSidebarPluginHost)
+                                    {
+                                        <AwPluginSidebarSectionsView PluginHost="@floatingSidebarPluginHost" />
                                     }
                                 }
                             </div>
@@ -655,8 +774,20 @@
 
             @if (IsDeviceSwitcherOpen)
             {
-                <div @key="@("workbench-device-scrim")" style="position: absolute; inset: 0; z-index: 47;" @onpointerdown="@(_ => EffectiveSidebarState.CloseDeviceSwitcher())"></div>
-                <div @key="@("workbench-device-popover")" style="@DevicePopoverStyle" data-slot="octopus-device-popover">
+                <Portal @key="@("workbench-device-scrim-portal")" ZOrder="47">
+                    <div @key="@("workbench-device-scrim")" style="position: absolute; inset: 0; z-index: 47;" @onpointerdown="@(_ => EffectiveSidebarState.CloseDeviceSwitcher())"></div>
+                </Portal>
+            }
+            <AwArcPopupSurface @key="@("workbench-device-popover")"
+                               Present="@IsDeviceSwitcherOpen"
+                               UsePortal="true"
+                               PortalZOrder="48"
+                               Side="@(IsInsetLayout ? "top" : "bottom")"
+                               Origin="@(IsInsetLayout ? "bottom left" : "top left")"
+                               Style="@DevicePopoverStyle"
+                               Slot="octopus-device-popover">
+                @if (IsDeviceSwitcherOpen)
+                {
                     <AwDeviceSwitcherView State="@EffectiveSidebarState"
                                           IsAccountSignedIn="@EffectiveIsAccountSignedIn"
                                           AccountDisplayName="@EffectiveAccountDisplayName"
@@ -669,13 +800,25 @@
                                           OnManageRemoteHosts="HandleManageRemoteHosts"
                                           OnManageSshHosts="HandleManageSshHosts"
                                           OnCustomizeDevice="HandleCustomizeDevice" />
-                </div>
-            }
+                }
+            </AwArcPopupSurface>
 
             @if (IsLauncherPopoverOpen)
             {
-                <div @key="@("workbench-launcher-scrim")" style="position: absolute; inset: 0; z-index: 47;" @onpointerdown="@(_ => CloseLauncherPopover())"></div>
-                <div @key="@("workbench-launcher-popover")" style="@LauncherPopoverStyle" data-slot="octopus-launcher-popover">
+                <Portal @key="@("workbench-launcher-scrim-portal")" ZOrder="47">
+                    <div @key="@("workbench-launcher-scrim")" style="position: absolute; inset: 0; z-index: 47;" @onpointerdown="@(_ => CloseLauncherPopover())"></div>
+                </Portal>
+            }
+            <AwArcPopupSurface @key="@("workbench-launcher-popover")"
+                               Present="@IsLauncherPopoverOpen"
+                               UsePortal="true"
+                               PortalZOrder="48"
+                               Side="@LauncherPopoverSide"
+                               Origin="@LauncherPopoverOrigin"
+                               Style="@LauncherPopoverStyle"
+                               Slot="octopus-launcher-popover">
+                @if (IsLauncherPopoverOpen)
+                {
                     <AwLauncherMenuView Agents="@BuildLauncherAgents()"
                                         PinnedPresets="@BuildLauncherPinnedPresets()"
                                         PluginViews="@BuildLauncherPluginViews()"
@@ -685,15 +828,17 @@
                                         SettingsStore="@Runtime?.Settings"
                                         ProjectService="@Runtime?.ProjectService"
                                         IsSandboxActive="@IsCurrentProjectSandboxActive"
-                                        IsScanning="@(Runtime?.AgentScanner?.IsScanning == true)"
+                                        IsScanning="@(Runtime?.CurrentProject is { RemoteHost: { Length: > 0 } rhId } ? Runtime.RemoteHost?.ClientRuntime?.IsRefreshingAgents(rhId) == true : Runtime?.AgentScanner?.IsScanning == true)"
                                         ShowRemoteNote="@IsLauncherRemoteSshProject"
                                         IsRemoteHostProject="@(Runtime?.CurrentProject?.RemoteHost is not null)"
                                         CanOpenOnboarding="@(Runtime is not null)"
                                         PanelOnLeft="@IsLauncherPanelOnLeft"
+                                        OpensUpward="@IsLauncherAnchoredBottom"
+                                        SubPanelMaxHeight="@LauncherSubPanelMaxHeight"
                                         OnOpenOnboarding="HandleLauncherOpenOnboarding"
                                         WorkspaceScopeText="@ResolveLauncherWorkspaceScope()"
                                         IsTargetWorktree="@IsLauncherTargetWorktree"
-                                        CanCreateBranchWorkspace="@(HasCurrentProject && !IsBotMode)"
+                                        CanCreateBranchWorkspace="@(HasCurrentProject && !IsBotMode && (Runtime?.CurrentProject is null || ProjectLocation.IsOnThisComputer(Runtime.CurrentProject)))"
                                         OnNewTerminal="HandleLauncherNewTerminal"
                                         OnOpenFile="HandleLauncherOpenFile"
                                         OnNewWebPreview="HandleLauncherNewWebPreview"
@@ -707,45 +852,68 @@
                                         OnRescanAgents="HandleLauncherRescanAgents"
                                         OnOpenProviderSettings="HandleLauncherOpenProviderSettings"
                                         OnOpenMcpSettings="HandleLauncherOpenMcpSettings"
-                                        OnOpenAgentSettings="HandleLauncherOpenAgentSettings"
-                                        OnExpandedChanged="HandleLauncherExpandedChanged" />
-                </div>
-            }
+                                        OnOpenAgentSettings="HandleLauncherOpenAgentSettings" />
+                }
+            </AwArcPopupSurface>
 
             @if (Runtime is { IsRunConfigsOpen: true } rcRuntime)
             {
-                <div @key="@("workbench-run-configs-scrim")" style="position: absolute; inset: 0; z-index: 47;" @onpointerdown="@(_ => rcRuntime.CloseRunConfigs())"></div>
-                <div @key="@("workbench-run-configs-popover")"
-                     class="octopus-floating-menu"
-                     style="@RunConfigsPopoverStyle"
-                     data-slot="octopus-run-configs-popover"
-                     @onpointerdown="@(e => e.StopPropagation())">
-                    <AwRunConfigsView State="@rcRuntime.ExplorerState.RunConfigs" />
-                </div>
+                <Portal @key="@("workbench-run-configs-scrim-portal")" ZOrder="47">
+                    <div @key="@("workbench-run-configs-scrim")" style="position: absolute; inset: 0; z-index: 47;" @onpointerdown="@(_ => rcRuntime.CloseRunConfigs())"></div>
+                </Portal>
             }
+            <AwArcPopupSurface @key="@("workbench-run-configs-popover")"
+                               Present="@(Runtime is { IsRunConfigsOpen: true })"
+                               UsePortal="true"
+                               PortalZOrder="48"
+                               Class="octopus-floating-menu"
+                               Side="bottom"
+                               Origin="top right"
+                               Style="@RunConfigsPopoverStyle"
+                               Slot="octopus-run-configs-popover"
+                               StopPointerDown="true">
+                @if (Runtime is { IsRunConfigsOpen: true } rcRuntimeBody)
+                {
+                    <AwRunConfigsView State="@rcRuntimeBody.ExplorerState.RunConfigs" />
+                }
+            </AwArcPopupSurface>
 
             @if (Runtime is { IsAgentLaunchPanelOpen: true } launchRuntime)
             {
-                <div @key="@("workbench-agent-launch-modal")" class="octopus-modal-scrim centered" data-slot="octopus-agent-launch-modal">
-                    <AwAgentLaunchPanel SelectedAgentId="@launchRuntime.LauncherAgentId"
-                                        SelectedAgentName="@ResolveAgentName(launchRuntime.LauncherAgentId)"
-                                        IsSandboxActive="@IsCurrentProjectSandboxActive"
-                                        AgentCatalog="@Runtime?.AgentCatalog"
-                                        AccountStore="@Runtime?.AccountStore"
-                                        ProviderStore="@ResolveProviderStore()"
-                                        SettingsStore="@Runtime?.Settings"
-                                        ProjectService="@Runtime?.ProjectService"
-                                        OnOpenProviderSettings="HandleLauncherOpenProviderSettings"
-                                        OnOpenMcpSettings="HandleLauncherOpenMcpSettings"
-                                        OnPinPreset="HandlePinLaunchPreset"
-                                        OnLaunchSpecRequested="HandleAgentLaunchSpecRequested" />
-                </div>
+                <Portal @key="@("workbench-agent-launch-modal-portal")" ZOrder="50">
+                    <div @key="@("workbench-agent-launch-modal")" class="octopus-modal-scrim centered" data-slot="octopus-agent-launch-modal">
+                        <AwAgentLaunchPanel SelectedAgentId="@launchRuntime.LauncherAgentId"
+                                            SelectedAgentName="@ResolveAgentName(launchRuntime.LauncherAgentId)"
+                                            IsSandboxActive="@IsCurrentProjectSandboxActive"
+                                            AgentCatalog="@Runtime?.AgentCatalog"
+                                            AccountStore="@Runtime?.AccountStore"
+                                            ProviderStore="@ResolveProviderStore()"
+                                            SettingsStore="@Runtime?.Settings"
+                                            ProjectService="@Runtime?.ProjectService"
+                                            OnOpenProviderSettings="HandleLauncherOpenProviderSettings"
+                                            OnOpenMcpSettings="HandleLauncherOpenMcpSettings"
+                                            OnPinPreset="HandlePinLaunchPreset"
+                                            OnLaunchSpecRequested="HandleAgentLaunchSpecRequested" />
+                    </div>
+                </Portal>
             }
 
             @if (IsAccountMenuOpen)
             {
-                <div @key="@("workbench-account-scrim")" style="position: absolute; inset: 0; z-index: 47;" @onpointerdown="@(_ => CloseAccountMenu())"></div>
-                <div @key="@("workbench-account-popover")" style="position: absolute; top: 44px; left: 12px; z-index: 48;" data-slot="octopus-account-popover">
+                <Portal @key="@("workbench-account-scrim-portal")" ZOrder="47">
+                    <div @key="@("workbench-account-scrim")" style="position: absolute; inset: 0; z-index: 47;" @onpointerdown="@(_ => CloseAccountMenu())"></div>
+                </Portal>
+            }
+            <AwArcPopupSurface @key="@("workbench-account-popover")"
+                               Present="@IsAccountMenuOpen"
+                               UsePortal="true"
+                               PortalZOrder="48"
+                               Side="bottom"
+                               Origin="top left"
+                               Style="position: absolute; top: 44px; left: 12px; z-index: 48;"
+                               Slot="octopus-account-popover">
+                @if (IsAccountMenuOpen)
+                {
                     <AwAccountMenuView IsSignedIn="@EffectiveIsAccountSignedIn"
                                        DisplayName="@EffectiveAccountDisplayName"
                                        Email="@EffectiveAccountEmail"
@@ -761,18 +929,22 @@
                                        OnSignIn="OpenAccountSignIn"
                                        OnSignOut="HandleAccountSignOut"
                                        OnOpenDevices="HandleOpenAccountDevices" />
-                </div>
-            }
+                }
+            </AwArcPopupSurface>
 
             @if (Runtime is { IsQrPairingOpen: true } qrRuntime)
             {
-                <div @key="@("workbench-qr-pairing-modal")" class="octopus-modal-scrim centered" data-slot="octopus-qr-pairing-modal" @onpointerdown="@(_ => qrRuntime.CloseQrPairing())">
-                    <div style="width: 560px; max-width: 94vw;" @onpointerdown="@(e => e.StopPropagation())">
-                        <AwAccountQrPairingView Bridge="@qrRuntime.DevicePairing"
-                                                RemoteHost="@qrRuntime.RemoteHost"
-                                                OnCopyLink="HandleCopyText" />
+                <Portal @key="@("workbench-qr-pairing-modal-portal")" ZOrder="50">
+                    <div @key="@("workbench-qr-pairing-modal")" class="octopus-modal-scrim centered" data-slot="octopus-qr-pairing-modal" @onpointerdown="@(_ => qrRuntime.CloseQrPairing())">
+                        <div class="octo-account-qr-modal-shell" @onpointerdown="@(e => e.StopPropagation())">
+                            <AwAccountQrPairingView Bridge="@qrRuntime.DevicePairing"
+                                                    RemoteHost="@qrRuntime.RemoteHost"
+                                                    OnCopyLink="HandleCopyText"
+                                                    OnCopyPassword="HandleCopyText"
+                                                    OnClose="qrRuntime.CloseQrPairing" />
+                        </div>
                     </div>
-                </div>
+                </Portal>
             }
 
             @if (Runtime is { IsUpdateCardOpen: true } updateRuntime)
@@ -801,6 +973,15 @@
                 </div>
             }
 
+            @if (FloatingCloudDesktopTarget.IsCloud)
+            {
+                <AwFloatingCloudDesktopWindow @key="@($"floating-desktop-win-{FloatingCloudDesktopTarget.HostDeviceId}")"
+                                              Target="@FloatingCloudDesktopTarget"
+                                              Client="@CloudBotTargetResolver.ResolveClient(FloatingCloudDesktopTarget.HostDeviceId, Runtime?.BotBridge?.RemoteHostClientResolver)"
+                                              ClientResolver="@Runtime?.BotBridge?.RemoteHostClientResolver"
+                                              OnClose="@(() => FloatingCloudDesktopTarget = CloudBotTarget.NotCloud)" />
+            }
+
             @if (!string.IsNullOrEmpty(ActiveBotModal))
             {
                 <div @key="@("workbench-bots-modal-overlay")" class="octopus-modal-scrim centered" data-slot="bots-modal-overlay">
@@ -810,7 +991,7 @@
                             <AwNewBotDialogView OnCreated="HandleBotCreated" OnClose="@(() => ActiveBotModal = "")" />
                             break;
                         case "new-group":
-                            <AwBotGroupDialogView AvailableBots="@EffectiveBots" OnCreated="HandleBotGroupCreated" OnClose="@(() => ActiveBotModal = "")" />
+                            <AwBotGroupDialogView AvailableBots="@GroupCandidates" OnCreated="HandleBotGroupCreated" OnClose="@(() => ActiveBotModal = "")" />
                             break;
                         case "work-item":
                             <AwBotWorkItemDialogView Bridge="@Runtime?.BotBridge"
@@ -850,49 +1031,43 @@
         </div>
     }
 
-    @if (ShowTeamConfigBanner && !IsSettingsOpen)
+    @if (EffectiveShowTeamConfigBanner && !IsSettingsOpen)
     {
         <div class="octopus-trust-banner" data-slot="octopus-team-config-trust-bar">
             <div style="display: flex; flex-direction: row; align-items: center; gap: 6px; flex: 1; min-width: 0;">
                 <Icon Document="@ArcIcons.TriangleAlert" Size="14px" />
-                <text style="font-weight: 600; white-space: nowrap; overflow: hidden;">@TeamConfigBannerText</text>
+                <text style="font-weight: 600; white-space: nowrap; overflow: hidden;">@EffectiveTeamConfigBannerText</text>
             </div>
             <div style="display: flex; flex-direction: row; align-items: center; gap: 6px; flex-shrink: 0;">
-                @if (OnTrustTeamConfig is not null)
+                @if (EffectiveShowTeamConfigTrustAction)
                 {
-                    <AwA.Arc.Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => OnTrustTeamConfig?.Invoke())">
+                    <AwA.Arc.Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" data-action="team-config-trust" OnClick="@(_ => HandleTrustTeamConfig())">
                         <span>@AppLangResources.Get(AppLangResourceKind.TeamConfigTrustAndEnable)</span>
                     </AwA.Arc.Button>
                 }
-                <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => OnDismissTeamConfig?.Invoke())">
+                <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" data-action="team-config-dismiss" OnClick="@(_ => HandleDismissTeamConfig())">
                     <span>@AppLangResources.Get(AppLangResourceKind.TeamConfigDismiss)</span>
                 </AwA.Arc.Button>
             </div>
         </div>
     }
 
-    @if (ShowBudgetTrippedBanner && !IsSettingsOpen)
+    @if (BudgetBannerReason is { } budgetReason && !IsSettingsOpen)
     {
         <div class="octopus-budget-banner" data-slot="octopus-budget-tripped-bar">
             <div style="display: flex; flex-direction: row; align-items: center; gap: 6px; flex: 1; min-width: 0;">
                 <Icon Document="@ArcIcons.TriangleAlert" Size="14px" />
-                <text style="font-weight: 600; white-space: nowrap; overflow: hidden;">@BudgetBannerText</text>
+                <text style="font-weight: 600; white-space: nowrap; overflow: hidden;">@AppLangResources.Format(AppLangResourceKind.BudgetBannerTripped, budgetReason)</text>
             </div>
             <div style="display: flex; flex-direction: row; align-items: center; gap: 6px; flex-shrink: 0;">
-                @if (OnBypassBudgetOnce is not null)
-                {
-                    <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => OnBypassBudgetOnce?.Invoke())">
-                        <span>@AwSettingsText.Bi("放行一次", "Allow once")</span>
-                    </AwA.Arc.Button>
-                }
-                @if (OnBypassBudget30Min is not null)
-                {
-                    <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => OnBypassBudget30Min?.Invoke())">
-                        <span>@AwSettingsText.Bi("解除 30 分钟", "Bypass 30m")</span>
-                    </AwA.Arc.Button>
-                }
+                <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" data-action="budget-allow-once" OnClick="@(_ => Runtime?.UsageBudget?.GrantOneTimeBypass())">
+                    <span>@AppLangResources.Get(AppLangResourceKind.BudgetBannerAllowOnce)</span>
+                </AwA.Arc.Button>
+                <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" data-action="budget-bypass-30" OnClick="@(_ => Runtime?.UsageBudget?.GrantTemporaryBypass(TimeSpan.FromMinutes(30)))">
+                    <span>@AppLangResources.Get(AppLangResourceKind.BudgetBannerBypass30Min)</span>
+                </AwA.Arc.Button>
                 <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => OpenSettings("budget"))">
-                    <span>@AwSettingsText.Bi("预算设置", "Budget settings")</span>
+                    <span>@AppLangResources.Get(AppLangResourceKind.BudgetBannerSettings)</span>
                 </AwA.Arc.Button>
             </div>
         </div>
@@ -921,12 +1096,12 @@
             </div>
 
             <div style="display: flex; flex-direction: row; align-items: center; gap: 10px; flex-shrink: 0;">
-                @if (AgentUpdates is { Count: > 0 } updates)
+                @if (AgentUpdates is { HasStatusBarIndicator: true } updates)
                 {
                     <div style="display: flex; flex-direction: row; align-items: center; gap: 5px; cursor: pointer;"
                          data-slot="agent-cli-status" @onclick="OpenAgentUpdates">
-                        <Icon Document="@ArcIcons.Terminal" Size="11px" />
-                        <text>@updates.OffersText</text>
+                        <Icon Document="@(updates.NeedsAttentionCount > 0 ? ArcIcons.TriangleAlert : ArcIcons.Terminal)" Size="11px" />
+                        <text>@updates.StatusBarText</text>
                     </div>
                 }
                 @if (PluginStatusBarItems.Count > 0)
@@ -1003,16 +1178,27 @@
         </div>
     }
 
-    @if (HasActivePluginPopover && _activePluginPopoverSurface is { } popoverSurface)
+    @if (HasActivePluginPopover && _activePluginPopoverSurface is not null)
     {
-        <div style="position: absolute; inset: 0; z-index: 47;"
-             data-slot="plugin-indicator-popover-backdrop"
-             @onpointerdown="@(_ => ClosePluginPopover())"></div>
-        <div class="octopus-plugin-popover"
-             data-slot="plugin-indicator-popover"
-             data-popover-key="@_activePluginPopoverKey"
-             style="@PluginPopoverStyle"
-             @onpointerdown="@(e => e.StopPropagation())">
+        <Portal @key="@("workbench-plugin-popover-scrim-portal")" ZOrder="47">
+            <div style="position: absolute; inset: 0; z-index: 47;"
+                 data-slot="plugin-indicator-popover-backdrop"
+                 @onpointerdown="@(_ => ClosePluginPopover())"></div>
+        </Portal>
+    }
+    <AwArcPopupSurface @key="@("workbench-plugin-popover")"
+                       Present="@(HasActivePluginPopover && _activePluginPopoverSurface is not null)"
+                       UsePortal="true"
+                       PortalZOrder="48"
+                       Class="octopus-plugin-popover"
+                       Side="@(_activePluginPopoverFromStatusBar ? "top" : "bottom")"
+                       Origin="@(_activePluginPopoverFromStatusBar ? "bottom right" : "top right")"
+                       Style="@PluginPopoverStyle"
+                       Slot="plugin-indicator-popover"
+                       StopPointerDown="true"
+                       data-popover-key="@_activePluginPopoverKey">
+        @if (HasActivePluginPopover && _activePluginPopoverSurface is { } popoverSurface)
+        {
             @if (!string.IsNullOrWhiteSpace(popoverSurface.ErrorMessage) || popoverSurface.IsLoading)
             {
                 <div class="octopus-plugin-popover-header">
@@ -1041,8 +1227,8 @@
                     @popoverSurface.RenderNode()
                 }
             </div>
-        </div>
-    }
+        }
+    </AwArcPopupSurface>
 
     @if (_activePluginDialog is { } pluginDialog)
     {
@@ -1090,7 +1276,7 @@
                             <Icon Document="@ArcIcons.Terminal" Size="15px" />
                         </div>
                         <div class="octopus-toast-content">
-                            <text class="octopus-toast-title">@notice.OffersText</text>
+                            <text class="octopus-toast-title">@notice.NoticeText</text>
                         </div>
                         <div class="octopus-toast-actions">
                             <div class="octopus-toast-action-btn" data-slot="agent-cli-open" @onclick="OpenAgentUpdates">
@@ -1228,7 +1414,6 @@
 
     private double _launcherAnchorX = 360.0;
     private double? _launcherAnchorY;
-    private bool _isLauncherSubPanelExpanded;
     private DockGroup? _launcherTargetGroup;
     private string? _launcherTargetWorkspaceId;
 
@@ -1272,6 +1457,7 @@
     private AwToastService? _toasts;
     private AwToastService? _ownedToasts;
     private AwToastService? _subscribedToasts;
+    private Octopus.App.Bots.Live.AwBotRuntimeBridge? _subscribedRemoteEdits;
     private AwAgentAttentionNotifier? _attentionNotifier;
     private global::AwAUI.UI.InputManager? _boundInputManager;
 
@@ -1417,13 +1603,42 @@
 
     public Action? OnDismissTeamConfig { get; set; }
 
-    public bool ShowBudgetTrippedBanner { get; set; }
+    private bool EffectiveShowTeamConfigBanner =>
+        !IsBotMode && (ShowTeamConfigBanner || (Runtime?.ShowTeamConfigBanner ?? false));
 
-    public string BudgetBannerText { get; set; } = string.Empty;
+    private bool EffectiveShowTeamConfigTrustAction =>
+        ShowTeamConfigBanner ? OnTrustTeamConfig is not null : (Runtime?.ShowTeamConfigTrustAction ?? false);
 
-    public Action? OnBypassBudgetOnce { get; set; }
+    private string EffectiveTeamConfigBannerText =>
+        ShowTeamConfigBanner ? TeamConfigBannerText : (Runtime?.TeamConfigBannerText ?? string.Empty);
 
-    public Action? OnBypassBudget30Min { get; set; }
+    private void HandleTrustTeamConfig()
+    {
+        if (OnTrustTeamConfig is not null)
+        {
+            OnTrustTeamConfig.Invoke();
+            return;
+        }
+
+        Runtime?.TrustTeamConfig();
+    }
+
+    private void HandleDismissTeamConfig()
+    {
+        if (OnDismissTeamConfig is not null)
+        {
+            OnDismissTeamConfig.Invoke();
+            return;
+        }
+
+        Runtime?.DismissTeamConfigBanner();
+    }
+
+    private IUsageBudgetGuard? _subscribedBudgetGuard;
+
+    private string? BudgetBannerReason => Runtime?.UsageBudget?.CurrentStatus is { IsTripped: true, IsBypassActive: false } status
+        ? AwUsageBudgetText.Reason(status)
+        : null;
 
     private ISettingsStore? EffectiveSettings => Runtime?.Settings ?? Settings;
 
@@ -1439,23 +1654,72 @@
 
     private AwProjectDockController? EffectiveProjectDock => Runtime is not null ? Runtime.ActiveProjectDock : ProjectDock;
 
+    private IReadOnlyList<AwProjectDockController> GetWarmProjectDocksForRender()
+    {
+        if (!HasCurrentProject || Runtime is not { } runtime || EffectiveProjectDock is not { } activeDock)
+        {
+            return [];
+        }
+
+        const int maxWarmProjects = 4;
+        var warmDocks = runtime.GetWarmProjectDocks(maxWarmProjects);
+        if (warmDocks.Count == 0)
+        {
+            return [];
+        }
+
+        for (var i = 0; i < warmDocks.Count; i++)
+        {
+            if (ReferenceEquals(warmDocks[i], activeDock))
+            {
+                return warmDocks;
+            }
+        }
+
+        return [];
+    }
+
     private AwBotDockController? EffectiveBotDock => ResolveBotDock(EffectiveSelectedBotId);
 
     public AwBotDockController? GetBotDock(string? botId) => ResolveBotDock(botId);
 
     public void SelectBot(string botId) => HandleSelectBot(botId);
 
-    private bool IsSettingsOpen => Runtime?.IsSettingsOpen ?? LocalSettingsOpen;
+    public bool IsSettingsOpen => Runtime?.IsSettingsOpen ?? LocalSettingsOpen;
 
     private bool IsSidebarCollapsed => EffectiveSidebarState.IsSidebarCollapsed;
 
+    private bool IsInsetLayout => EffectiveLayoutState.IsInset;
+
+    /// <summary>Gap between the window edge and the workspace card of the inset layout, as in <c>.octopus-main-card.inset</c>.</summary>
+    private const double InsetCardGap = 8.0;
+
+    // macOS draws its window buttons at the top left corner. With no sidebar there the card has to reach the edges, or its
+    // border would run through them.
+    private bool IsMainCardFlush =>
+        IsInsetLayout && IsSidebarHidden && (LeftTrafficLightInset > 0 || ShowMacCustomCaptions);
+
+    /// <summary>How far the workspace starts below the window's top edge; popovers under the top bar add it.</summary>
+    private double MainCardInset => IsInsetLayout && !IsMainCardFlush ? InsetCardGap : 0.0;
+
+    private string ShellRootClass => IsInsetLayout
+        ? "octopus-shell octopus-shell-root layout-inset"
+        : "octopus-shell octopus-shell-root";
+
+    private string MainCardClass => !IsInsetLayout
+        ? "octopus-main-card"
+        : IsMainCardFlush
+            ? "octopus-main-card inset flush"
+            : IsSidebarHidden ? "octopus-main-card inset alone" : "octopus-main-card inset";
+
     private bool ShowActivityBar => EffectiveLayoutState.ShowActivityBar;
 
-    private bool ShowPrimarySidebar => EffectiveLayoutState.ShowPrimarySidebar;
+    // The workbench uses the whole window; only the rail stays, to go back to a project. Without a rail the sidebar has to.
+    private bool ShowPrimarySidebar => (IsInsetLayout || !IsFleetMode) && EffectiveLayoutState.ShowPrimarySidebar;
 
     private bool IsSidebarHidden => IsSidebarCollapsed || (!ShowActivityBar && !ShowPrimarySidebar);
 
-    private bool ShowSecondarySidebar => !IsPluginMarketplaceMode && EffectiveLayoutState.ShowSecondarySidebar;
+    private bool ShowSecondarySidebar => !IsPluginMarketplaceMode && !IsFleetMode && EffectiveLayoutState.ShowSecondarySidebar;
 
     private bool ShowStatusBar => EffectiveLayoutState.ShowStatusBar;
 
@@ -1530,6 +1794,13 @@
         get
         {
             var left = LeftTrafficLightInset > 0 ? LeftTrafficLightInset : 12.0;
+            if (IsInsetLayout)
+            {
+                var insetLeft = (ShowActivityBar ? (EffectiveThemeService?.Metrics.ProjectRailWidth ?? 46.0) : 0.0) + 10.0;
+                var bottom = ShowStatusBar ? 84.0 : 60.0;
+                return FormattableString.Invariant($"position: absolute; bottom: {bottom:0.##}px; left: {insetLeft:0.##}px; z-index: 48;");
+            }
+
             return FormattableString.Invariant($"position: absolute; top: 38px; left: {left:0.##}px; z-index: 48;");
         }
     }
@@ -1590,8 +1861,62 @@
         {
             var viewportWidth = Root?.ViewportSize.Width ?? 1280.0;
             const double firstWidth = 256.0;
+            const double subGap = 6.0;
             const double subWidth = 348.0;
-            return (_launcherAnchorX - 12.0) + firstWidth + subWidth + 8.0 > viewportWidth;
+            return (_launcherAnchorX - 12.0) + firstWidth + subGap + subWidth + 8.0 > viewportWidth;
+        }
+    }
+
+    private bool IsLauncherAnchoredBottom
+    {
+        get
+        {
+            if (_launcherAnchorY is not { } anchorY)
+            {
+                return false;
+            }
+
+            var viewportHeight = Root?.ViewportSize.Height ?? 800.0;
+            const double estimatedHeight = 540.0;
+            return anchorY + estimatedHeight + 12.0 > viewportHeight && anchorY > viewportHeight * 0.5;
+        }
+    }
+
+    private string LauncherPopoverSide => IsLauncherAnchoredBottom ? "top" : "bottom";
+
+    private string LauncherPopoverOrigin =>
+        (IsLauncherAnchoredBottom, IsLauncherPanelOnLeft) switch
+        {
+            (true, true) => "bottom right",
+            (true, false) => "bottom left",
+            (false, true) => "top right",
+            (false, false) => "top left",
+        };
+
+    private double LauncherSubPanelMaxHeight
+    {
+        get
+        {
+            var viewportHeight = Root?.ViewportSize.Height ?? 800.0;
+            if (_launcherAnchorY is { } anchorY)
+            {
+                if (IsLauncherAnchoredBottom)
+                {
+                    var bottom = Math.Clamp(viewportHeight - anchorY, 12.0, Math.Max(12.0, viewportHeight - 80.0));
+                    var availableAbove = viewportHeight - bottom - 40.0;
+                    return Math.Clamp(availableAbove, 160.0, 540.0);
+                }
+
+                const double estimatedHeight = 540.0;
+                var maxTop = Math.Max(40.0, viewportHeight - estimatedHeight - 12.0);
+                var top = Math.Clamp(anchorY, 40.0, maxTop);
+                var availableBelow = viewportHeight - top - 12.0;
+                return Math.Clamp(availableBelow, 160.0, 540.0);
+            }
+
+            var topBarHeight = EffectiveThemeService?.Metrics.TopRowHeight ?? 34.0;
+            var availableFromTopBar = viewportHeight - (topBarHeight + MainCardInset + 2.0) - 12.0;
+            return Math.Clamp(availableFromTopBar, 160.0, 540.0);
         }
     }
 
@@ -1602,17 +1927,20 @@
             var viewportWidth = Root?.ViewportSize.Width ?? 1280.0;
             var viewportHeight = Root?.ViewportSize.Height ?? 800.0;
             const double firstWidth = 256.0;
-            var popoverWidth = _isLauncherSubPanelExpanded ? 604.0 : firstWidth;
+            // Reserve the expanded width (first card + 6px gap + detached sub-window) so hovering an agent never shifts the first-level card.
+            const double expandedWidth = 610.0;
             string horizontal;
             if (IsLauncherPanelOnLeft)
             {
-                var firstRight = Math.Clamp((_launcherAnchorX - 12.0) + firstWidth, popoverWidth + 8.0, viewportWidth - 8.0);
+                var maxFirstRight = Math.Max(8.0, viewportWidth - 8.0);
+                var minFirstRight = Math.Min(maxFirstRight, expandedWidth + 8.0);
+                var firstRight = Math.Clamp((_launcherAnchorX - 12.0) + firstWidth, minFirstRight, maxFirstRight);
                 var right = Math.Max(8.0, viewportWidth - firstRight);
                 horizontal = FormattableString.Invariant($"right: {right:0.##}px;");
             }
             else
             {
-                var maxLeft = Math.Max(8.0, viewportWidth - popoverWidth - 8.0);
+                var maxLeft = Math.Max(8.0, viewportWidth - expandedWidth - 8.0);
                 var left = Math.Clamp(_launcherAnchorX - 12.0, 8.0, maxLeft);
                 horizontal = FormattableString.Invariant($"left: {left:0.##}px;");
             }
@@ -1623,15 +1951,15 @@
                 if (anchorY + estimatedHeight + 12.0 > viewportHeight && anchorY > viewportHeight * 0.5)
                 {
                     var bottom = Math.Clamp(viewportHeight - anchorY, 12.0, Math.Max(12.0, viewportHeight - 80.0));
-                    return FormattableString.Invariant($"position: absolute; bottom: {bottom:0.##}px; {horizontal} z-index: 48;");
+                    return FormattableString.Invariant($"position: absolute; bottom: {bottom:0.##}px; {horizontal} z-index: 48; pointer-events: none;");
                 }
 
                 var maxTop = Math.Max(40.0, viewportHeight - estimatedHeight - 12.0);
                 var top = Math.Clamp(anchorY, 40.0, maxTop);
-                return FormattableString.Invariant($"position: absolute; top: {top:0.##}px; {horizontal} z-index: 48;");
+                return FormattableString.Invariant($"position: absolute; top: {top:0.##}px; {horizontal} z-index: 48; pointer-events: none;");
             }
 
-            return FormattableString.Invariant($"position: absolute; top: calc(var(--octopus-top-row-height, 34px) + 2px); {horizontal} z-index: 48;");
+            return FormattableString.Invariant($"position: absolute; top: calc(var(--octopus-top-row-height, 34px) + {MainCardInset + 2.0:0.##}px); {horizontal} z-index: 48; pointer-events: none;");
         }
     }
 
@@ -1639,8 +1967,8 @@
     {
         get
         {
-            var rightOffset = ShowSecondarySidebar ? RightPanelWidth + 10.0 : 40.0;
-            return FormattableString.Invariant($"position: absolute; top: calc(var(--octopus-top-row-height, 34px) + 2px); right: {rightOffset:0.##}px; width: 320px; max-height: 460px; overflow-y: auto; z-index: 48; padding: 8px;");
+            var rightOffset = (ShowSecondarySidebar ? RightPanelWidth + 10.0 : 40.0) + MainCardInset;
+            return FormattableString.Invariant($"position: absolute; top: calc(var(--octopus-top-row-height, 34px) + {MainCardInset + 2.0:0.##}px); right: {rightOffset:0.##}px; width: 320px; max-height: 460px; overflow-y: auto; z-index: 48; padding: 8px;");
         }
     }
 
@@ -1653,6 +1981,8 @@
     private string EffectiveAccountRelayState => Runtime?.AccountRelayState ?? AccountRelayState;
 
     public bool IsPluginMarketplaceMode => Runtime?.IsPluginMarketplaceMode ?? EffectiveSidebarState.IsPluginMarketplaceActive;
+
+    public bool IsFleetMode => Runtime?.IsFleetMode == true;
 
     private AwPluginMarketplaceState EffectiveMarketplaceState
     {
@@ -1703,16 +2033,12 @@
         {
             if (Runtime?.BotBridge is { } bridge)
             {
-                if (SelectedBot is { } bot)
-                {
-                    var botChannelIds = new HashSet<string>(bot.Channels.Select(static c => c.Id), StringComparer.Ordinal);
-                    return [.. bridge.Channels.Where(c => botChannelIds.Contains(c.Id))];
-                }
-
-                return bridge.Channels;
+                return SelectedBot is { } bot ? bridge.GetChannelsForBot(bot) : [];
             }
 
-            return LocalBotChannels;
+            return SelectedBot is { } localBot
+                ? [.. LocalBotChannels.Where(c => string.IsNullOrEmpty(c.BotId) || string.Equals(c.BotId, localBot.Id, StringComparison.Ordinal))]
+                : [];
         }
     }
 
@@ -1847,6 +2173,8 @@
 
     private void HandleSplitActiveWorkspaceRight()
     {
+        if (IsFleetMode) return;
+
         if (IsBotMode)
         {
             EffectiveBotDock?.SplitRight();
@@ -1892,9 +2220,9 @@
                 return "position: absolute; bottom: 30px; right: 12px; z-index: 48;";
             }
 
-            var rightOffset = ShowSecondarySidebar ? RightPanelWidth + 12.0 : 12.0;
+            var rightOffset = (ShowSecondarySidebar ? RightPanelWidth + 12.0 : 12.0) + MainCardInset;
             return FormattableString.Invariant(
-                $"position: absolute; top: calc(var(--octopus-top-row-height, 34px) + 4px); right: {rightOffset:0.##}px; z-index: 48;");
+                $"position: absolute; top: calc(var(--octopus-top-row-height, 34px) + {MainCardInset + 4.0:0.##}px); right: {rightOffset:0.##}px; z-index: 48;");
         }
     }
 
@@ -1949,19 +2277,6 @@
         Func<Task<AwPluginLiveSurface?>> openSurfaceAsync)
     {
         ClosePluginPopover(bumpRender: false);
-        if (_activePluginDialog?.Surface is { } activeDialogSurface)
-        {
-            activeDialogSurface.Updated -= OnActivePluginDialogSurfaceUpdated;
-        }
-
-        _activePluginDialog = null;
-        if (_subscribedPluginHost is { } subscribedPluginHost)
-        {
-            subscribedPluginHost.WorkbenchModule.DialogOpened -= OnPluginDialogOpened;
-            subscribedPluginHost.WorkbenchModule.DialogClosed -= OnPluginDialogClosed;
-            subscribedPluginHost.Views.ViewOpened -= OnPluginHostViewOpened;
-            _subscribedPluginHost = null;
-        }
         var requestVersion = Interlocked.Increment(ref _pluginPopoverVersion);
 
         AwPluginLiveSurface? surface;
@@ -2153,6 +2468,9 @@
         DispatchUi(() => ClosePluginPopover());
     }
 
+    private void OnRemoteBotActionFailed(string botName, string reason) =>
+        Toasts.Show(reason, title: botName, severity: AwToastSeverity.Error);
+
     private void OnToastsChanged(object? sender, EventArgs e)
     {
         if (_isUnmounted)
@@ -2177,6 +2495,17 @@
 
     private void DismissToast(string toastId) => Toasts.Dismiss(toastId);
 
+    // Spend is reported from the plugin thread.
+    private void OnUsageBudgetChanged(object? sender, UsageBudgetStatus status) => DispatchUi(() =>
+    {
+        if (!_isUnmounted)
+        {
+            BumpRender();
+        }
+    });
+
+    private void OnRuntimeNotice(object? sender, string message) => Toasts.Show(message, severity: AwToastSeverity.Info);
+
     private static string ToastSeverityKey(AwToastSeverity severity) => severity switch
     {
         AwToastSeverity.Success => "success",
@@ -2198,6 +2527,7 @@
 
     private void HandleAttentionNavigateToItem(string projectId, string itemId)
     {
+        CloseFleet();
         if (IsPluginMarketplaceMode)
         {
             ClosePluginMarketplace();
@@ -2229,6 +2559,7 @@
 
     private void HandleAttentionNavigateToBotChat(string botId, string? chatId)
     {
+        CloseFleet();
         if (IsPluginMarketplaceMode)
         {
             ClosePluginMarketplace();
@@ -2253,6 +2584,7 @@
     private void HandleAttentionNavigateToBotGroup(string groupId, string? threadId)
     {
         _ = threadId;
+        CloseFleet();
         if (IsPluginMarketplaceMode)
         {
             ClosePluginMarketplace();
@@ -2282,8 +2614,183 @@
         }
     }
 
+    /// <summary>
+    /// The window buttons begin above the rail and end above the page. The page keeps the rest of their width free and has no
+    /// session to name in the capsule.
+    /// </summary>
+    private Node? BuildFleetTopLeading()
+    {
+        if (IsInsetLayout)
+        {
+            return BuildInsetTopLeading();
+        }
+
+        var isRailShown = !IsSidebarHidden || IsLeftSliding;
+        var items = new NodeList();
+        if (LeftTrafficLightInset > 0)
+        {
+            var width = Math.Max(0, LeftTrafficLightInset - (isRailShown ? OpenLeftWidth : 0));
+            items.Add(new AwWindowDragStrip
+            {
+                Chrome = ChromeController,
+                Style = FormattableString.Invariant($"width: {width:0.##}px; height: 100%; flex-shrink: 0;"),
+                DataSlot = "octopus-traffic-inset",
+            });
+        }
+        else if (ShowMacCustomCaptions)
+        {
+            items.Add(new AwWindowCaptionHost { Chrome = ChromeController });
+        }
+
+        if (!isRailShown)
+        {
+            items.Add(BuildExpandSidebarButton());
+        }
+
+        return items.Count == 0 ? null : new Div
+        {
+            Class = "octopus-collapsed-lead",
+            Attributes = { ["data-window-region"] = "client", ["data-slot"] = "fleet-top-leading" },
+            Children = items,
+        };
+    }
+
+    /// <summary>The card's top bar starts with the sidebar button; the window buttons come before it while the sidebar is hidden.</summary>
+    private Div BuildInsetTopLeading()
+    {
+        var items = new NodeList();
+        var isSidebarShown = !IsSidebarHidden || IsLeftSliding;
+        if (!isSidebarShown && LeftTrafficLightInset > 0)
+        {
+            items.Add(new AwWindowDragStrip
+            {
+                Chrome = ChromeController,
+                Style = TrafficInsetStyle,
+                DataSlot = "octopus-traffic-inset",
+            });
+        }
+        else if (!isSidebarShown && ShowMacCustomCaptions)
+        {
+            items.Add(new AwWindowCaptionHost { Chrome = ChromeController });
+        }
+
+        items.Add(isSidebarShown ? BuildCollapseSidebarButton() : BuildExpandSidebarButton());
+        return new Div
+        {
+            Class = "octopus-inset-top-leading",
+            Attributes = { ["data-window-region"] = "client", ["data-slot"] = "inset-top-leading" },
+            Children = items,
+        };
+    }
+
+    private Div BuildCollapseSidebarButton() => new()
+    {
+        Class = "octopus-dock-action-btn",
+        Attributes =
+        {
+            ["data-action"] = "toggle-sidebar",
+            ["data-window-region"] = "client",
+            ["aria-label"] = AppLangResources.Get(AppLangResourceKind.ToggleSidebar),
+        },
+        OnPointerDown = e => e.StopPropagation(),
+        OnClick = e =>
+        {
+            e.StopPropagation();
+            ToggleSidebar();
+        },
+        Children = [new Icon { Document = ArcIcons.PanelLeft, Size = "15px" }],
+    };
+
+    /// <summary>The bot list and the marketplace take the sidebar's place, so they need a way back to the projects.</summary>
+    private AwWindowDragStrip BuildInsetBackRow()
+    {
+        var back = new Div
+        {
+            Class = "octopus-inset-back",
+            Attributes =
+            {
+                ["data-action"] = "inset-back-to-projects",
+                ["data-window-region"] = "client",
+            },
+            OnPointerDown = e => e.StopPropagation(),
+            OnClick = _ =>
+            {
+                if (IsPluginMarketplaceMode)
+                {
+                    ClosePluginMarketplace();
+                }
+                else
+                {
+                    HandleBackToProjects();
+                }
+            },
+            Children =
+            [
+                new Icon { Document = ArcIcons.ChevronLeft, Size = "15px" },
+                new Text(AppLangResources.Get(AppLangResourceKind.BackToProjects)),
+            ],
+        };
+        return new AwWindowDragStrip
+        {
+            Chrome = ChromeController,
+            Class = "octopus-inset-back-row",
+            DataSlot = "octopus-inset-back-row",
+            Children = [back],
+        };
+    }
+
+    private Div BuildQuickJumpButton()
+    {
+        var label = AppLangResources.Get(AppLangResourceKind.QuickJumpButton);
+        var children = new NodeList { new Icon { Document = ArcIcons.Search, Size = "13px" } };
+        if (!IsQuickJumpCompact)
+        {
+            children.Add(new Text(label));
+            children.Add(new Div
+            {
+                Class = "octopus-quick-jump-kbd",
+                Children = [new Text(OperatingSystem.IsMacOS() ? "⌘P" : "Ctrl+P")],
+            });
+        }
+
+        return new Div
+        {
+            Class = IsQuickJumpCompact ? "octopus-dock-action-btn" : "octopus-quick-jump-btn",
+            Attributes =
+            {
+                ["data-action"] = "open-quick-jump",
+                ["data-window-region"] = "client",
+                ["aria-label"] = label,
+            },
+            OnPointerDown = e => e.StopPropagation(),
+            OnClick = e =>
+            {
+                e.StopPropagation();
+                OpenQuickJump();
+            },
+            Children = children,
+        };
+    }
+
+    /// <summary>Below this the tabs need the room more than the button's label does.</summary>
+    private bool IsQuickJumpCompact
+    {
+        get
+        {
+            var width = (Root?.ViewportSize.Width ?? 1280.0)
+                - (IsSidebarHidden ? 0.0 : OpenLeftWidth)
+                - (ShowSecondarySidebar ? RightPanelWidth : 0.0);
+            return width < 720.0;
+        }
+    }
+
     private Node? BuildWorkspaceTopLeading()
     {
+        if (IsInsetLayout)
+        {
+            return BuildInsetTopLeading();
+        }
+
         if (!IsSidebarHidden || IsLeftSliding)
         {
             return null;
@@ -2292,14 +2799,11 @@
         var items = new NodeList();
         if (LeftTrafficLightInset > 0)
         {
-            items.Add(new Div
+            items.Add(new AwWindowDragStrip
             {
+                Chrome = ChromeController,
                 Style = TrafficInsetStyle,
-                Attributes =
-                {
-                    ["data-slot"] = "octopus-traffic-inset",
-                    ["data-window-region"] = "client",
-                },
+                DataSlot = "octopus-traffic-inset",
             });
         }
         else if (ShowMacCustomCaptions)
@@ -2307,38 +2811,9 @@
             items.Add(new AwWindowCaptionHost { Chrome = ChromeController });
         }
 
-        var expandChildren = new NodeList
-        {
-            new Icon { Document = AwShellIcons.PanelLeftOpen, Size = "14px" },
-        };
-        if (HasSidebarAttention)
-        {
-            expandChildren.Add(new Div { Class = "octopus-collapsed-pip" });
-        }
-
-        var expandBtn = new Div
-        {
-            Class = "octopus-collapsed-expand",
-            Attributes =
-            {
-                ["data-action"] = "toggle-sidebar",
-                ["data-window-region"] = "client",
-                ["aria-label"] = AppLangResources.Get(AppLangResourceKind.ToggleSidebar),
-            },
-            OnPointerDown = e => e.StopPropagation(),
-            OnPointerEnter = _ => HandleCollapsedExpandPeekEnter(),
-            OnPointerLeave = _ => HandleLeftEdgePeekLeave(),
-            OnClick = e =>
-            {
-                e.StopPropagation();
-                ExpandSidebar();
-            },
-            Children = expandChildren,
-        };
-
         var capsuleChildren = new NodeList
         {
-            expandBtn,
+            BuildExpandSidebarButton(),
             new Text(ActiveSessionTitle) { Class = "octopus-collapsed-title" },
         };
 
@@ -2369,6 +2844,38 @@
         };
     }
 
+    private Div BuildExpandSidebarButton()
+    {
+        var expandChildren = new NodeList
+        {
+            new Icon { Document = AwShellIcons.PanelLeftOpen, Size = "14px" },
+        };
+        if (HasSidebarAttention)
+        {
+            expandChildren.Add(new Div { Class = "octopus-collapsed-pip" });
+        }
+
+        return new Div
+        {
+            Class = "octopus-collapsed-expand",
+            Attributes =
+            {
+                ["data-action"] = "toggle-sidebar",
+                ["data-window-region"] = "client",
+                ["aria-label"] = AppLangResources.Get(AppLangResourceKind.ToggleSidebar),
+            },
+            OnPointerDown = e => e.StopPropagation(),
+            OnPointerEnter = _ => HandleCollapsedExpandPeekEnter(),
+            OnPointerLeave = _ => HandleLeftEdgePeekLeave(),
+            OnClick = e =>
+            {
+                e.StopPropagation();
+                ExpandSidebar();
+            },
+            Children = expandChildren,
+        };
+    }
+
     private Node BuildWorkspaceTopTrailing()
     {
         var items = new NodeList();
@@ -2395,8 +2902,13 @@
             });
         }
 
-        // RunConfigs Play button (when a project is active)
-        if (!IsBotMode && !IsPluginMarketplaceMode && HasCurrentProject)
+        if (IsInsetLayout)
+        {
+            items.Add(BuildQuickJumpButton());
+        }
+
+        // RunConfigs Play button (when a local project is active)
+        if (!IsBotMode && !IsPluginMarketplaceMode && !IsFleetMode && HasCurrentProject && Runtime?.CurrentProject?.RemoteHost is not { Length: > 0 })
         {
             items.Add(new Div
             {
@@ -2422,7 +2934,7 @@
         // Right panel toggle button (visible in workspace top-right only when right panel is closed)
         if (!ShowSecondarySidebar)
         {
-            items.Add(new Div
+            if (!IsFleetMode) items.Add(new Div
             {
                 Class = "octopus-dock-action-btn",
                 Attributes =
@@ -2469,7 +2981,8 @@
             children.Add(new Icon { Document = AwPluginIconCatalog.Resolve(indicator.IconName), Size = "13px" });
         }
 
-        var label = !string.IsNullOrWhiteSpace(indicator.Text) ? indicator.Text : indicator.Title;
+        // A plugin that sets no text wants just its icon or ring; the title only stands in when there is nothing else to show.
+        var label = !string.IsNullOrWhiteSpace(indicator.Text) ? indicator.Text : children.Count == 0 ? indicator.Title : null;
         if (!string.IsNullOrWhiteSpace(label))
         {
             children.Add(new Text(label));
@@ -2478,16 +2991,16 @@
         var indicatorKey = $"indicator:{indicator.PluginId}:{indicator.Id}";
         var isPopoverActive = string.Equals(_activePluginPopoverKey, indicatorKey, StringComparison.Ordinal);
 
-        return new Div
+        var tip = !string.IsNullOrWhiteSpace(indicator.Tooltip) ? indicator.Tooltip : indicator.Title;
+        var pill = new Div
         {
-            Key = $"ind-{indicator.PluginId}-{indicator.Id}",
             Class = isPopoverActive ? "octopus-indicator-pill active" : "octopus-indicator-pill",
             Attributes =
             {
                 ["data-slot"] = "octopus-plugin-indicator",
                 ["data-indicator-id"] = indicator.Id,
                 ["data-window-region"] = "client",
-                ["aria-label"] = indicator.Tooltip ?? indicator.Title,
+                ["aria-label"] = tip,
             },
             OnPointerDown = e => e.StopPropagation(),
             OnClick = e =>
@@ -2496,6 +3009,15 @@
                 HandlePluginIndicatorClicked(captured);
             },
             Children = children,
+        };
+
+        return new Tooltip
+        {
+            Key = $"ind-{indicator.PluginId}-{indicator.Id}",
+            Content = isPopoverActive ? null : tip,
+            Side = global::AwAUI.Controls.Primitives.Side.Bottom,
+            SideOffset = 6f,
+            Children = new NodeList { pill },
         };
     }
 
@@ -2884,6 +3406,7 @@
         if (AgentUpdates is not null) AgentUpdates.Changed += OnAgentUpdatesChanged;
         AwShellStyles.EnsureRegistered();
         AwSidebarStyles.EnsureRegistered();
+        _ = AwMenuViewportClamper.Attach(Root);
         RestoreSplitterWidthsFromSettings();
 
         if (Runtime is null)
@@ -2894,6 +3417,9 @@
         else
         {
             Runtime.StateChanged += OnShellChildStateChanged;
+            Runtime.NoticeRaised += OnRuntimeNotice;
+            _subscribedBudgetGuard = Runtime.UsageBudget;
+            _subscribedBudgetGuard?.Changed += OnUsageBudgetChanged;
             Runtime.SessionDetachRequested += OnRuntimeSessionDetachRequested;
             Runtime.IsSessionDetachedCheck = DetachedWindows.IsDetached;
             Runtime.TryFocusDetachedSession = DetachedWindows.Focus;
@@ -2926,6 +3452,11 @@
         var toasts = Toasts;
         _subscribedToasts = toasts;
         toasts.Changed += OnToastsChanged;
+        if (Runtime?.BotBridge is { } remoteEdits)
+        {
+            _subscribedRemoteEdits = remoteEdits;
+            remoteEdits.RemoteActionFailed += OnRemoteBotActionFailed;
+        }
 
         var activityService = ActivityService
             ?? (Runtime is not null && Octopus.App.Composition.AwAppHost.IsInitialized
@@ -2942,6 +3473,11 @@
             || Runtime?.PluginHost?.WorkbenchModule is not null
             || Runtime?.PlatformServices is not null)
         {
+            var isHeadless = IsHeadlessPlatform(Runtime?.PlatformServices.Platform)
+                || HostWindow?.GetType().Name.Contains("Headless", StringComparison.OrdinalIgnoreCase) == true;
+            var systemNotifications = !isHeadless && Octopus.App.Composition.AwAppHost.IsInitialized
+                ? Octopus.App.Composition.AwAppHost.TryGetExisting<Octopus.Platform.ISystemNotificationService>()
+                : null;
             _attentionNotifier = new AwAgentAttentionNotifier(
                 toasts: toasts,
                 activity: activityService,
@@ -2949,6 +3485,7 @@
                 bots: Runtime?.BotBridge?.BotService,
                 settings: EffectiveSettings,
                 platformServices: Runtime?.PlatformServices,
+                systemNotifications: systemNotifications,
                 pluginWorkbenchApi: Runtime?.PluginHost?.WorkbenchModule,
                 resolvePluginHost: id => Runtime?.PluginHost?.Manager.Find(id),
                 isWindowFocused: () => (ChromeController.Window ?? HostWindow) is { IsActive: true, IsVisible: true },
@@ -2972,6 +3509,7 @@
             else
             {
                 ArcTheme.Attach(Root);
+                AwThemeService.ApplyGlobalScrollbarStyle(Root);
             }
         }
 
@@ -3004,7 +3542,7 @@
             sidebar.SettingsRequested += OnLocalSettingsRequested;
         }
 
-        layout.Changed += OnShellChildStateChanged;
+        layout.Changed += OnLayoutStateChanged;
         AppLangResources.LanguageChanged += OnLanguageChanged;
 
         _lastLeftHidden = IsSidebarHidden;
@@ -3144,6 +3682,12 @@
         _attentionNotifier?.Dispose();
         _attentionNotifier = null;
 
+        if (_subscribedRemoteEdits is not null)
+        {
+            _subscribedRemoteEdits.RemoteActionFailed -= OnRemoteBotActionFailed;
+            _subscribedRemoteEdits = null;
+        }
+
         if (_subscribedToasts is not null)
         {
             _subscribedToasts.Changed -= OnToastsChanged;
@@ -3167,6 +3711,9 @@
         if (Runtime is not null)
         {
             Runtime.StateChanged -= OnShellChildStateChanged;
+            Runtime.NoticeRaised -= OnRuntimeNotice;
+            _subscribedBudgetGuard?.Changed -= OnUsageBudgetChanged;
+            _subscribedBudgetGuard = null;
             Runtime.SessionDetachRequested -= OnRuntimeSessionDetachRequested;
             Runtime.IsSessionDetachedCheck = null;
             Runtime.TryFocusDetachedSession = null;
@@ -3189,7 +3736,7 @@
             sidebar.SettingsRequested -= OnLocalSettingsRequested;
         }
 
-        EffectiveLayoutState.Changed -= OnShellChildStateChanged;
+        EffectiveLayoutState.Changed -= OnLayoutStateChanged;
         AppLangResources.LanguageChanged -= OnLanguageChanged;
 
         DisposePluginPanelCaches();
@@ -3421,6 +3968,13 @@
         OnShellChildStateChanged(sender, e);
     }
 
+    private void OnLayoutStateChanged(object? sender, EventArgs e)
+    {
+        // The inset layout has its own colors and row heights. Unchanged settings return at once.
+        EffectiveThemeService?.ApplyCurrent();
+        OnShellChildStateChanged(sender, e);
+    }
+
     private void OnShellChildStateChanged(object? sender, EventArgs e)
     {
         _ = _collapsedAdapter?.State.Value;
@@ -3463,7 +4017,15 @@
     {
         if (ProjectDock is not null)
         {
-            _ = ProjectDock.CloseTabAsync(session.Id, force: true);
+            if (ProjectDock.Panes.ContainsKey(session.Id))
+            {
+                _ = ProjectDock.CloseTabAsync(session.Id, force: true);
+            }
+            else
+            {
+                _ = TabRegistry.ReleaseAsync(session.Id);
+                ProjectDock.Project.Items.RemoveAll(i => string.Equals(i.Id, session.Id, StringComparison.Ordinal));
+            }
         }
 
         BumpRender();
@@ -3489,7 +4051,6 @@
         _launcherTargetWorkspaceId = workspaceId;
         _launcherAnchorX = (IsSidebarHidden ? 16.0 : OpenLeftWidth + 16.0);
         _launcherAnchorY = 148.0;
-        _isLauncherSubPanelExpanded = false;
         if (Runtime is not null)
         {
             Runtime.OpenLauncher();
@@ -3544,6 +4105,8 @@
 
         BumpRender();
     }
+
+    private void CloseFleet() => Runtime?.CloseFleet();
 
     private void OnPluginMarketplaceRequested(object? sender, EventArgs e)
     {
@@ -3697,11 +4260,16 @@
         var projectId = EffectiveSidebarState.CurrentProject?.Id ?? string.Empty;
         var existingSession = EffectiveSidebarState.GetAllSessions(projectId)
             .FirstOrDefault(s => string.Equals(s.Id, pane.Id, StringComparison.Ordinal));
+        var resolvedKind = Runtime?.CurrentProject?.Items
+            .FirstOrDefault(i => string.Equals(i.Id, pane.Id, StringComparison.Ordinal))?.Kind
+            ?? (pane.Id.StartsWith("file-", StringComparison.Ordinal) || pane.Id.StartsWith("diff-", StringComparison.Ordinal)
+                ? ProjectItemKind.File
+                : ProjectItemKind.Agent);
         var session = existingSession ?? new AwSessionRowItem(
             pane.Id,
             projectId,
             pane.Title,
-            ProjectItemKind.Agent);
+            resolvedKind);
         _ = DetachSession(session);
     }
 
@@ -3720,17 +4288,45 @@
         PhysicalKey physicalKey,
         string? key,
         KeyModifiers modifiers,
-        bool? useMacConventions = null) =>
-        AwShellKeyboardDispatcher.Dispatch(
+        bool? useMacConventions = null)
+    {
+        var overrides = EffectiveSettings?.Current.ShortcutOverrides;
+        if (EffectiveDialogs.IsOpen)
+        {
+            var command = AwShellKeyboardDispatcher.ResolveCommand(
+                physicalKey,
+                key,
+                modifiers,
+                overrides,
+                useMacConventions);
+            if (command == AwShellShortcutCommand.Escape || IsEscapeKey(physicalKey, key))
+            {
+                EffectiveDialogs.Cancel();
+                BumpRender();
+                return true;
+            }
+
+            return false;
+        }
+
+        return AwShellKeyboardDispatcher.Dispatch(
             physicalKey,
             key,
             modifiers,
             CreateShortcutActions(),
-            EffectiveSettings?.Current.ShortcutOverrides,
+            overrides,
             useMacConventions);
+    }
 
     public bool TryDismissTopmostOverlay()
     {
+        if (EffectiveDialogs.IsOpen)
+        {
+            EffectiveDialogs.Cancel();
+            BumpRender();
+            return true;
+        }
+
         if (IsExternalImportOpen)
         {
             CloseExternalImport();
@@ -3765,19 +4361,6 @@
                 break;
             case AwShellOverlayKind.PluginPopover:
                 ClosePluginPopover(bumpRender: false);
-        if (_activePluginDialog?.Surface is { } activeDialogSurface)
-        {
-            activeDialogSurface.Updated -= OnActivePluginDialogSurfaceUpdated;
-        }
-
-        _activePluginDialog = null;
-        if (_subscribedPluginHost is { } subscribedPluginHost)
-        {
-            subscribedPluginHost.WorkbenchModule.DialogOpened -= OnPluginDialogOpened;
-            subscribedPluginHost.WorkbenchModule.DialogClosed -= OnPluginDialogClosed;
-            subscribedPluginHost.Views.ViewOpened -= OnPluginHostViewOpened;
-            _subscribedPluginHost = null;
-        }
                 break;
             case AwShellOverlayKind.AccountMenu:
                 CloseAccountMenu();
@@ -3806,25 +4389,45 @@
     private void HandlePreviewKeyDown(global::AwAUI.UI.KeyEvent e)
     {
         _promptScheduler?.NotifyUserInput();
-        if (_isUnmounted || e.DefaultPrevented || e.IsPropagationStopped || IsShortcutRecorderFocused(e.Target))
+        if (_isUnmounted || e.DefaultPrevented || e.IsPropagationStopped)
         {
             return;
         }
 
         var overrides = EffectiveSettings?.Current.ShortcutOverrides;
         var command = AwShellKeyboardDispatcher.ResolveCommand(e, overrides);
-        if (command == AwShellShortcutCommand.None)
+        if (EffectiveDialogs.IsOpen)
         {
-            if (!EffectiveDialogs.IsOpen)
+            if (command == AwShellShortcutCommand.Escape || IsEscapeKey(e))
             {
-                _ = Runtime?.PluginHost?.Keybindings.TryHandleKeyDown(e);
+                if (!IsInsideModalDialogHost(e.Target))
+                {
+                    e.PreventDefault();
+                    e.StopPropagation();
+                    EffectiveDialogs.Cancel();
+                    BumpRender();
+                }
+
+                return;
+            }
+
+            if (command != AwShellShortcutCommand.None && !IsInsideModalDialogHost(e.Target))
+            {
+                e.PreventDefault();
+                e.StopPropagation();
             }
 
             return;
         }
 
-        if (EffectiveDialogs.IsOpen)
+        if (IsShortcutRecorderFocused(e.Target))
         {
+            return;
+        }
+
+        if (command == AwShellShortcutCommand.None)
+        {
+            _ = Runtime?.PluginHost?.Keybindings.TryHandleKeyDown(e);
             return;
         }
 
@@ -3855,16 +4458,60 @@
     private void HandleShellKeyDown(global::AwAUI.UI.KeyEvent e)
     {
         _promptScheduler?.NotifyUserInput();
-        if (e.DefaultPrevented || e.IsPropagationStopped || IsShortcutRecorderFocused(e.Target))
+        if (e.DefaultPrevented || e.IsPropagationStopped)
         {
             return;
         }
 
-        AwShellKeyboardDispatcher.Dispatch(e, CreateShortcutActions(), EffectiveSettings?.Current.ShortcutOverrides);
-        if (!e.DefaultPrevented && !EffectiveDialogs.IsOpen)
+        var overrides = EffectiveSettings?.Current.ShortcutOverrides;
+        if (EffectiveDialogs.IsOpen)
+        {
+            if (AwShellKeyboardDispatcher.ResolveCommand(e, overrides) == AwShellShortcutCommand.Escape
+                || IsEscapeKey(e))
+            {
+                e.PreventDefault();
+                e.StopPropagation();
+                EffectiveDialogs.Cancel();
+                BumpRender();
+            }
+
+            return;
+        }
+
+        if (IsShortcutRecorderFocused(e.Target))
+        {
+            return;
+        }
+
+        AwShellKeyboardDispatcher.Dispatch(e, CreateShortcutActions(), overrides);
+        if (!e.DefaultPrevented)
         {
             _ = Runtime?.PluginHost?.Keybindings.TryHandleKeyDown(e);
         }
+    }
+
+    private static bool IsEscapeKey(global::AwAUI.UI.KeyEvent e) =>
+        IsEscapeKey(e.PhysicalKey, e.Key);
+
+    private static bool IsEscapeKey(PhysicalKey physicalKey, string? key) =>
+        physicalKey == PhysicalKey.Escape || string.Equals(key, "Escape", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsInsideModalDialogHost(global::AwAUI.UI.Element? target)
+    {
+        var current = target;
+        while (current is not null)
+        {
+            var slot = current.GetAttribute("data-slot");
+            if (string.Equals(slot, "modal-dialog-host", StringComparison.Ordinal)
+                || string.Equals(slot, "modal-dialog-card", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            current = current.Parent;
+        }
+
+        return false;
     }
 
     private static bool IsShortcutRecorderFocused(global::AwAUI.UI.Element? target)
@@ -3897,14 +4544,57 @@
         SplitWorkspaceRight = HandleSplitActiveWorkspaceRight,
         PreviousTab = () => CycleActiveTab(-1),
         NextTab = () => CycleActiveTab(1),
+        NavigateBack = HandleNavigateBackTab,
+        NavigateForward = HandleNavigateForwardTab,
         SelectTab = SelectActiveTab,
         TogglePluginMarketplace = TogglePluginMarketplaceShortcut,
         NewBot = TriggerNewBotShortcut,
         DismissTopmostOverlay = TryDismissTopmostOverlay,
     };
 
+    private void HandleNavigateBackTab()
+    {
+        if (Runtime?.NavigateBackTab() == true)
+        {
+            BumpRender();
+        }
+    }
+
+    private void HandleNavigateForwardTab()
+    {
+        if (Runtime?.NavigateForwardTab() == true)
+        {
+            BumpRender();
+        }
+    }
+
+    private void HandleShellPointerDown(PointerEvent e)
+    {
+        // Support W3C auxiliary mouse Back (8) / Forward (16) button masks whenever the platform reports them (#524).
+        var rawButton = (int)e.Button;
+        if (rawButton == 8)
+        {
+            if (Runtime?.NavigateBackTab() == true)
+            {
+                e.PreventDefault();
+                e.StopPropagation();
+                BumpRender();
+            }
+        }
+        else if (rawButton == 16)
+        {
+            if (Runtime?.NavigateForwardTab() == true)
+            {
+                e.PreventDefault();
+                e.StopPropagation();
+                BumpRender();
+            }
+        }
+    }
+
     private void CreateNewDefaultAgentShortcut()
     {
+        CloseFleet();
         if (IsBotMode)
         {
             CreateNewBotChatTab();
@@ -3930,6 +4620,8 @@
 
     private void CycleActiveTab(int delta)
     {
+        if (IsFleetMode) return;
+
         var changed = false;
         if (IsBotMode)
         {
@@ -3960,6 +4652,8 @@
 
     private void SelectActiveTab(int oneBasedIndex)
     {
+        if (IsFleetMode) return;
+
         var changed = false;
         if (IsBotMode)
         {
@@ -3999,6 +4693,7 @@
 
     private void TriggerNewBotShortcut()
     {
+        CloseFleet();
         if (IsPluginMarketplaceMode)
         {
             ClosePluginMarketplace();
@@ -4035,6 +4730,7 @@
 
     private void CreateNewTabShortcut()
     {
+        CloseFleet();
         if (IsBotMode)
         {
             CreateNewBotChatTab();
@@ -4047,6 +4743,13 @@
 
     private void CloseActiveTab()
     {
+        // The tabs are hidden behind the page; the page itself is what the user sees and means.
+        if (IsFleetMode)
+        {
+            CloseFleet();
+            return;
+        }
+
         if (IsBotMode)
         {
             if (EffectiveBotDock is { } botDock && botDock.ActivePane is { } botPane)
@@ -4518,26 +5221,40 @@
 
     private void OpenLayoutCustomizer() => EffectiveLayoutState.Open();
 
-    private double? _savedRightPanelWidthBeforeDesktop;
+    [State]
+    private CloudBotTarget _floatingCloudDesktopTarget = CloudBotTarget.NotCloud;
 
-    private void ToggleRightPanel() => EffectiveLayoutState.ToggleSecondarySidebar();
+    private bool IsCloudDesktopFloatingOpenForSelectedBot =>
+        FloatingCloudDesktopTarget.IsCloud
+        && string.Equals(
+            FloatingCloudDesktopTarget.HostDeviceId,
+            CloudBotTargetResolver.Resolve(SelectedBot, EffectiveSidebarState.CurrentDevice).HostDeviceId,
+            StringComparison.Ordinal);
 
-    private void HandleCloudDesktopExpandRequested(bool expanded)
+    private void ToggleRightPanel()
     {
-        if (expanded)
+        EffectiveLayoutState.ToggleSecondarySidebar();
+        if (EffectiveLayoutState.ShowSecondarySidebar)
         {
-            _savedRightPanelWidthBeforeDesktop ??= RightPanelWidth;
-            RightPanelWidth = Math.Max(RightPanelWidth, 760.0);
+            Runtime?.FlushDeferredExplorerRefreshIfVisible();
         }
-        else if (_savedRightPanelWidthBeforeDesktop is { } saved)
+    }
+
+    private void HandleOpenCloudDesktopRequested(CloudBotTarget target)
+    {
+        if (!target.IsCloud)
         {
-            _savedRightPanelWidthBeforeDesktop = null;
-            RightPanelWidth = Math.Clamp(saved, 220.0, 520.0);
+            return;
         }
 
-        if (Runtime is not null)
+        if (FloatingCloudDesktopTarget.IsCloud
+            && string.Equals(FloatingCloudDesktopTarget.HostDeviceId, target.HostDeviceId, StringComparison.Ordinal))
         {
-            Runtime.ExplorerState.AvailableTabBarWidth = RightPanelWidth;
+            FloatingCloudDesktopTarget = CloudBotTarget.NotCloud;
+        }
+        else
+        {
+            FloatingCloudDesktopTarget = target;
         }
     }
 
@@ -4580,7 +5297,6 @@
         _launcherTargetWorkspaceId = null;
         _launcherAnchorX = anchorX;
         _launcherAnchorY = anchorY;
-        _isLauncherSubPanelExpanded = false;
         if (Runtime is not null)
         {
             if (Runtime.IsLauncherOpen)
@@ -4710,7 +5426,20 @@
             agentId,
             activate: true,
             workingDirectory: ResolveBotWorkingDirectory(bot, chat),
-            acpSessionId: ResolveBotChatSessionId(chat));
+            acpSessionId: ResolveBotChatSessionId(chat),
+            launch: ResolveBotChatLaunchOptions(bot, chat, agentId, chatId));
+    }
+
+    private Octopus.Core.Agents.AgentLaunchOptions? ResolveBotChatLaunchOptions(
+        BotDefinition? bot,
+        BotChat? chat,
+        string? agentId,
+        string chatId)
+    {
+        var backingItem = bot is not null
+            ? Runtime?.BotBridge?.FindBackingChatItem(bot.Id, chatId)
+            : null;
+        return AwBotDockController.ResolveChatLaunchOptions(bot, chat, agentId, backingItem?.Launch);
     }
 
     private static BotChat? ResolvePreferredBotChat(BotDefinition bot)
@@ -4755,6 +5484,75 @@
         }
 
         return activeOpen ?? homeOpen ?? firstOpen ?? homeAny ?? firstAny;
+    }
+
+    private async Task HandleReconnectRemoteBotAsync(BotDefinition bot, CancellationToken cancellationToken)
+    {
+        if (Runtime is null)
+        {
+            return;
+        }
+
+        var hostId = ResolveRemoteBotHostId(bot);
+        if (string.IsNullOrWhiteSpace(hostId))
+        {
+            return;
+        }
+
+        var isCloud = CloudBotTargetResolver.Resolve(bot, EffectiveSidebarState.CurrentDevice).IsCloud
+            || Runtime.RemoteHost?.ClientRuntime?.IsCloudHost(hostId) == true;
+        await Runtime.ConnectAndSyncRemoteDeviceAsync(hostId, isCloud: isCloud, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private AwRemoteBotConversationView BuildRemoteBotConversation(BotDefinition bot, string chatId, bool isDetached) => new()
+    {
+        Bot = bot,
+        Client = ResolveRemoteBotClient(bot),
+        RemoteHostId = ResolveRemoteBotHostId(bot),
+        RemoteItemId = chatId,
+        BotName = bot.Name,
+        HostName = ResolveRemoteBotHostName(bot),
+        MarkdownServices = AwMarkdownServicesFactory.Shared,
+        OnReconnectAsync = ct => HandleReconnectRemoteBotAsync(bot, ct),
+        OnLinkClicked = target => HandleRemoteBotLinkClicked(bot, target),
+        OnCopyMessageText = HandleCopyRemoteBotText,
+        OnConfigureRemoteChannel = HandleOpenChannelModal,
+        OnDetachSession = isDetached || string.IsNullOrWhiteSpace(chatId) ? null : () => DetachRemoteBotChat(bot, chatId),
+    };
+
+    private static string ResolveRemoteBotChatTitle(BotDefinition bot, string chatId) =>
+        bot.Chats.FirstOrDefault(c => string.Equals(c.Id, chatId, StringComparison.Ordinal))?.DisplayTitle is { Length: > 0 } title
+            ? title
+            : bot.Name;
+
+    /// <summary>
+    /// A remote chat is no dock pane, and everything about it but the draft lives on its device: its window gets a view
+    /// of its own, and the main window shows the placeholder until that closes.
+    /// </summary>
+    internal void DetachRemoteBotChat(BotDefinition bot, string chatId)
+    {
+        var botId = bot.Id;
+        var detached = DetachedWindows.Detach(
+            new DetachedSessionWindowModel(
+                chatId,
+                DetachedSessionKind.BotChat,
+                ResolveRemoteBotChatTitle(bot, chatId),
+                bot.Name,
+                bot.AgentId),
+            _ => new AwDetachedRemoteBotView
+            {
+                Runtime = Runtime,
+                BuildConversation = () => EffectiveBots.FirstOrDefault(b => string.Equals(b.Id, botId, StringComparison.Ordinal)) is { } current
+                    ? BuildRemoteBotConversation(current, chatId, isDetached: true)
+                    : null,
+            },
+            _ => BumpRender(),
+            owner: ChromeController.Window ?? HostWindow);
+        if (detached)
+        {
+            BumpRender();
+        }
     }
 
     private RemoteHostClient? ResolveRemoteBotClient(BotDefinition bot) =>
@@ -4807,7 +5605,8 @@
     {
         if (!string.IsNullOrWhiteSpace(target) && Runtime is not null)
         {
-            Runtime.HandleAgentLinkClicked(target, ResolveBotWorkingDirectory(bot, null) ?? string.Empty);
+            // The paths a remote bot mentions are on its own device, not here.
+            Runtime.HandleAgentLinkClicked(target, ResolveBotWorkingDirectory(bot, null) ?? string.Empty, allowLocalPaths: false);
         }
     }
 
@@ -4859,15 +5658,12 @@
         {
             if (connected)
             {
-                bridge.BotService.AddConnector(bot.Id, appId);
+                bridge.AddConnector(bot.Id, appId);
             }
             else if (bot.Connectors.FirstOrDefault(c => string.Equals(c.AppId, appId, StringComparison.OrdinalIgnoreCase)) is { } existing)
             {
-                bridge.BotService.RemoveConnector(bot.Id, existing.Id);
+                bridge.RemoveConnector(bot.Id, existing.Id);
             }
-
-            bridge.BotStore.Flush();
-            bridge.PassiveSync();
         }
         else
         {
@@ -4964,6 +5760,12 @@
 
     private void HandleSelectBot(string botId)
     {
+        // A group names a remote member by device and Bot; the Bot itself is listed under its own id.
+        if (Octopus.Core.Bots.BotGroupMemberIdentity.TryParse(botId, out _, out var sourceBotId))
+        {
+            botId = sourceBotId;
+        }
+
         SelectedBotId = botId;
         BotSubMode = "bot";
         Runtime?.BotBridge?.SelectBot(botId);
@@ -5013,7 +5815,8 @@
             agentId,
             activate: true,
             workingDirectory: ResolveBotWorkingDirectory(bot, chat),
-            acpSessionId: ResolveBotChatSessionId(chat));
+            acpSessionId: ResolveBotChatSessionId(chat),
+            launch: ResolveBotChatLaunchOptions(bot, chat, agentId, chatId));
         BumpRender();
     }
 
@@ -5035,7 +5838,8 @@
             agentId,
             activate: true,
             workingDirectory: ResolveBotWorkingDirectory(bot, created),
-            acpSessionId: ResolveBotChatSessionId(created));
+            acpSessionId: ResolveBotChatSessionId(created),
+            launch: ResolveBotChatLaunchOptions(bot, created, agentId, chatId));
         BumpRender();
     }
 
@@ -5067,17 +5871,57 @@
         BumpRender();
     }
 
-    private void HandleDeleteBot(string botId)
+    internal void HandleDeleteBot(string botId)
     {
         if (Runtime?.BotBridge is { } bridge)
         {
-            bridge.DeleteBot(botId);
+            if (bridge.IsRemoteBot(botId))
+            {
+                _ = HandleDeleteRemoteBotAsync(bridge, botId);
+                return;
+            }
+
+            if (!bridge.DeleteBot(botId))
+            {
+                return;
+            }
         }
         else
         {
             LocalBots.RemoveAll(b => string.Equals(b.Id, botId, StringComparison.Ordinal));
         }
 
+        FinalizeDeletedBotUi(botId);
+    }
+
+    private async Task HandleDeleteRemoteBotAsync(Octopus.App.Bots.Live.AwBotRuntimeBridge bridge, string botId)
+    {
+        bool deleted;
+        try
+        {
+            deleted = await bridge.DeleteBotAsync(botId).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        if (!deleted || _isUnmounted)
+        {
+            return;
+        }
+
+        DispatchUi(() =>
+        {
+            if (!_isUnmounted)
+            {
+                FinalizeDeletedBotUi(botId);
+            }
+        });
+    }
+
+    private void FinalizeDeletedBotUi(string botId)
+    {
         Runtime?.ReleaseBotDock(botId);
         if (_localBotDocksByBotId.Remove(botId, out var localDock))
         {
@@ -5089,7 +5933,7 @@
 
         if (string.Equals(SelectedBotId, botId, StringComparison.Ordinal))
         {
-            SelectedBotId = EffectiveBots.FirstOrDefault()?.Id ?? "";
+            SelectedBotId = Runtime?.BotBridge?.SelectedBotId ?? EffectiveBots.FirstOrDefault()?.Id ?? "";
         }
 
         SyncBotModeAutoOpen();
@@ -5155,7 +5999,7 @@
         }
 
         var bot = EffectiveBots.FirstOrDefault(b => string.Equals(b.Id, botId, StringComparison.Ordinal));
-        if (bot is null)
+        if (bot is null || AwBotUiHelpers.IsRemote(bot))
         {
             return;
         }
@@ -5177,7 +6021,7 @@
         }
 
         var bot = EffectiveBots.FirstOrDefault(b => string.Equals(b.Id, botId, StringComparison.Ordinal));
-        if (bot is not null && Runtime?.BotBridge is { } bridge)
+        if (bot is not null && !AwBotUiHelpers.IsRemote(bot) && Runtime?.BotBridge is { } bridge)
         {
             var homePath = bridge.Home.EnsureHome(bot);
             Runtime.RevealPathInFileManager(homePath);
@@ -5260,7 +6104,15 @@
 
     private void HandleOpenBotConnectors() => BotSubMode = "connectors";
 
-    private void HandleOpenBotRoots() => BotSubMode = "roots";
+    private void HandleOpenBotRoots()
+    {
+        if (SelectedBot is { } bot && AwBotUiHelpers.IsRemote(bot))
+        {
+            return;
+        }
+
+        BotSubMode = "roots";
+    }
 
     private void HandleOpenNewBotModal() => ActiveBotModal = "new-bot";
 
@@ -5281,23 +6133,7 @@
     {
         if (SelectedBot is { } bot && Runtime?.BotBridge is { } bridge)
         {
-            var changed = bridge.BotService.MutateChannels(bot.Id, channels =>
-            {
-                var target = channels.FirstOrDefault(c => string.Equals(c.Id, entry.Id, StringComparison.Ordinal));
-                if (target is null || target.Enabled == enabled)
-                {
-                    return false;
-                }
-
-                target.Enabled = enabled;
-                return true;
-            });
-
-            if (changed)
-            {
-                bridge.BotStore.Flush();
-                bridge.PassiveSync();
-            }
+            _ = bridge.UpdateChannelAsync(bot.Id, entry.Id, target => target.Enabled = enabled, restartRuntime: true);
         }
         else
         {
@@ -5325,14 +6161,7 @@
     {
         if (SelectedBot is { } bot && Runtime?.BotBridge is { } bridge)
         {
-            var changed = bridge.BotService.MutateChannels(bot.Id, channels =>
-                channels.RemoveAll(c => string.Equals(c.Id, entry.Id, StringComparison.Ordinal)) > 0);
-
-            if (changed)
-            {
-                bridge.BotStore.Flush();
-                bridge.PassiveSync();
-            }
+            _ = bridge.DeleteChannelAsync(bot.Id, entry.Id);
         }
         else
         {
@@ -5729,18 +6558,25 @@
     private int ComputeWorkspaceChromeKey()
     {
         var hc = new HashCode();
+        hc.Add(IsInsetLayout);
+        hc.Add(IsInsetLayout && IsQuickJumpCompact);
         hc.Add(IsSidebarHidden);
         hc.Add(IsLeftSliding);
         hc.Add(LeftTrafficLightInset);
         hc.Add(ShowMacCustomCaptions);
         hc.Add(ShowWindowsCustomCaptions);
         hc.Add(ChromeController.IsMaximized);
-        hc.Add(HasSidebarAttention);
-        hc.Add(ActiveSessionTitle, StringComparer.Ordinal);
-        hc.Add(ActiveSessionSubtitle, StringComparer.Ordinal);
+        if (IsSidebarHidden && !IsLeftSliding)
+        {
+            hc.Add(HasSidebarAttention);
+            hc.Add(ActiveSessionTitle, StringComparer.Ordinal);
+            hc.Add(ActiveSessionSubtitle, StringComparer.Ordinal);
+        }
+
         hc.Add(ShowSecondarySidebar);
         hc.Add(IsBotMode);
         hc.Add(IsPluginMarketplaceMode);
+        hc.Add(IsFleetMode);
         hc.Add(HasCurrentProject);
         hc.Add(Runtime is { IsRunConfigsOpen: true });
         hc.Add(_activePluginPopoverKey, StringComparer.Ordinal);
@@ -5763,7 +6599,9 @@
             hc.Add(ind.IconName, StringComparer.Ordinal);
         }
 
-        return hc.ToHashCode();
+        var hash = hc.ToHashCode();
+        // Reserve 0 exclusively for inactive warm workspaces so switching hidden -> active always invalidates chrome.
+        return hash == 0 ? 1 : hash;
     }
 
     private int ComputeRightPanelChromeKey() =>
@@ -5884,7 +6722,12 @@
     private void HandleBotGroupCreated(AwBotGroupEntry group)
     {
         var selectedId = group.Id;
-        if (Runtime?.BotBridge is { } bridge
+        if (Runtime?.BotBridge is { } live && live.GroupService?.FindGroup(group.Id) is not null)
+        {
+            // The dialog has already created it; creating it here made a second group.
+            live.SelectGroup(group.Id);
+        }
+        else if (Runtime?.BotBridge is { } bridge
             && bridge.CreateGroup(new CreateBotGroupRequest(
                 Name: group.Name,
                 BotIds: group.MemberBotIds,
@@ -5906,23 +6749,8 @@
 
     private void HandleBotWorkItemCreated(BotWorkItem item)
     {
-        if (SelectedBot is { } bot && Runtime?.BotBridge is { } bridge)
-        {
-            _ = bridge.AddWorkItem(
-                bot.Id,
-                item.Title,
-                status: item.Status,
-                startAt: item.StartAt,
-                dueAt: item.DueAt,
-                isAllDay: item.IsAllDay,
-                priority: item.Priority,
-                progress: item.Progress,
-                question: item.Question,
-                options: item.Options,
-                chatId: item.ChatId,
-                meta: item.Meta);
-        }
-        else
+        // The dialog saves through the bridge itself; only the bridge-less preview keeps the item here.
+        if (Runtime?.BotBridge is null)
         {
             SelectedBot?.Items.Add(item);
         }
@@ -5935,36 +6763,39 @@
     {
         if (SelectedBot is { } bot && Runtime?.BotBridge is { } bridge)
         {
-            var changed = bridge.BotService.MutateChannels(bot.Id, channels =>
+            if (!AwBotUiHelpers.IsRemote(bot))
             {
-                if (channels.Any(c => string.Equals(c.Id, entry.Id, StringComparison.Ordinal)))
+                var changed = bridge.BotService.MutateChannels(bot.Id, channels =>
                 {
-                    return false;
-                }
+                    if (channels.Any(c => string.Equals(c.Id, entry.Id, StringComparison.Ordinal)))
+                    {
+                        return false;
+                    }
 
-                channels.Add(new Octopus.Core.Bots.Channels.BotChannelBinding
-                {
-                    Id = entry.Id,
-                    ProviderId = entry.Platform,
-                    DisplayName = entry.DisplayName,
-                    Enabled = entry.IsConnected,
-                    Permission = Octopus.Core.Bots.Channels.ChannelPermissions.Normalize(entry.PermissionMode),
-                    Access = new Octopus.Core.Bots.Channels.ChannelAccess
+                    channels.Add(new Octopus.Core.Bots.Channels.BotChannelBinding
                     {
-                        GroupPolicy = Octopus.Core.Bots.Channels.ChannelGroupPolicies.Normalize(entry.GroupPolicy),
-                    },
-                    Delivery = new Octopus.Core.Bots.Channels.ChannelDelivery
-                    {
-                        StreamMode = Octopus.Core.Bots.Channels.ChannelStreamModes.Normalize(entry.DeliveryMode),
-                    },
+                        Id = entry.Id,
+                        ProviderId = entry.Platform,
+                        DisplayName = entry.DisplayName,
+                        Enabled = entry.IsConnected,
+                        Permission = Octopus.Core.Bots.Channels.ChannelPermissions.Normalize(entry.PermissionMode),
+                        Access = new Octopus.Core.Bots.Channels.ChannelAccess
+                        {
+                            GroupPolicy = Octopus.Core.Bots.Channels.ChannelGroupPolicies.Normalize(entry.GroupPolicy),
+                        },
+                        Delivery = new Octopus.Core.Bots.Channels.ChannelDelivery
+                        {
+                            StreamMode = Octopus.Core.Bots.Channels.ChannelStreamModes.Normalize(entry.DeliveryMode),
+                        },
+                    });
+                    return true;
                 });
-                return true;
-            });
 
-            if (changed)
-            {
-                bridge.BotStore.Flush();
-                bridge.PassiveSync();
+                if (changed)
+                {
+                    bridge.BotStore.Flush();
+                    bridge.PassiveSync();
+                }
             }
         }
         else
@@ -5972,17 +6803,24 @@
             LocalBotChannels.Add(entry);
         }
 
-        ActiveBotModal = "";
+        // Keep Step 4 (pairing code / QR) open until the user clicks Done/Close (#540).
         BumpRender();
     }
 
+    private IReadOnlyList<BotDefinition> GroupCandidates => Runtime?.BotBridge?.BuildGroupCandidates() ?? EffectiveBots;
+
     private IReadOnlyList<BotDefinition> ResolveBotGroupMembers(AwBotGroupEntry group) =>
-        [.. EffectiveBots.Where(b => group.MemberBotIds.Contains(b.Id))];
+        Runtime?.BotBridge?.ResolveGroupMembers(group) ?? [.. EffectiveBots.Where(b => group.MemberBotIds.Contains(b.Id))];
 
     private void CreateSampleFileTab()
     {
         if (Runtime is not null)
         {
+            if (Runtime.CurrentProject is { } currentProject && !ProjectLocation.IsOnThisComputer(currentProject))
+            {
+                return;
+            }
+
             var projectPath = Runtime.CurrentProject?.Path;
             if (!string.IsNullOrWhiteSpace(projectPath))
             {
@@ -6004,11 +6842,9 @@
             return;
         }
 
-        var projId = SidebarState.CurrentProject?.Id ?? "default-project";
         var id = "file-" + Guid.NewGuid().ToString("N")[..8];
         var item = new ProjectItem { Id = id, Kind = ProjectItemKind.File, Title = "README.md" };
         ProjectDock?.OpenItem(item);
-        SidebarState.AddSession(new AwSessionRowItem(id, projId, item.Title, ProjectItemKind.File));
     }
 
     private void HandleExplorerOpenFile(AwFileTreeNode node)
@@ -6019,8 +6855,15 @@
         }
     }
 
-    private void HandleExplorerPreviewHtml(AwFileTreeNode node) =>
+    private void HandleExplorerPreviewHtml(AwFileTreeNode node)
+    {
+        if (Runtime?.CurrentProject is { } currentProject && !ProjectLocation.IsOnThisComputer(currentProject))
+        {
+            return;
+        }
+
         Runtime?.OpenWebPreviewTab(localFilePath: node.FullPath);
+    }
 
     private void HandleExplorerCopyPath(AwFileTreeNode node)
     {
@@ -6109,7 +6952,6 @@
         _launcherTargetGroup = targetGroup;
         _launcherTargetWorkspaceId = null;
         _launcherAnchorY = null;
-        _isLauncherSubPanelExpanded = false;
         if (anchorX > 0)
         {
             _launcherAnchorX = anchorX;
@@ -6132,21 +6974,11 @@
         LocalLauncherOpen = !LocalLauncherOpen;
     }
 
-    private void HandleLauncherExpandedChanged(bool expanded)
-    {
-        if (_isLauncherSubPanelExpanded != expanded)
-        {
-            _isLauncherSubPanelExpanded = expanded;
-            BumpRender();
-        }
-    }
-
     private void CloseLauncherPopover()
     {
         _launcherTargetGroup = null;
         _launcherTargetWorkspaceId = null;
         _launcherAnchorY = null;
-        _isLauncherSubPanelExpanded = false;
         Runtime?.CloseLauncher();
         LocalLauncherOpen = false;
     }
@@ -6213,6 +7045,11 @@
 
     private void HandleOpenPaneExternal(DockPane pane)
     {
+        if (Runtime?.CurrentProject is { } proj && !ProjectLocation.IsOnThisComputer(proj))
+        {
+            return;
+        }
+
         if (Runtime?.CurrentProject?.Items.FirstOrDefault(i => string.Equals(i.Id, pane.Id, StringComparison.Ordinal))
             is { FilePath: { Length: > 0 } path }
             && Octopus.App.Composition.AwAppHost.IsInitialized
@@ -6224,6 +7061,11 @@
 
     private void HandleRevealPaneFile(DockPane pane)
     {
+        if (Runtime?.CurrentProject is { } proj && !ProjectLocation.IsOnThisComputer(proj))
+        {
+            return;
+        }
+
         if (Runtime?.CurrentProject?.Items.FirstOrDefault(i => string.Equals(i.Id, pane.Id, StringComparison.Ordinal))
             is { FilePath: { Length: > 0 } path })
         {
@@ -6242,6 +7084,11 @@
 
     private IReadOnlyList<AwLauncherPinnedPresetItem> BuildLauncherPinnedPresets()
     {
+        if (Runtime?.CurrentProject?.RemoteHost is { Length: > 0 })
+        {
+            return [];
+        }
+
         var store = ResolveProviderStore();
         var presets = store?.Current.PinnedPresets;
         if (presets is null || presets.Count == 0)
@@ -6293,7 +7140,9 @@
                 AgentName: agentName,
                 Title: title,
                 Subtitle: subtitleParts.Count > 0 ? string.Join(" · ", subtitleParts) : null,
-                BackendRef: string.IsNullOrWhiteSpace(preset.BackendRef) ? null : preset.BackendRef,
+                BackendRef: string.IsNullOrWhiteSpace(preset.BackendRef)
+                    ? Octopus.Core.Agents.AgentBackendRefs.Account(Octopus.Core.Agents.AgentAccountRecord.DefaultId)
+                    : preset.BackendRef,
                 ModelId: preset.ModelId,
                 Effort: preset.Effort));
         }
@@ -6387,6 +7236,58 @@
 
         var agentSettings = Runtime.Settings.Current.Agents;
         var defaultAgentId = agentSettings.DefaultAgentId;
+
+        if (project is { RemoteHost: { Length: > 0 } remoteHostId })
+        {
+            var remoteAgents = Runtime.RemoteHost?.ClientRuntime?.AgentsOf(remoteHostId);
+            if (remoteAgents is { Count: > 0 })
+            {
+                var remoteList = new List<AwLauncherAgentItem>(remoteAgents.Count);
+                foreach (var remoteAgent in remoteAgents)
+                {
+                    if (string.IsNullOrWhiteSpace(remoteAgent.Id))
+                    {
+                        continue;
+                    }
+
+                    var catalogDef = Runtime.AgentCatalog.Find(remoteAgent.Id);
+                    var displayName = !string.IsNullOrWhiteSpace(remoteAgent.Name)
+                        ? remoteAgent.Name
+                        : (catalogDef?.Name ?? remoteAgent.Id);
+                    var supportsAcp = remoteAgent.SupportsAcp || catalogDef?.SupportsAcp == true;
+                    string? sourceBadge = null;
+                    if (!string.IsNullOrWhiteSpace(remoteAgent.DefaultBackend)
+                        && Octopus.Core.Agents.AgentBackendRefs.TryParseProvider(remoteAgent.DefaultBackend, out var remoteProviderId))
+                    {
+                        sourceBadge = remoteAgent.Providers.FirstOrDefault(p =>
+                            string.Equals(p.Id, remoteProviderId, StringComparison.OrdinalIgnoreCase))?.Name;
+                    }
+
+                    remoteList.Add(new AwLauncherAgentItem(
+                        remoteAgent.Id,
+                        displayName,
+                        supportsAcp,
+                        IsDefault: remoteAgent.IsDefault,
+                        SourceBadge: sourceBadge));
+                }
+
+                return OrderLauncherAgents(remoteList);
+            }
+
+            // Fallback to catalog definitions if remote host agents have not been fetched yet.
+            var fallbackList = new List<AwLauncherAgentItem>(Runtime.AgentCatalog.Definitions.Count);
+            foreach (var def in Runtime.AgentCatalog.Definitions)
+            {
+                fallbackList.Add(new AwLauncherAgentItem(
+                    def.Id,
+                    def.Name,
+                    def.SupportsAcp,
+                    IsDefault: string.Equals(def.Id, defaultAgentId, StringComparison.OrdinalIgnoreCase)));
+            }
+
+            return OrderLauncherAgents(fallbackList);
+        }
+
         var scanner = Runtime.AgentScanner;
         var backendResolver = Octopus.App.Composition.AwAppHost.IsInitialized
             ? Octopus.App.Composition.AwAppHost.TryGetExisting<Octopus.Agents.Providers.IAgentBackendResolver>()
@@ -6438,30 +7339,35 @@
                 SourceBadge: ResolveBadge(def)));
         }
 
+        return OrderLauncherAgents(list);
+    }
+
+    private static IReadOnlyList<AwLauncherAgentItem> OrderLauncherAgents(List<AwLauncherAgentItem> list)
+    {
         // Default agent first; remaining agents preserve catalog order (matches Avalonia LauncherViewModel).
-        if (list.Count > 1)
+        if (list.Count <= 1)
         {
-            var ordered = new List<AwLauncherAgentItem>(list.Count);
-            foreach (var item in list)
-            {
-                if (item.IsDefault)
-                {
-                    ordered.Add(item);
-                }
-            }
-
-            foreach (var item in list)
-            {
-                if (!item.IsDefault)
-                {
-                    ordered.Add(item);
-                }
-            }
-
-            return ordered;
+            return list;
         }
 
-        return list;
+        var ordered = new List<AwLauncherAgentItem>(list.Count);
+        foreach (var item in list)
+        {
+            if (item.IsDefault)
+            {
+                ordered.Add(item);
+            }
+        }
+
+        foreach (var item in list)
+        {
+            if (!item.IsDefault)
+            {
+                ordered.Add(item);
+            }
+        }
+
+        return ordered;
     }
 
     private IReadOnlyList<AwLauncherPluginViewItem> BuildLauncherPluginViews()
@@ -6498,6 +7404,11 @@
     private void HandleLauncherOpenFile()
     {
         CloseLauncherPopover();
+        if (Runtime?.CurrentProject is { } proj && !ProjectLocation.IsOnThisComputer(proj))
+        {
+            return;
+        }
+
         if (Runtime is not null && Runtime.PlatformServices.StoragePicker.IsSupported)
         {
             _ = Runtime.PromptAndOpenFileAsync();
@@ -6536,10 +7447,19 @@
     private void HandleLauncherRescanAgents()
     {
         CloseLauncherPopover();
-        if (Runtime is not null)
+        if (Runtime is null)
         {
-            _ = Runtime.RescanAgentsAsync();
+            return;
         }
+
+        if (Runtime.CurrentProject is { RemoteHost: { Length: > 0 } remoteHostId }
+            && Runtime.RemoteHost?.ClientRuntime is { } clientRuntime)
+        {
+            _ = clientRuntime.RefreshAgentsAsync(remoteHostId, rescan: true);
+            return;
+        }
+
+        _ = Runtime.RescanAgentsAsync();
     }
 
     private void HandleLauncherOpenProviderSettings()
@@ -6653,7 +7573,6 @@
             Surface = effectiveSurface,
             McpServers = mcpNames,
             Prompt = spec.Prompt,
-            DraftText = spec.Prompt,
         };
 
         if (effectiveSurface == Octopus.Core.Agents.AgentSurface.Terminal)
@@ -6662,11 +7581,7 @@
             return;
         }
 
-        var pane = Runtime.OpenAgentTab(spec.AgentId, workspaceId: workspaceId, targetGroup: targetGroup);
-        if (pane is not null && Runtime.CurrentProject?.Items.FirstOrDefault(i => string.Equals(i.Id, pane.Id, StringComparison.Ordinal)) is { } launchedItem)
-        {
-            launchedItem.Launch = launchOptions;
-        }
+        var pane = Runtime.OpenAgentTab(spec.AgentId, workspaceId: workspaceId, targetGroup: targetGroup, launch: launchOptions);
 
         if (pane?.Content is Octopus.App.AgentGui.AwAgentGuiTabView agentView)
         {
@@ -6722,7 +7637,7 @@
                 composer.SelectedModelId = spec.ModelId;
                 composer.SelectedModelLabel = matched?.Label ?? spec.ModelId;
                 composer.SelectedModelIconKey = ModelIcons.KeyFor(spec.ModelId, matched?.Label, null, spec.AgentId) ?? spec.AgentId;
-                composer.EnginePicker.SelectModel(spec.ModelId);
+                composer.EnginePicker.SelectModel(spec.ModelId, spec.AgentId);
             }
 
             if (!string.IsNullOrWhiteSpace(spec.Effort)
@@ -6750,11 +7665,6 @@
                     ? "bypassPermissions"
                     : spec.Permission;
                 composer.SelectPermission(uiPerm);
-            }
-
-            if (!string.IsNullOrWhiteSpace(spec.Prompt))
-            {
-                composer.InputText = spec.Prompt;
             }
         }
     }

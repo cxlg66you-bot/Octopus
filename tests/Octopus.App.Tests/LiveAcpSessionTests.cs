@@ -24,6 +24,144 @@ namespace Octopus.App.Tests;
 public sealed class LiveAcpSessionTests
 {
     [Fact]
+    public async Task Task_memory_survives_compaction_repeated_switches_and_timeline_restore()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = AwTestApp.Fresh();
+        var prompts = new List<string>();
+        var factory = new DelegateTransportFactory(_ =>
+        {
+            var fake = new InMemoryFakeAgentTransport();
+            fake.OnPrompt = (text, _, written, _) =>
+            {
+                written?.Invoke();
+                prompts.Add(text);
+                fake.Emit(new AcpTextDeltaEvent("reasoning", "Private scratchpad", null));
+                fake.Emit(new AcpTextDeltaEvent("message", "Added parser tests; CI pending", null));
+                if (prompts.Count == 2)
+                {
+                    fake.Emit(new AcpPlanEvent([
+                        new AcpPlanEntry { Id = "1", Content = "Add coverage", Status = "completed" },
+                        new AcpPlanEntry { Id = "2", Content = "Run CI", Status = "pending" },
+                    ]));
+                    fake.Emit(new AcpCompactionEvent(new AcpCompactionUpdate { Status = "completed" }));
+                }
+
+                return Task.FromResult(new AcpPromptResult { StopReason = "end_turn" });
+            };
+            return fake;
+        });
+        var catalog = new AgentCatalog(session.Paths);
+        AwAgentGuiTabState NewState() => new() { AgentId = "claude", AgentName = "Claude", WorkingDirectory = session.Paths.Root };
+        var state = NewState();
+        await using var controller = new AwAcpSessionController(state, factory, catalog) { AppDataDirectory = session.Paths.Root };
+        await controller.StartAsync(cancellationToken: ct);
+        await controller.SendPromptAsync("Fix parsing", cancellationToken: ct);
+        await controller.SendPromptAsync("Tests only, no production changes", cancellationToken: ct);
+        await controller.SendPromptAsync("继续", cancellationToken: ct);
+        AssertMemory(prompts[2]);
+        Assert.Equal("继续", state.Messages.Last(m => m.Kind == AwTimelineItemKind.User).Text);
+        await controller.SendPromptAsync("继续", cancellationToken: ct);
+        Assert.Equal("继续", prompts[3]);
+        foreach (var agent in new[] { "codex", "claude" })
+        {
+            await controller.SwitchAgentAsync(agent, ct);
+            await controller.SendPromptAsync("继续", cancellationToken: ct);
+            AssertMemory(prompts[^1]);
+        }
+
+        var saved = AwMultiAgentTimelineLoader.TryLoad(session.Paths.Root, controller.ItemId);
+        Assert.NotNull(saved);
+        // Simulate a shortened replay that no longer contains either user instruction.
+        saved.Entries.RemoveRange(0, saved.Entries.Count - 2);
+        await using var restored = new AwAcpSessionController(NewState(), factory, catalog);
+        Assert.True(restored.HydrateSavedTimeline(saved) > 0);
+        await restored.StartAsync(cancellationToken: ct);
+        await restored.SendPromptAsync("继续", cancellationToken: ct);
+        AssertMemory(prompts[^1]);
+
+        await controller.ResetForFreshSessionAsync(ct);
+        Assert.Empty(controller.State.ActivityTray.WorkflowTasks);
+        Assert.Empty(controller.BuildHandoffContext());
+        Assert.False(AwMultiAgentTimelineLoader.Exists(session.Paths.Root, controller.ItemId));
+        Assert.False(File.Exists(AwMultiAgentTimelineLoader.MemoryPathFor(session.Paths.Root, controller.ItemId)));
+
+        static void AssertMemory(string text)
+        {
+            Assert.Contains("Fix parsing", text, StringComparison.Ordinal);
+            Assert.Contains("Tests only, no production changes", text, StringComparison.Ordinal);
+            Assert.Contains("Added parser tests; CI pending", text, StringComparison.Ordinal);
+            Assert.Contains("[completed] Add coverage", text, StringComparison.Ordinal);
+            Assert.Contains("[pending] Run CI", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("Private scratchpad", text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Single_agent_checkpoint_is_scoped_to_native_session_even_without_replay()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = AwTestApp.Fresh();
+        var prompts = new List<string>();
+        AwAcpSessionController Create()
+        {
+            var fake = new InMemoryFakeAgentTransport();
+            fake.OnPrompt = (text, _, written, _) =>
+            {
+                written?.Invoke();
+                prompts.Add(text);
+                return Task.FromResult(new AcpPromptResult { StopReason = "end_turn" });
+            };
+            var state = new AwAgentGuiTabState { AgentId = "claude", WorkingDirectory = session.Paths.Root };
+            return new AwAcpSessionController(state, fake, new AgentCatalog(session.Paths), itemId: "memory-test")
+            {
+                AppDataDirectory = session.Paths.Root,
+            };
+        }
+
+        await using var original = Create();
+        await original.StartAsync(cancellationToken: ct);
+        await original.SendPromptAsync("Keep the CLI compatible", cancellationToken: ct);
+        Assert.False(AwMultiAgentTimelineLoader.Exists(session.Paths.Root, original.ItemId));
+        await using var resumed = Create();
+        await resumed.StartAsync(resumeSessionId: original.SessionId, cancellationToken: ct);
+        await resumed.SendPromptAsync("continue", cancellationToken: ct);
+        Assert.Contains("Keep the CLI compatible", prompts[^1], StringComparison.Ordinal);
+        await using var unrelated = Create();
+        await unrelated.StartAsync(resumeSessionId: "unrelated", cancellationToken: ct);
+        await unrelated.SendPromptAsync("continue", cancellationToken: ct);
+        Assert.Equal("continue", prompts[^1]);
+    }
+
+    [Fact]
+    public async Task Handoff_preserves_user_corrections_when_recent_activity_fills_the_transcript()
+    {
+        using var session = AwTestApp.Fresh();
+        var state = new AwAgentGuiTabState { AgentName = "Claude", WorkingDirectory = session.Paths.Root };
+        await using var controller = new AwAcpSessionController(
+            state, new InMemoryFakeAgentTransport(), catalog: new AgentCatalog(session.Paths),
+            dispatcher: null, markdownServices: AwMarkdownServicesFactory.Shared);
+        state.Messages.Add(new AwTimelineMessageItem { Id = "start", Kind = AwTimelineItemKind.User, Text = "Rewrite the parser" });
+        state.Messages.Add(new AwTimelineMessageItem
+        {
+            Id = "change",
+            Kind = AwTimelineItemKind.User,
+            Text = new string('x', 2000) + "Actually, only add tests",
+        });
+        state.Messages.Add(new AwTimelineMessageItem { Id = "next", Kind = AwTimelineItemKind.User, Text = "Continue" });
+        for (var i = 0; i < 12; i++)
+        {
+            state.Messages.Add(new AwTimelineMessageItem { Id = $"a{i}", Kind = AwTimelineItemKind.Assistant, Text = new string('y', 1500) });
+        }
+
+        var handoff = controller.BuildHandoffContext();
+        Assert.Contains("Rewrite the parser", handoff, StringComparison.Ordinal);
+        Assert.Contains("Actually, only add tests", handoff, StringComparison.Ordinal);
+        Assert.Contains("\nContinue", handoff, StringComparison.Ordinal);
+        Assert.True(handoff.Length <= 12_000);
+    }
+
+    [Fact]
     public async Task MultiTurn_streaming_renders_thinking_tools_diff_terminal_and_preserves_parent_timeline_identity()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -626,6 +764,73 @@ public sealed class LiveAcpSessionTests
     }
 
     [Fact]
+    public async Task HydrateSavedTimeline_ending_with_agent_switch_restages_pending_handoff()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = AwTestApp.Fresh();
+
+        var sentPrompts = new List<string>();
+        var fake = new InMemoryFakeAgentTransport();
+        var failNext = true;
+        fake.OnPrompt = (text, _, onWritten, _) =>
+        {
+            if (failNext)
+            {
+                failNext = false;
+                throw new IOException("Simulated pre-write transport failure");
+            }
+
+            sentPrompts.Add(text);
+            onWritten?.Invoke();
+            fake.Emit(new AcpTextDeltaEvent("message", "ok", null));
+            return Task.FromResult(new AcpPromptResult { StopReason = "end_turn" });
+        };
+
+        var state = new AwAgentGuiTabState
+        {
+            AgentId = "agy",
+            AgentName = "Antigravity CLI",
+            WorkingDirectory = session.Paths.Root,
+        };
+
+        await using var controller = new AwAcpSessionController(
+            state,
+            fake,
+            catalog: new AgentCatalog(session.Paths));
+
+        var doc = new AwSavedTimelineDocument
+        {
+            Version = 1,
+            ItemId = controller.ItemId,
+            Entries =
+            [
+                new AwSavedTimelineEntry { Kind = "user", Text = "Implement handoff persistence" },
+                new AwSavedTimelineEntry { Kind = "assistant", AgentId = "claude", AgentName = "Claude Code", Text = "Updated AwAcpSessionController." },
+                new AwSavedTimelineEntry { Kind = "agent_switch", FromAgentName = "Claude Code", ToAgentId = "agy", ToAgentName = "Antigravity CLI" },
+            ],
+        };
+
+        Assert.Equal(3, controller.HydrateSavedTimeline(doc));
+        Assert.NotNull(controller.PendingHandoffContext);
+        Assert.Contains("from Claude Code to Antigravity CLI", controller.PendingHandoffContext, StringComparison.Ordinal);
+        Assert.Contains("Implement handoff persistence", controller.PendingHandoffContext, StringComparison.Ordinal);
+
+        await controller.StartAsync(cancellationToken: ct);
+        await Assert.ThrowsAsync<IOException>(() => controller.SendPromptAsync("继续", cancellationToken: ct));
+
+        // Pre-write failure must preserve PendingHandoffContext for the retry.
+        Assert.NotNull(controller.PendingHandoffContext);
+
+        await controller.SendPromptAsync("继续", cancellationToken: ct);
+
+        Assert.Single(sentPrompts);
+        Assert.Contains("<session_handoff>", sentPrompts[0], StringComparison.Ordinal);
+        Assert.Contains("Implement handoff persistence", sentPrompts[0], StringComparison.Ordinal);
+        Assert.EndsWith("继续", sentPrompts[0], StringComparison.Ordinal);
+        Assert.Null(controller.PendingHandoffContext);
+    }
+
+    [Fact]
     public async Task CollabBridge_searches_cross_project_sessions_builds_octopus_mentions_and_links_peers_370_372()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -889,6 +1094,107 @@ public sealed class LiveAcpSessionTests
         Assert.False(state.HasErrorBanner);
         Assert.DoesNotContain(state.Messages, m => m.Kind == AwTimelineItemKind.Error);
         Assert.Equal("Recovered reply.", state.Messages[1].MarkdownText);
+        Assert.False(state.Messages[1].HasLiveNotice);
+        Assert.Equal(string.Empty, state.Messages[1].LiveNoticeText);
+    }
+
+    [Fact]
+    public async Task Retrying_live_notice_clears_as_soon_as_turn_recovers_while_streaming()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = AwTestApp.Fresh();
+
+        var transport = new InMemoryFakeAgentTransport();
+        var state = new AwAgentGuiTabState
+        {
+            AgentId = "codex",
+            AgentName = "Codex",
+            WorkingDirectory = session.Paths.Root,
+        };
+
+        await using var controller = new AwAcpSessionController(state, transport);
+        await controller.StartAsync(cancellationToken: ct);
+
+        var promptGate = new TaskCompletionSource<AcpPromptResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        transport.OnPrompt = (_, _, onWritten, _) =>
+        {
+            onWritten?.Invoke();
+            return promptGate.Task;
+        };
+
+        var sendTask = controller.SendPromptAsync("inspect files", cancellationToken: ct);
+        var assistant = state.Messages[1];
+        Assert.True(assistant.IsStreaming);
+
+        var thinkingStatus = AppLangResources.Get(AppLangResourceKind.AgentGuiStatusThinking);
+
+        // 1. Retrying error appears live and clears when a thought delta arrives.
+        transport.Emit(new AcpSessionNoticeEvent(new AcpSessionNotice
+        {
+            Severity = "warning",
+            Title = "Reconnecting... 1/5",
+            Description = "stream disconnected before completion: idle timeout waiting for SSE",
+            WillRetry = true,
+        }));
+        Assert.True(assistant.HasLiveNotice);
+        Assert.Contains("Reconnecting... 1/5", assistant.LiveNoticeText, StringComparison.Ordinal);
+        Assert.Contains("Reconnecting... 1/5", state.StatusText, StringComparison.Ordinal);
+
+        transport.Emit(new AcpTextDeltaEvent("reasoning", "Checking fallback behavior", "r-1"));
+        Assert.False(assistant.HasLiveNotice);
+        Assert.Equal(string.Empty, assistant.LiveNoticeText);
+        Assert.Equal(thinkingStatus, state.StatusText);
+
+        // 2. Retrying error clears when a tool call update arrives.
+        transport.Emit(new AcpSessionNoticeEvent(new AcpSessionNotice
+        {
+            Severity = "warning",
+            Title = "Reconnecting... 2/5",
+            WillRetry = true,
+        }));
+        Assert.True(assistant.HasLiveNotice);
+
+        transport.Emit(new AcpToolCallEvent(new AcpToolCallUpdate
+        {
+            ToolCallId = "tc-recover",
+            Title = "Run command",
+            Status = "in_progress",
+        }));
+        Assert.False(assistant.HasLiveNotice);
+        Assert.Equal(thinkingStatus, state.StatusText);
+
+        // 3. Retrying error clears when an explicit AcpSessionNoticeClearedEvent arrives.
+        transport.Emit(new AcpSessionNoticeEvent(new AcpSessionNotice
+        {
+            Severity = "warning",
+            Title = "Reconnecting... 3/5",
+            WillRetry = true,
+        }));
+        Assert.True(assistant.HasLiveNotice);
+
+        transport.Emit(new AcpSessionNoticeClearedEvent("codex.error"));
+        Assert.False(assistant.HasLiveNotice);
+        Assert.Equal(thinkingStatus, state.StatusText);
+
+        // 4. Retrying error clears when assistant prose resumes.
+        transport.Emit(new AcpSessionNoticeEvent(new AcpSessionNotice
+        {
+            Severity = "warning",
+            Title = "Reconnecting... 4/5",
+            WillRetry = true,
+        }));
+        Assert.True(assistant.HasLiveNotice);
+
+        transport.Emit(new AcpTextDeltaEvent("message", "All good now.", "m-recover"));
+        Assert.False(assistant.HasLiveNotice);
+        Assert.Equal(thinkingStatus, state.StatusText);
+
+        promptGate.SetResult(new AcpPromptResult { StopReason = "end_turn" });
+        await sendTask;
+
+        Assert.False(assistant.IsStreaming);
+        Assert.False(assistant.HasLiveNotice);
+        Assert.Equal("All good now.", assistant.MarkdownText);
     }
 
     [Fact]
@@ -1056,9 +1362,10 @@ public sealed class LiveAcpSessionTests
         var ct = TestContext.Current.CancellationToken;
         using var session = AwTestApp.Fresh();
 
-        // 1. Default settings: enabled = true, 7 days; bounds normalization works.
+        // 1. Default settings: enabled = true, 1 hour; the rest of the test runs with an explicit 7 days.
         Assert.True(session.Settings.Current.Terminal.AutoDisconnectIdleAgents);
-        Assert.Equal(7, session.Settings.Current.Terminal.IdleDisconnectAgentsDays);
+        Assert.Equal(TimeSpan.FromHours(1), session.Settings.Current.Terminal.EffectiveAgentIdleDisconnectTimeout());
+        session.Settings.Update(s => s.Terminal.IdleDisconnectAgentsMinutes = 7 * 24 * 60);
         Assert.Equal(TimeSpan.FromDays(7), session.Settings.Current.Terminal.EffectiveAgentIdleDisconnectTimeout());
         Assert.Equal(0, Octopus.Core.Settings.TerminalSettings.NormalizeIdleDisconnectDays(-5));
         Assert.Equal(365, Octopus.Core.Settings.TerminalSettings.NormalizeIdleDisconnectDays(999));
@@ -1130,15 +1437,154 @@ public sealed class LiveAcpSessionTests
         // 5. Dynamic setting update (7 days -> 3 days) suspends a 4-day-idle session.
         clock.Advance(TimeSpan.FromDays(4));
         Assert.Equal(0, await reaper.SweepOnceAsync(ct));
-        session.Settings.Update(s => s.Terminal.IdleDisconnectAgentsDays = 3);
+        session.Settings.Update(s => s.Terminal.IdleDisconnectAgentsMinutes = 3 * 24 * 60);
+        // The settings change starts its own sweep; while that one holds the gate, this call returns before the suspend is done.
         _ = await reaper.SweepOnceAsync(ct);
-        Assert.True(controller.IsIdleSuspended);
+        Assert.True(SpinWait.SpinUntil(() => controller.IsIdleSuspended, TimeSpan.FromSeconds(5)));
 
         // 6. Explicit ResumeFromIdleAsync wakes the tab on activation.
         var resumed = await controller.ResumeFromIdleAsync(ct);
         Assert.NotNull(resumed);
         Assert.True(controller.IsConnected);
         Assert.False(controller.IsIdleSuspended);
+    }
+
+    [Theory]
+    [InlineData(null, 7, 60)]
+    [InlineData(null, 3, 3 * 24 * 60)]
+    [InlineData(null, 0, 0)]
+    [InlineData(10080, 7, 10080)]
+    [InlineData(30, 3, 30)]
+    [InlineData(-5, 7, 0)]
+    public void Idle_timeout_moves_the_old_default_and_keeps_values_the_user_chose(int? minutes, int legacyDays, int expected)
+    {
+        var settings = new Octopus.Core.Settings.TerminalSettings
+        {
+            IdleDisconnectAgentsMinutes = minutes,
+            IdleDisconnectAgentsDays = legacyDays,
+        };
+
+        Assert.Equal(expected, settings.EffectiveIdleDisconnectMinutes());
+        Assert.Equal(expected == 0 ? null : TimeSpan.FromMinutes(expected), settings.EffectiveAgentIdleDisconnectTimeout());
+    }
+
+    private static AwAcpSessionController CreateIdleController(
+        AwTestSession session,
+        ControllableTimeProvider clock,
+        List<InMemoryFakeAgentTransport> transports,
+        AcpInitializeResult? initialized = null)
+    {
+        var factory = new DelegateTransportFactory(_ =>
+        {
+            var transport = new InMemoryFakeAgentTransport { Initialized = initialized };
+            transports.Add(transport);
+            return transport;
+        });
+        return new AwAcpSessionController(
+            new AwAgentGuiTabState { AgentId = "claude", AgentName = "Claude", WorkingDirectory = session.Paths.Root },
+            factory,
+            settings: session.Settings,
+            timeProvider: clock,
+            itemId: "item-idle-hour");
+    }
+
+    [Fact]
+    public async Task Hour_timeout_counts_from_leaving_the_tab_and_spares_visible_sessions()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = AwTestApp.Fresh();
+        var clock = new ControllableTimeProvider(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+        await using var controller = CreateIdleController(session, clock, []);
+        await controller.EnsureStartedAsync(cancellationToken: ct);
+        var hour = TimeSpan.FromHours(1);
+
+        clock.Advance(TimeSpan.FromHours(3));
+        Assert.False(await controller.TrySuspendForIdleAsync(hour, ct));
+
+        controller.State.SetHostVisible(false);
+        clock.Advance(TimeSpan.FromMinutes(59));
+        Assert.False(await controller.TrySuspendForIdleAsync(hour, ct));
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.True(await controller.TrySuspendForIdleAsync(hour, ct));
+        Assert.True(controller.IsIdleSuspended);
+    }
+
+    [Theory]
+    [InlineData("Bash", true)]
+    [InlineData("ScheduleWakeup", false)]
+    [InlineData("CronCreate", false)]
+    [InlineData("Monitor", false)]
+    public async Task Hour_timeout_spares_agents_whose_process_holds_background_work(string tool, bool isBackground)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = AwTestApp.Fresh();
+        var clock = new ControllableTimeProvider(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+        List<InMemoryFakeAgentTransport> transports = [];
+        await using var controller = CreateIdleController(session, clock, transports);
+        await controller.EnsureStartedAsync(cancellationToken: ct);
+        controller.State.SetHostVisible(false);
+
+        // The agent reports the call as completed right away although its process keeps the work.
+        transports[0].Emit(new AcpToolCallEvent(new AcpToolCallUpdate
+        {
+            ToolCallId = "bg-1",
+            Name = tool,
+            Status = "completed",
+            IsBackground = isBackground,
+        }));
+
+        clock.Advance(TimeSpan.FromHours(2));
+        Assert.False(await controller.TrySuspendForIdleAsync(TimeSpan.FromHours(1), ct));
+        clock.Advance(TimeSpan.FromDays(7));
+        Assert.True(await controller.TrySuspendForIdleAsync(TimeSpan.FromHours(1), ct));
+
+        // The new process holds nothing yet.
+        await controller.ResumeFromIdleAsync(ct);
+        clock.Advance(TimeSpan.FromHours(1));
+        Assert.True(await controller.TrySuspendForIdleAsync(TimeSpan.FromHours(1), ct));
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public async Task Idle_session_is_only_suspended_when_the_agent_can_reopen_it(bool load, bool resume, bool expected)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = AwTestApp.Fresh();
+        var clock = new ControllableTimeProvider(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+        var initialized = new AcpInitializeResult();
+        initialized.AgentCapabilities.LoadSession = load;
+        initialized.AgentCapabilities.SessionCapabilities.SupportsResume = resume;
+        await using var controller = CreateIdleController(session, clock, [], initialized);
+        await controller.EnsureStartedAsync(cancellationToken: ct);
+        controller.State.SetHostVisible(false);
+
+        clock.Advance(TimeSpan.FromDays(30));
+        Assert.Equal(expected, await controller.TrySuspendForIdleAsync(TimeSpan.FromHours(1), ct));
+        Assert.Equal(!expected, controller.IsConnected);
+    }
+
+    [Fact]
+    public async Task Peer_message_wakes_an_idle_suspended_session()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = AwTestApp.Fresh();
+        var clock = new ControllableTimeProvider(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+        List<InMemoryFakeAgentTransport> transports = [];
+        await using var controller = CreateIdleController(session, clock, transports);
+        await controller.EnsureStartedAsync(cancellationToken: ct);
+        var sessionId = controller.ConfiguredResumeSessionId;
+        controller.State.SetHostVisible(false);
+        clock.Advance(TimeSpan.FromHours(1));
+        Assert.True(await controller.TrySuspendForIdleAsync(TimeSpan.FromHours(1), ct));
+
+        Assert.True(await ((ICollabSessionBridge)controller).DeliverCollabPromptAsync("from a peer", cancellationToken: ct));
+
+        Assert.True(controller.IsConnected);
+        Assert.Equal(2, transports.Count);
+        Assert.Equal(sessionId, transports[1].LastStartRequest?.ResumeSessionId);
     }
 
     [Fact]
@@ -1630,11 +2076,56 @@ public sealed class LiveAcpSessionTests
         Assert.False(unsupportedState.Composer.SupportsNativePromptSuggestions);
     }
 
-    private sealed class InMemoryFakeAgentTransport : IAwAgentTransport
+    internal sealed class InMemoryFakeAgentTransport : IAwAgentTransport
     {
+        private readonly object _idleGate = new();
+        private bool _isAwaitingIdle;
+        private TaskCompletionSource? _idleWaiter;
+
         public event Action<AcpRuntimeEvent>? EventReceived;
 
         public bool IsConnected { get; private set; }
+
+        public bool IsAwaitingIdle
+        {
+            get
+            {
+                lock (_idleGate)
+                {
+                    return _isAwaitingIdle;
+                }
+            }
+            set
+            {
+                TaskCompletionSource? toRelease = null;
+                lock (_idleGate)
+                {
+                    _isAwaitingIdle = value;
+                    if (value)
+                    {
+                        _idleWaiter ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    }
+                    else
+                    {
+                        toRelease = _idleWaiter;
+                        _idleWaiter = null;
+                    }
+                }
+
+                toRelease?.TrySetResult();
+            }
+        }
+
+        public Task WaitForIdleAsync(CancellationToken cancellationToken = default)
+        {
+            Task? waitTask;
+            lock (_idleGate)
+            {
+                waitTask = _isAwaitingIdle ? _idleWaiter?.Task : null;
+            }
+
+            return waitTask is { IsCompleted: false } ? waitTask.WaitAsync(cancellationToken) : Task.CompletedTask;
+        }
 
         public bool IsDisposed { get; private set; }
 
@@ -1648,7 +2139,10 @@ public sealed class LiveAcpSessionTests
 
         public AcpSessionModelState? Models { get; private set; }
 
-        public IReadOnlyList<AcpSessionConfigOption> ConfigOptions => [];
+        public IReadOnlyList<AcpSessionConfigOption> ConfigOptions { get; set; } = [];
+
+        /// <summary>Starts like an ACP v2 session, which reports modes only through <see cref="ConfigOptions"/>.</summary>
+        public bool OmitModes { get; set; }
 
         public IReadOnlyList<AcpAvailableCommand> AvailableCommands => [];
 
@@ -1660,23 +2154,56 @@ public sealed class LiveAcpSessionTests
 
         public string? LastSetModeId { get; private set; }
 
+        public (string ConfigId, string Value)? LastSetConfigOption { get; private set; }
+
+        public Func<AcpSessionModeState>? BuildModes { get; set; }
+
         public int CancelCalledCount { get; private set; }
 
         public Func<string, IReadOnlyList<AcpPromptAttachment>?, Action?, CancellationToken, Task<AcpPromptResult>>? OnPrompt { get; set; }
 
+        public AcpInitializeResult? Initialized { get; set; }
+
+        /// <summary>Answers <c>session/list</c> for a working directory and a cursor.</summary>
+        public Func<string?, string?, AcpSessionListResult>? OnListSessions { get; set; }
+
+        public int LogoutCalledCount { get; private set; }
+
+        public Exception? StartFailure { get; set; }
+
+        public int StartCalledCount { get; private set; }
+
         public void Emit(AcpRuntimeEvent evt) => EventReceived?.Invoke(evt);
+
+        public Task<AcpSessionListResult> ListSessionsAsync(
+            string? workingDirectory = null,
+            string? cursor = null,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(OnListSessions?.Invoke(workingDirectory, cursor) ?? new AcpSessionListResult());
+
+        public Task LogoutAsync(CancellationToken cancellationToken = default)
+        {
+            LogoutCalledCount++;
+            return Task.CompletedTask;
+        }
 
         public Task<AcpSessionStartResult> StartAsync(
             AwAgentTransportStartRequest request,
             AcpSessionCallbacks callbacks,
             CancellationToken cancellationToken = default)
         {
+            StartCalledCount++;
+            if (StartFailure is { } failure)
+            {
+                return Task.FromException<AcpSessionStartResult>(failure);
+            }
+
             ActiveCallbacks = callbacks;
             LastStartRequest = request;
             SessionId = request.ResumeSessionId ?? "fake-sess-" + Guid.NewGuid().ToString("N")[..6];
             IsConnected = true;
 
-            Modes = new AcpSessionModeState
+            Modes = OmitModes ? null : BuildModes?.Invoke() ?? new AcpSessionModeState
             {
                 CurrentModeId = "default",
                 AvailableModes =
@@ -1702,6 +2229,7 @@ public sealed class LiveAcpSessionTests
                 SessionId = SessionId,
                 Modes = Modes,
                 Models = Models,
+                ConfigOptions = [.. ConfigOptions],
             });
         }
 
@@ -1738,8 +2266,11 @@ public sealed class LiveAcpSessionTests
             return Task.CompletedTask;
         }
 
-        public Task SetConfigOptionAsync(string configId, string value, CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
+        public Task SetConfigOptionAsync(string configId, string value, CancellationToken cancellationToken = default)
+        {
+            LastSetConfigOption = (configId, value);
+            return Task.CompletedTask;
+        }
 
         public Task SetBooleanConfigOptionAsync(string configId, bool value, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;

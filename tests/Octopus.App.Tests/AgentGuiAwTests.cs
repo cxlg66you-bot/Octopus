@@ -6,12 +6,15 @@ using AwAUI.Platform;
 using AwAUI.UI;
 using Octopus.Acp.Process;
 using Octopus.Acp.Protocol;
+using Octopus.Agents;
 using Octopus.App.Activity;
 using Octopus.App.AgentGui;
 using Octopus.App.AgentGui.Live;
 using Octopus.App.Localization;
+using Octopus.App.Sidebar;
 using Octopus.App.Terminals;
 using Octopus.App.Workspace;
+using Octopus.Core.Agents;
 using Octopus.Core.Common;
 using Octopus.Core.Projects;
 using StreamMark.AwAUI.Rendering;
@@ -311,6 +314,70 @@ public sealed class AgentGuiAwTests
     }
 
     [Fact]
+    public void AgentComposerView_sessions_slash_command_opens_history_without_sending_prompt()
+    {
+        using var session = AwTestApp.Fresh();
+        var composerState = new AwComposerState();
+        composerState.MentionPicker.AllItems.Add(new AwMentionRow("cmd-1", "/review", "/review", AwMentionCategory.Commands, Subtitle: "Run code review"));
+
+        AwComposerSendPayload? sentPayload = null;
+        var openedHistory = 0;
+        var composerView = new AwAgentComposerView
+        {
+            State = composerState,
+            OnSend = payload => sentPayload = payload,
+            OnOpenSessionHistory = () => openedHistory++,
+        };
+
+        using var mounted = session.MountNode(composerView, new Size(920, 320));
+
+        // Typing /sessions opens the slash picker with the built-in command first.
+        composerState.InputText = "/sessions";
+        composerState.MentionPicker.OpenSlashCommands("sessions");
+        session.PumpFrames(2);
+        var rows = composerState.MentionPicker.FilteredRows;
+        var row = Assert.Single(rows);
+        Assert.True(row.IsBuiltIn);
+        Assert.Equal("builtin-sessions", row.Id);
+        Assert.Equal("/sessions", row.Title);
+        Assert.Equal("builtin:builtin-sessions", composerState.MentionPicker.DisplayRows[0].Key);
+        Assert.Equal(0, composerState.MentionPicker.SelectedIndex);
+
+        // Selecting /sessions clears the draft, closes the picker and opens history instead of sending.
+        composerView.ApplyMentionSelection(row);
+        session.PumpFrames(2);
+        Assert.Equal(string.Empty, composerState.InputText);
+        Assert.False(composerState.MentionPicker.IsOpen);
+        Assert.Equal(1, openedHistory);
+        Assert.Null(sentPayload);
+
+        // Direct submission of /sessions (picker closed) also runs the command without sending to the agent.
+        composerState.InputText = "/sessions";
+        Assert.True(composerView.Submit());
+        session.PumpFrames(2);
+        Assert.Equal(string.Empty, composerState.InputText);
+        Assert.Equal(2, openedHistory);
+        Assert.Null(sentPayload);
+
+        // Do not swallow /sessions while editing an existing turn or when no history handler is wired.
+        composerState.IsEditingTurn = true;
+        composerState.InputText = "/sessions";
+        Assert.True(composerView.Submit());
+        Assert.Equal(2, openedHistory);
+        Assert.NotNull(sentPayload);
+        Assert.Equal("/sessions", sentPayload.Text);
+
+        sentPayload = null;
+        composerState.IsEditingTurn = false;
+        composerView.OnOpenSessionHistory = null;
+        composerState.InputText = "/sessions";
+        Assert.True(composerView.Submit());
+        Assert.Equal(2, openedHistory);
+        Assert.NotNull(sentPayload);
+        Assert.Equal("/sessions", sentPayload.Text);
+    }
+
+    [Fact]
     public void AgentComposerView_handles_mentions_attachments_custom_agents_sliders_voice_and_send()
     {
         using var session = AwTestApp.Fresh();
@@ -401,6 +468,29 @@ public sealed class AgentGuiAwTests
         Assert.True(sentPayload.ThinkingEnabled);
         Assert.Equal(string.Empty, composerState.InputText);
         Assert.Empty(composerState.Attachments);
+    }
+
+    [Fact]
+    public void Composer_caps_long_input_at_max_rows_inside_a_scroll_container()
+    {
+        using var session = AwTestApp.Fresh();
+
+        var state = new AwComposerState
+        {
+            InputText = string.Join('\n', Enumerable.Range(0, 80).Select(i => $"line {i}")),
+        };
+        var view = new AwAgentComposerView { State = state };
+        using var mounted = session.MountNode(view, new Size(760, 900));
+        session.PumpFrames(3);
+
+        var scroll = Assert.IsType<Element>(FindBySlot(mounted.Root.RootElement, "composer-input-scroll"));
+        var cap = AwComposerState.ComposerHeightForRows(AwComposerState.MaxComposerRows);
+        Assert.Equal(284, cap);
+        Assert.InRange(scroll.GetBoundingRect().Height, 1f, cap + 1f);
+        var textarea = Assert.IsType<InputElement>(FindFirstInputElement(scroll));
+        Assert.True(
+            textarea.GetBoundingRect().Height > cap + 50f,
+            $"Expected the textarea to grow past the cap inside the scroll box, got {textarea.GetBoundingRect().Height}");
     }
 
     [Fact]
@@ -661,7 +751,7 @@ public sealed class AgentGuiAwTests
 
         var stopped = false;
         var tray = new AwActivityTrayState { IsExpanded = true };
-        tray.Subagents.Add(new AwSubagentActivityItem("sub-1", "Explorer", "claude", "Running", IsRunning: true));
+        tray.Subagents.Add(new AwSubagentActivityItem("sub-1", "Explorer", "claude", DateTimeOffset.UtcNow));
         tray.BackgroundShells.Add(new AwBackgroundShellItem(
             "sh-1",
             "npm run dev",
@@ -1000,6 +1090,77 @@ public sealed class AgentGuiAwTests
 
         loginView.PasteToTerminal("ABCD-1234");
         Assert.Equal("ABCD-1234", loginPasted);
+    }
+
+    private static Element? FindFirstInputElement(Element root)
+    {
+        if (root is InputElement)
+        {
+            return root;
+        }
+
+        foreach (var child in root.Children)
+        {
+            if (FindFirstInputElement(child) is { } found)
+            {
+                return found;
+            }
+        }
+
+        return null;
+    }
+
+    [Fact]
+    public void Composer_device_picker_offers_devices_until_the_session_is_locked()
+    {
+        using var session = AwTestApp.Fresh();
+        var chosen = new List<string>();
+        var opened = 0;
+        var state = new AwComposerState { AgentId = "claude", AgentName = "Claude Code" };
+        var picker = state.DevicePicker;
+        using var mounted = session.MountNode(new AwAgentComposerView { State = state }, new Size(760, 420));
+        session.PumpFrames(2);
+        Assert.Null(FindBySlot(mounted.Root.RootElement, "composer-device"));
+
+        picker.ShowFixed(string.Empty, "This Mac", AwDeviceKind.Local);
+        picker.IsLocked = false;
+        picker.Options =
+        [
+            new AwSessionDeviceOption(string.Empty, "This Mac", string.Empty, AwDeviceKind.Local),
+            new AwSessionDeviceOption("studio", "Studio", "Online", AwDeviceKind.Remote),
+        ];
+        picker.Opening = () => opened++;
+        picker.DeviceChosen = chosen.Add;
+        session.PumpFrames(2);
+        ClickElement(mounted, FindBySlot(mounted.Root.RootElement, "composer-device-trigger")!);
+        session.PumpFrames(3);
+        Assert.Equal(1, opened);
+        ClickElement(mounted, FindDevice("studio")!);
+        session.PumpFrames(3);
+        Assert.Equal(["studio"], chosen);
+
+        // A project that cannot be sent leaves only this computer.
+        picker.UnavailableReason = "not a repository";
+        ClickElement(mounted, FindBySlot(mounted.Root.RootElement, "composer-device-trigger")!);
+        session.PumpFrames(3);
+        Assert.NotNull(FindBySlot(mounted.Root.RootElement, "composer-device-unavailable"));
+        ClickElement(mounted, FindDevice("studio")!);
+        Assert.Single(chosen);
+
+        picker.ShowFixed("studio", "Studio", AwDeviceKind.Remote);
+        picker.UncommittedCount = 3;
+        session.PumpFrames(2);
+        Assert.Null(FindBySlot(mounted.Root.RootElement, "composer-device-trigger"));
+        Assert.Null(FindBySlot(mounted.Root.RootElement, "composer-device-uncommitted"));
+        Assert.NotNull(FindBySlot(mounted.Root.RootElement, "composer-device-label"));
+
+        picker.IsLocked = false;
+        session.PumpFrames(2);
+        ClickElement(mounted, FindBySlot(mounted.Root.RootElement, "composer-device-uncommitted")!);
+        Assert.True(picker.IncludeUncommitted);
+
+        Element? FindDevice(string id) => FindAllBySlot(mounted.Root.RootElement, "composer-device-option")
+            .FirstOrDefault(e => e.GetAttribute("data-host-id") == id);
     }
 
     private static Element? FindBySlot(Element root, string slotName)
@@ -1350,7 +1511,7 @@ public sealed class AgentGuiAwTests
 
         Assert.True(state.IsConnecting);
         Assert.Equal(AppLangResources.Get(AppLangResourceKind.AgentGuiStatusConnecting), state.StatusText);
-        Assert.Equal(ItemActivity.Working, activity.Of("agent-start-1"));
+        Assert.Equal(ItemActivity.Idle, activity.Of("agent-start-1"));
 
         startGate.SetResult(new AcpSessionStartResult
         {
@@ -1496,6 +1657,76 @@ public sealed class AgentGuiAwTests
         Assert.False(picker.ShowEmptyCategoryState);
         var match = Assert.Single(picker.DisplayRows, static r => r.IsSuggestion);
         Assert.Equal("agent:codex", match.Source?.Id);
+    }
+
+    [Fact]
+    public void Mention_agents_only_include_enabled_and_available_installations()
+    {
+        using var session = AwTestApp.Fresh();
+        var catalog = new AgentCatalog(session.Paths);
+        var projects = new Octopus.App.Services.ProjectService(
+            new Octopus.Storage.JsonProjectStore(session.Paths),
+            new Octopus.App.Common.PathComparer(!OperatingSystem.IsLinux()),
+            session.Settings);
+
+        // Configure: claude installed & enabled, codex installed & disabled, gemini not installed but custom command & enabled.
+        session.Settings.Update(s =>
+        {
+            s.Agents.Profiles["claude"] = new AgentProfile { Enabled = true };
+            s.Agents.Profiles["codex"] = new AgentProfile { Enabled = false };
+            s.Agents.Profiles["gemini"] = new AgentProfile { Enabled = true, Command = "/custom/bin/gemini" };
+        });
+
+        var scanner = new StubAgentScanner(
+        [
+            new AgentInstallation { AgentId = "claude", Path = "/usr/local/bin/claude" },
+            new AgentInstallation { AgentId = "codex", Path = "/usr/local/bin/codex" },
+        ]);
+
+        var collab = new AwCollabBridge(
+            projects,
+            catalog,
+            session.Settings,
+            agentScanner: scanner,
+            resolveDeviceAgents: hostId => hostId == "dev-1"
+                ? [new Octopus.App.Collab.CollabAvailableAgentInfo("claude", "Claude Code", true, "gui", ["claude"])]
+                : []);
+
+        var available = collab.SearchMentionAgents();
+        Assert.Contains(available, static a => a.AgentId == "claude");
+        Assert.Contains(available, static a => a.AgentId == "gemini");
+        Assert.DoesNotContain(available, static a => a.AgentId == "codex");
+        Assert.DoesNotContain(available, static a => a.AgentId == "aider");
+
+        // Remote device mentions only include agents reported by resolveDeviceAgents for that host.
+        session.Settings.Update(s => s.Agents.Collab.Devices["dev-1"] = new CollabDeviceOptions { Mentionable = true });
+        var rows = collab.BuildMentionSuggestions(callerItemId: string.Empty);
+        var deviceRow = Assert.Single(rows, static r => r.Category == AwMentionCategory.Devices);
+        Assert.Equal("claude", deviceRow.AgentId);
+    }
+
+    private sealed class StubAgentScanner(IReadOnlyList<AgentInstallation> installations) : IAgentScanner
+    {
+        public AgentScanResult Current { get; } = new()
+        {
+            ScannedAt = DateTimeOffset.UtcNow,
+            Installations = [.. installations],
+        };
+
+        public bool IsScanning => false;
+
+        public event EventHandler? Changed
+        {
+            add { }
+            remove { }
+        }
+
+        public Task LoadCacheAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<AgentScanResult> ScanAsync(CancellationToken cancellationToken = default) => Task.FromResult(Current);
+
+        public AgentInstallation? Find(string agentId) =>
+            Current.Installations.FirstOrDefault(i => string.Equals(i.AgentId, agentId, StringComparison.OrdinalIgnoreCase));
     }
 
     private sealed class StubActivityService : IItemActivityService

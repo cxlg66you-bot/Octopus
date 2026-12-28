@@ -2,6 +2,8 @@ using System.Runtime;
 using AwAUI.Graphics;
 using AwAUI.Platform;
 using AwAUI.UI;
+using Octopus.App.Runtime;
+using Octopus.App.Services;
 using Octopus.Platform;
 
 namespace Octopus.App.Platform;
@@ -19,6 +21,7 @@ public sealed class AwBackgroundMemoryTrimService : IDisposable
 {
     public static readonly TimeSpan DefaultPostStartupCompactionDelay = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan DefaultBackgroundTrimDelay = TimeSpan.FromSeconds(15);
+    private const long HighManagedHeapThresholdBytes = 512L * 1024 * 1024;
 
     private readonly IMemoryTrimmer _memoryTrimmer;
     private readonly AwUiDispatcher? _dispatcher;
@@ -26,6 +29,7 @@ public sealed class AwBackgroundMemoryTrimService : IDisposable
     private readonly TimeSpan _backgroundTrimDelay;
     private readonly Action<bool>? _trimRendererOverride;
     private readonly Action<bool>? _collectAndTrimNativeOverride;
+    private readonly Func<bool>? _hasActiveAgents;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly Lock _gate = new();
 
@@ -42,7 +46,8 @@ public sealed class AwBackgroundMemoryTrimService : IDisposable
     public AwBackgroundMemoryTrimService(
         IMemoryTrimmer? memoryTrimmer = null,
         AwUiDispatcher? dispatcher = null,
-        RenderBackend? renderer = null)
+        RenderBackend? renderer = null,
+        Func<bool>? hasActiveAgents = null)
         : this(
             memoryTrimmer,
             dispatcher,
@@ -50,7 +55,8 @@ public sealed class AwBackgroundMemoryTrimService : IDisposable
             DefaultPostStartupCompactionDelay,
             DefaultBackgroundTrimDelay,
             trimRenderer: null,
-            collectAndTrimNative: null)
+            collectAndTrimNative: null,
+            hasActiveAgents: hasActiveAgents)
     {
     }
 
@@ -61,7 +67,8 @@ public sealed class AwBackgroundMemoryTrimService : IDisposable
         TimeSpan postStartupDelay,
         TimeSpan backgroundTrimDelay,
         Action<bool>? trimRenderer = null,
-        Action<bool>? collectAndTrimNative = null)
+        Action<bool>? collectAndTrimNative = null,
+        Func<bool>? hasActiveAgents = null)
     {
         _memoryTrimmer = memoryTrimmer ?? NoMemoryTrimmer.Instance;
         _dispatcher = dispatcher;
@@ -70,6 +77,7 @@ public sealed class AwBackgroundMemoryTrimService : IDisposable
         _backgroundTrimDelay = backgroundTrimDelay;
         _trimRendererOverride = trimRenderer;
         _collectAndTrimNativeOverride = collectAndTrimNative;
+        _hasActiveAgents = hasActiveAgents;
     }
 
     internal int PostStartupCompactionCount => Volatile.Read(ref _postStartupCompactionCount);
@@ -296,15 +304,19 @@ public sealed class AwBackgroundMemoryTrimService : IDisposable
                 return;
             }
 
-            RunCollectAndTrimNative(includeWindowsWorkingSet: true);
+            RunCollectAndTrimNative(includeWindowsWorkingSet: true, aggressive: false);
             Interlocked.Increment(ref _postStartupCompactionCount);
         }
         catch (OperationCanceledException)
         {
         }
-        catch (Exception)
+        catch (Exception ex) when (AwCrashLog.ShouldRecover(ex))
         {
             // Background memory trimming is best-effort and must never crash the desktop host.
+            if (AwCrashLog.IsInstalled)
+            {
+                _ = AwCrashLog.WriteUnobserved(ex, source: "AwBackgroundMemoryTrimService.PostStartup");
+            }
         }
     }
 
@@ -328,15 +340,19 @@ public sealed class AwBackgroundMemoryTrimService : IDisposable
                 return;
             }
 
-            RunCollectAndTrimNative(includeWindowsWorkingSet: aggressive);
+            RunCollectAndTrimNative(includeWindowsWorkingSet: aggressive, aggressive: aggressive);
             Interlocked.Increment(ref _backgroundTrimCount);
         }
         catch (OperationCanceledException)
         {
         }
-        catch (Exception)
+        catch (Exception ex) when (AwCrashLog.ShouldRecover(ex))
         {
             // Background memory trimming is best-effort and must never crash the desktop host.
+            if (AwCrashLog.IsInstalled)
+            {
+                _ = AwCrashLog.WriteUnobserved(ex, source: "AwBackgroundMemoryTrimService.BackgroundTrim");
+            }
         }
     }
 
@@ -371,7 +387,12 @@ public sealed class AwBackgroundMemoryTrimService : IDisposable
         return Task.CompletedTask;
     }
 
-    private void RunCollectAndTrimNative(bool includeWindowsWorkingSet)
+    private bool HasActiveAgents() =>
+        _hasActiveAgents is not null
+            ? _hasActiveAgents()
+            : AwWorkbenchRuntime.HasAnyActiveWorkingAgents();
+
+    private void RunCollectAndTrimNative(bool includeWindowsWorkingSet, bool aggressive)
     {
         if (_collectAndTrimNativeOverride is not null)
         {
@@ -379,14 +400,35 @@ public sealed class AwBackgroundMemoryTrimService : IDisposable
             return;
         }
 
-        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        GC.WaitForPendingFinalizers();
-        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        var agentsActive = HasActiveAgents();
+
+        // Avoid back-to-back stop-the-world blocking compacting Gen2 GCs when agents are actively working
+        // or during gentle passes (post-startup / window merely deactivated): prefer a non-blocking Optimized
+        // sweep first and only compact synchronously when idle and memory remains genuinely high (or hidden).
+        if (agentsActive || !aggressive)
+        {
+            GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: false);
+            if (!agentsActive && GC.GetTotalMemory(forceFullCollection: false) >= HighManagedHeapThresholdBytes)
+            {
+                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: true, compacting: true);
+            }
+        }
+        else
+        {
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(2, GCCollectionMode.Optimized, blocking: true, compacting: true);
+            if (!HasActiveAgents() && GC.GetTotalMemory(forceFullCollection: false) >= HighManagedHeapThresholdBytes)
+            {
+                GC.WaitForPendingFinalizers();
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: false);
+            }
+        }
 
         // On Windows, TrimProcessMemory() evicts the entire working set via SetProcessWorkingSetSizeEx(-1, -1);
-        // keep that for hidden/minimized or post-startup compaction while still running malloc relief on macOS/Linux.
-        if (includeWindowsWorkingSet || !OperatingSystem.IsWindows())
+        // skip working-set eviction while agents are actively streaming so background turns avoid page-fault stalls,
+        // while still running fast malloc relief on macOS/Linux.
+        if (!OperatingSystem.IsWindows() || (includeWindowsWorkingSet && !agentsActive))
         {
             _memoryTrimmer.TrimProcessMemory();
         }

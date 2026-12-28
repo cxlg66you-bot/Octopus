@@ -4,6 +4,8 @@ using AwAUI.UI;
 using Microsoft.Extensions.DependencyInjection;
 using Octopus.Acp.Process;
 using Octopus.Agents;
+using Octopus.Agents.Jobs;
+using Octopus.Agents.Providers;
 using Octopus.App.Composition;
 using Octopus.App.Dialogs;
 using Octopus.App.Localization;
@@ -22,8 +24,10 @@ namespace Octopus.App.Tests;
 
 public sealed class AgentCliUpdatesTests
 {
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
     [Fact]
-    public void Notice_opens_local_agents_and_review_can_be_cancelled_before_a_mixed_batch()
+    public void Notice_opens_two_pane_agents_and_batch_update_queues_and_retries_through_job_queue()
     {
         using var session = AwTestApp.Fresh();
         var catalog = new TwoAgentCatalog();
@@ -59,37 +63,25 @@ public sealed class AgentCliUpdatesTests
             Click(handle, "agent-cli-open");
             session.PumpFrames(4);
             Assert.NotNull(Find(root, "settings-agents-page"));
+            Assert.NotNull(Find(root, "agents-workbench"));
             Assert.False(updates.ShowNotice);
             Assert.NotNull(Find(root, "agent-cli-check"));
             Assert.NotNull(Find(root, "agent-cli-update"));
             Click(handle, "agent-cli-update-all");
-            session.PumpFrames();
-            var review = Assert.IsType<AwLongTextDialogRequest>(dialogs.ActivePayload);
-            Assert.Contains("codex", review.Text, StringComparison.Ordinal);
-            Assert.Contains("claude", review.Text, StringComparison.Ordinal);
-            Assert.Contains("1.0.0 → 2.0.0", review.Text, StringComparison.Ordinal);
-            Assert.Contains("npm", review.Text, StringComparison.Ordinal);
-            Click(handle, "close-footer", "data-dialog-action");
-            Pump(session, () => !updates.IsBusy);
-            Assert.Empty(installer.Installed);
-            Click(handle, "agent-cli-update-all");
-            session.PumpFrames();
-            Assert.NotNull(Find(root, "long-text-dialog-body"));
-            Click(handle, "confirm", "data-dialog-action");
-            Pump(session, () => !updates.IsBusy);
-            Assert.Equal(["claude", "codex"], installer.Installed);
-            Assert.Equal(AppLangResources.Format(AppLangResourceKind.AgentCliUpdateSummary, 1, 1), updates.StatusText);
+            Pump(session, () => !updates.IsBusy && installer.Installed.Count == 2);
+            Assert.False(dialogs.IsOpen);
+            Assert.Equal(["claude", "codex"], installer.Installed.OrderBy(static x => x, StringComparer.Ordinal).ToArray());
+            Assert.NotNull(Find(root, "agents-group-attention"));
             Assert.NotNull(Find(root, "agent-cli-result"));
             Assert.True(updates.Row("codex")?.IsError);
             Assert.False(updates.Row("claude")?.IsError);
             Assert.True(updates.CanUpdateAll);
+
             installer.After = "2.0.0";
             Click(handle, "agent-cli-update-all");
-            session.PumpFrames();
-            Click(handle, "confirm", "data-dialog-action");
-            Pump(session, () => !updates.IsBusy);
+            Pump(session, () => !updates.IsBusy && updates.Count == 0);
             Assert.Equal(0, updates.Count);
-            Assert.Equal(["claude", "codex", "codex"], installer.Installed);
+            Assert.Equal(3, installer.Installed.Count);
         }
         finally
         {
@@ -100,7 +92,7 @@ public sealed class AgentCliUpdatesTests
     }
 
     [Fact]
-    public void Startup_and_catchup_require_visibility_and_dismissal_is_scoped_to_the_offer()
+    public void Startup_and_catchup_require_visibility_and_respect_manual_only_interval()
     {
         using var session = AwTestApp.Fresh();
         var clock = new ManualClock();
@@ -131,6 +123,15 @@ public sealed class AgentCliUpdatesTests
         clock.Advance(TimeSpan.FromHours(1));
         Pump(session, () => updates.ShowNotice);
         Assert.Equal("3.0.0", updates.Row("codex")?.Target);
+
+        // Setting UpdateCheckHours = 0 disables further automatic checks.
+        session.Settings.Update(s => s.Agents.UpdateCheckHours = 0);
+        session.PumpFrames();
+        var queriesBefore = installer.Queries;
+        clock.Advance(TimeSpan.FromHours(12));
+        session.PumpFrames();
+        Assert.Equal(queriesBefore, installer.Queries);
+
         installer.Target = null;
         _ = updates.CheckAsync();
         Pump(session, () => !updates.IsBusy);
@@ -161,9 +162,9 @@ public sealed class AgentCliUpdatesTests
         using var updates = new AgentCliUpdates(catalog, scanner, installer, session.Settings, dialogs, new AwUiDispatcher(null),
             TimeProvider.System, adapter);
         await updates.CheckAsync();
-        var task = updates.UpdateOneAsync("codex");
-        dialogs.Complete(true);
-        await task;
+        var jobId = await updates.UpdateOneAsync("codex");
+        Assert.NotNull(jobId);
+        await updates.Queue.WaitAsync(jobId.Value, Token);
         Assert.Equal(!success, updates.Row("codex")?.IsError);
         Assert.Equal(!success, Directory.Exists(directory));
         Assert.Equal(2, scanner.ForcedScans);
@@ -181,7 +182,7 @@ public sealed class AgentCliUpdatesTests
     }
 
     [Fact]
-    public async Task A_new_target_or_launch_override_during_review_requires_a_fresh_check()
+    public async Task A_new_target_or_launch_override_before_execution_requires_a_fresh_check()
     {
         using var session = AwTestApp.Fresh();
         var scanner = new Scanner();
@@ -190,24 +191,22 @@ public sealed class AgentCliUpdatesTests
         using var updates = new AgentCliUpdates(new TwoAgentCatalog(), scanner, installer, session.Settings, dialogs,
             new AwUiDispatcher(null), TimeProvider.System);
         await updates.CheckAsync();
-        var task = updates.UpdateOneAsync("codex");
         installer.Target = "3.0.0";
-        dialogs.Complete(true);
-        await task;
+        var jobId = await updates.UpdateOneAsync("codex");
+        Assert.NotNull(jobId);
+        var state = await updates.Queue.WaitAsync(jobId.Value, Token);
         Assert.Empty(installer.Installed);
+        Assert.Equal(AgentJobFailure.Changed, state?.Failure);
         Assert.True(updates.Row("codex")?.IsError);
         Assert.False(updates.Row("codex")?.CanUpdate);
+
         await updates.CheckAsync();
-        var retry = updates.UpdateOneAsync("codex");
         session.Settings.Update(s => s.Agents.Profiles["codex"] = new AgentProfile { Command = "/private/other/codex" });
-        dialogs.Complete(true);
-        await retry;
-        Assert.Empty(installer.Installed);
         Assert.Null(updates.Row("codex"));
     }
 
     [Fact]
-    public async Task A_permission_failure_requires_explicit_individual_consent_and_scripts_never_join_the_batch()
+    public async Task A_permission_failure_pauses_in_needs_admin_and_scripts_never_join_the_batch()
     {
         using var session = AwTestApp.Fresh();
         var scanner = new Scanner();
@@ -216,20 +215,266 @@ public sealed class AgentCliUpdatesTests
         using var updates = new AgentCliUpdates(new TwoAgentCatalog(), scanner, installer, session.Settings, dialogs,
             new AwUiDispatcher(null), TimeProvider.System);
         await updates.CheckAsync();
-        var task = updates.UpdateAllAsync();
-        Assert.DoesNotContain("claude", Assert.IsType<AwLongTextDialogRequest>(dialogs.ActivePayload).Text, StringComparison.Ordinal);
-        dialogs.Complete(true);
-        await task;
+        var batchId = await updates.UpdateAllAsync();
+        Assert.NotNull(batchId);
+        var paused = await updates.Queue.WaitAsync(batchId.Value, Token);
+        Assert.Equal(AgentJobStatus.NeedsAdmin, paused?.Status);
+        Assert.DoesNotContain("claude", installer.Installed);
         Assert.True(updates.Row("codex")?.NeedsAdmin);
         Assert.False(updates.CanUpdateAll);
         Assert.False(installer.Elevated);
-        var retry = updates.UpdateOneAsync("codex");
+
+        var retryTask = updates.ResolveNeedsAdminAsync("codex", moveToUserDirectory: false, Token);
         Assert.Equal(AppLangResources.Get(AppLangResourceKind.SettingsUpdateAsAdmin),
             Assert.IsType<AwLongTextDialogRequest>(dialogs.ActivePayload).ActionLabel);
         dialogs.Complete(true);
-        await retry;
+        var retryId = await retryTask;
+        Assert.NotNull(retryId);
+        var done = await updates.Queue.WaitAsync(retryId.Value, Token);
+        Assert.Equal(AgentJobStatus.Succeeded, done?.Status);
         Assert.True(installer.Elevated);
         Assert.False(updates.Row("codex")?.IsError);
+    }
+
+    [Fact]
+    public async Task Needs_admin_can_move_npm_agent_to_user_folder_without_elevation()
+    {
+        using var session = AwTestApp.Fresh();
+        var scanner = new Scanner();
+        var userBin = Path.Combine(AgentSearchPaths.UserPrefix(session.Paths.DataDirectory), "bin", "codex");
+        var installer = new Installer(scanner) { NeedsAdmin = true, UserInstallPath = userBin };
+        var dialogs = new AwDialogCoordinator();
+        using var updates = new AgentCliUpdates(new TwoAgentCatalog(), scanner, installer, session.Settings, dialogs,
+            new AwUiDispatcher(null), TimeProvider.System, paths: session.Paths);
+        await updates.CheckAsync();
+        var jobId = await updates.UpdateOneAsync("codex");
+        Assert.NotNull(jobId);
+        Assert.Equal(AgentJobStatus.NeedsAdmin, (await updates.Queue.WaitAsync(jobId.Value, Token))?.Status);
+        Assert.True(await updates.CanMoveToUserDirectoryAsync("codex", Token));
+
+        var movedId = await updates.ResolveNeedsAdminAsync("codex", moveToUserDirectory: true, Token);
+        Assert.NotNull(movedId);
+        var result = await updates.Queue.WaitAsync(movedId.Value, Token);
+        Assert.Equal(AgentJobStatus.Succeeded, result?.Status);
+        Assert.False(installer.Elevated);
+        Assert.Equal(userBin, session.Settings.Current.Agents.ProfileOf("codex").PreferredPath);
+    }
+
+    [Fact]
+    public async Task Switch_version_pins_agent_and_excludes_it_from_updates_and_notices()
+    {
+        using var session = AwTestApp.Fresh();
+        var scanner = new Scanner();
+        var installer = new Installer(scanner);
+        using var updates = new AgentCliUpdates(new TwoAgentCatalog(), scanner, installer, session.Settings,
+            new AwDialogCoordinator(), new AwUiDispatcher(null), TimeProvider.System);
+        updates.SetWindowVisible(true);
+        await updates.CheckAsync();
+        Assert.Equal(2, updates.Count);
+
+        var switchId = await updates.SwitchVersionAsync("codex", "0.9.0", Token);
+        Assert.NotNull(switchId);
+        var done = await updates.Queue.WaitAsync(switchId.Value, Token);
+        Assert.Equal(AgentJobStatus.Succeeded, done?.Status);
+        Assert.Equal(AgentUpdatePolicy.Pin, session.Settings.Current.Agents.ProfileOf("codex").UpdatePolicy);
+        Assert.True(updates.IsPinned("codex"));
+
+        await updates.CheckAsync();
+        Assert.Equal(1, updates.Count);
+        Assert.False(updates.HasDueUpdate("codex"));
+        Assert.Equal("2.0.0", updates.AvailableVersion("codex"));
+    }
+
+    [Fact]
+    public async Task Auto_update_defers_while_sessions_are_running_and_starts_when_they_close()
+    {
+        using var session = AwTestApp.Fresh();
+        var scanner = new Scanner();
+        var installer = new Installer(scanner) { After = "2.0.0" };
+        var runningSessions = 1;
+        Action? notifySessions = null;
+        session.Settings.Update(s =>
+        {
+            s.Agents.DefaultUpdatePolicy = AgentUpdatePolicy.Auto;
+            s.Agents.DeferUpdatesWhileRunning = true;
+        });
+        using var updates = new AgentCliUpdates(new TwoAgentCatalog(), scanner, installer, session.Settings,
+            new AwDialogCoordinator(), new AwUiDispatcher(null), TimeProvider.System,
+            activeSessions: id => id == "codex" ? runningSessions : 0,
+            subscribeSessions: cb =>
+            {
+                notifySessions = cb;
+                return new DummyDisposable();
+            });
+        await updates.CheckAsync();
+        // claude had 0 sessions so it auto-updated immediately; codex waited for its 1 running session.
+        Assert.True(updates.IsWaitingForSessions("codex"));
+        Assert.Null(updates.Job("codex"));
+
+        runningSessions = 0;
+        notifySessions?.Invoke();
+        var codexJob = updates.Job("codex");
+        Assert.NotNull(codexJob);
+        var done = await updates.Queue.WaitAsync(codexJob.Id, Token);
+        Assert.Equal(AgentJobStatus.Succeeded, done?.Status);
+        Assert.Equal("2.0.0", scanner.Find("codex")?.Version);
+    }
+
+    [Fact]
+    public async Task Remove_requires_confirmation_and_warns_about_running_sessions()
+    {
+        using var session = AwTestApp.Fresh();
+        var scanner = new Scanner();
+        var installer = new Installer(scanner);
+        var dialogs = new AwDialogCoordinator();
+        using var updates = new AgentCliUpdates(new TwoAgentCatalog(), scanner, installer, session.Settings, dialogs,
+            new AwUiDispatcher(null), TimeProvider.System, activeSessions: _ => 2);
+
+        var declinedTask = updates.RemoveAsync("codex", cancellationToken: Token);
+        var dialog = Assert.IsType<AwLongTextDialogRequest>(dialogs.ActivePayload);
+        Assert.Contains("2", dialog.Text, StringComparison.Ordinal);
+        Assert.Contains("npm uninstall -g codex", dialog.Text, StringComparison.Ordinal);
+        dialogs.Complete(false);
+        Assert.Null(await declinedTask);
+        Assert.NotNull(scanner.Find("codex"));
+
+        var acceptedTask = updates.RemoveAsync("codex", cancellationToken: Token);
+        dialogs.Complete(true);
+        var jobId = await acceptedTask;
+        Assert.NotNull(jobId);
+        var result = await updates.Queue.WaitAsync(jobId.Value, Token);
+        Assert.Equal(AgentJobStatus.Succeeded, result?.Status);
+        Assert.Null(scanner.Find("codex"));
+    }
+
+    [Fact]
+    public void Two_pane_ui_displays_duplicate_copies_and_allows_switching_preferred_copy()
+    {
+        using var session = AwTestApp.Fresh();
+        var catalog = new TwoAgentCatalog();
+        var scanner = new Scanner();
+        scanner.Current.Duplicates.Add(new AgentInstallation
+        {
+            AgentId = "codex",
+            Version = "0.8.0",
+            Path = "/usr/local/bin/codex",
+            RealPath = "/usr/local/lib/node_modules/codex/bin/codex",
+        });
+        var installer = new Installer(scanner);
+        using var updates = new AgentCliUpdates(catalog, scanner, installer, session.Settings,
+            new AwDialogCoordinator(), session.PlatformServices.Dispatcher, TimeProvider.System);
+        var page = new AwAgentsPageView
+        {
+            Settings = session.Settings,
+            Catalog = catalog,
+            Scanner = scanner,
+            Installer = installer,
+            Updates = updates,
+        };
+        using var handle = session.MountNode(page, new Size(1024, 680));
+        session.PumpFrames(3);
+        Assert.NotNull(Find(handle.Root.RootElement, "agent-copies-list"));
+        Assert.NotNull(Find(handle.Root.RootElement, "agent-copy-use"));
+        Click(handle, "agent-copy-use");
+        Pump(session, () => session.Settings.Current.Agents.ProfileOf("codex").PreferredPath == "/usr/local/bin/codex");
+        Assert.Equal("/usr/local/bin/codex", session.Settings.Current.Agents.ProfileOf("codex").PreferredPath);
+    }
+
+    [Fact]
+    public void Agent_list_shows_enabled_agents_in_saved_order_and_disabled_ones_last()
+    {
+        using var session = AwTestApp.Fresh();
+        session.Settings.Update(s =>
+        {
+            s.Agents.ListOrder = ["claude", "codex"];
+            s.Agents.Profiles["claude"] = new AgentProfile { Enabled = false };
+        });
+        using var handle = MountAgentsPage(session, out _);
+        Assert.Equal(["codex", "claude"], ListedAgentIds(handle));
+
+        session.Settings.Update(s => s.Agents.Profiles["claude"].Enabled = true);
+        using var reloaded = MountAgentsPage(session, out _);
+        Assert.Equal(["claude", "codex"], ListedAgentIds(reloaded));
+    }
+
+    [Fact]
+    public void Dragging_an_enabled_agent_reorders_the_list_and_saves_the_order()
+    {
+        using var session = AwTestApp.Fresh();
+        using var handle = MountAgentsPage(session, out _);
+        Assert.Equal(["codex", "claude"], ListedAgentIds(handle));
+
+        var claude = Find(handle.Root.RootElement, "claude", "data-agent-id");
+        var codex = Find(handle.Root.RootElement, "codex", "data-agent-id");
+        Assert.NotNull(claude);
+        Assert.NotNull(codex);
+        var from = claude.GetBoundingRect();
+        var to = codex.GetBoundingRect();
+        var start = new Point(from.X + (from.Width * 0.5f), from.Y + (from.Height * 0.5f));
+        var end = new Point(to.X + (to.Width * 0.5f), to.Y + 2f);
+        SendPointer(handle, RawPointerEventType.Down, start, PointerButtons.Left);
+        SendPointer(handle, RawPointerEventType.Move, new Point(start.X, start.Y - 10f), PointerButtons.Left);
+        SendPointer(handle, RawPointerEventType.Move, end, PointerButtons.Left);
+        session.PumpFrames(2);
+        SendPointer(handle, RawPointerEventType.Up, end, PointerButtons.None);
+        session.PumpFrames(3);
+
+        Assert.Equal(["claude", "codex"], ListedAgentIds(handle));
+        Assert.Equal(["claude", "codex"], session.Settings.Current.Agents.ListOrder);
+    }
+
+    [Fact]
+    public void Disabled_agents_cannot_be_dragged()
+    {
+        using var session = AwTestApp.Fresh();
+        session.Settings.Update(s => s.Agents.Profiles["claude"] = new AgentProfile { Enabled = false });
+        using var handle = MountAgentsPage(session, out _);
+        var claude = Find(handle.Root.RootElement, "claude", "data-agent-id");
+        Assert.NotNull(claude);
+        Assert.Equal("false", claude.GetAttribute("data-agent-reorder"));
+    }
+
+    private static AwMountedNodeHandle MountAgentsPage(AwTestSession session, out AgentCliUpdates updates)
+    {
+        var catalog = new TwoAgentCatalog();
+        var scanner = new Scanner();
+        var installer = new Installer(scanner);
+        updates = new AgentCliUpdates(catalog, scanner, installer, session.Settings,
+            new AwDialogCoordinator(), session.PlatformServices.Dispatcher, TimeProvider.System);
+        var page = new AwAgentsPageView
+        {
+            Settings = session.Settings,
+            Catalog = catalog,
+            Scanner = scanner,
+            Installer = installer,
+            Updates = updates,
+        };
+        var handle = session.MountNode(page, new Size(1024, 680));
+        session.PumpFrames(3);
+        return handle;
+    }
+
+    private static List<string> ListedAgentIds(AwMountedNodeHandle handle)
+    {
+        var ids = new List<string>();
+        Collect(handle.Root.RootElement);
+        return ids;
+
+        void Collect(Element node)
+        {
+            if (node.GetAttribute("data-slot") == "agent-list-item" && node.GetAttribute("data-agent-id") is { } id)
+            {
+                ids.Add(id);
+            }
+            foreach (var child in node.Children) Collect(child);
+        }
+    }
+
+    private static void SendPointer(AwMountedNodeHandle handle, RawPointerEventType type, Point at, PointerButtons buttons)
+    {
+        var raw = new RawPointerEvent(type, PointerType.Mouse, 1, at, PointerButtons.Left, buttons, KeyModifiers.None,
+            TimeSpan.FromMilliseconds(10));
+        handle.Window.SendPointer(in raw);
     }
 
     [Fact]
@@ -239,12 +484,11 @@ public sealed class AgentCliUpdatesTests
         var tools = new WrapperTools(session.Paths.DataDirectory);
         var catalog = new TwoAgentCatalog();
         var scanner = new AgentScanner(catalog, tools, tools, tools, session.Paths, () => []);
-        var ct = TestContext.Current.CancellationToken;
         Directory.CreateDirectory(session.Paths.DataDirectory);
-        await File.WriteAllTextAsync(Path.Combine(session.Paths.DataDirectory, "codex"), "codex", ct);
-        await scanner.ScanAsync(ct);
+        await File.WriteAllTextAsync(Path.Combine(session.Paths.DataDirectory, "codex"), "codex", Token);
+        await scanner.ScanAsync(Token);
         Assert.Single(scanner.Current.Installations);
-        await File.WriteAllTextAsync(Path.Combine(session.Paths.DataDirectory, "claude"), "claude", ct);
+        await File.WriteAllTextAsync(Path.Combine(session.Paths.DataDirectory, "claude"), "claude", Token);
         using var updates = new AgentCliUpdates(catalog, scanner, new Installer(new Scanner()), session.Settings,
             new AwDialogCoordinator(), new AwUiDispatcher(null), TimeProvider.System);
         await updates.CheckAsync();
@@ -259,24 +503,182 @@ public sealed class AgentCliUpdatesTests
         var paths = session.Paths;
         Directory.CreateDirectory(paths.DataDirectory);
         var tools = new WrapperTools(paths.DataDirectory);
-        var ct = TestContext.Current.CancellationToken;
-        await File.WriteAllTextAsync(Path.Combine(paths.DataDirectory, "codex"), "stable wrapper", ct);
-        await File.WriteAllTextAsync(Path.Combine(paths.DataDirectory, "claude"), "stable wrapper", ct);
+        await File.WriteAllTextAsync(Path.Combine(paths.DataDirectory, "codex"), "stable wrapper", Token);
+        await File.WriteAllTextAsync(Path.Combine(paths.DataDirectory, "claude"), "stable wrapper", Token);
         var catalog = new TwoAgentCatalog();
         var scanner = new AgentScanner(catalog, tools, tools, tools, paths, () => []);
-        await scanner.ScanAsync(ct);
+        await scanner.ScanAsync(Token);
         var installer = new Installer(new Scanner()) { Target = null, InstalledAction = () => tools.CodexVersion = "2.0.0" };
         var dialogs = new AwDialogCoordinator();
         using var updates = new AgentCliUpdates(catalog, scanner, installer, session.Settings, dialogs,
             new AwUiDispatcher(null), TimeProvider.System);
         await updates.CheckAsync();
         Assert.False(updates.CanUpdateAll);
-        var task = updates.UpdateOneAsync("codex");
-        dialogs.Complete(true);
-        await task;
+        var jobId = await updates.UpdateOneAsync("codex");
+        Assert.NotNull(jobId);
+        var result = await updates.Queue.WaitAsync(jobId.Value, Token);
+        Assert.Equal(AgentJobStatus.Succeeded, result?.Status);
         Assert.Equal("2.0.0", scanner.Find("codex")?.Version);
         Assert.Equal(1, tools.OtherProbes);
         Assert.False(updates.Row("codex")?.IsError);
+    }
+
+    [Fact]
+    public void Remote_agent_settings_never_show_local_update_actions()
+    {
+        using var session = AwTestApp.Fresh();
+        var scanner = new Scanner();
+        var installer = new Installer(scanner);
+        var catalog = new TwoAgentCatalog();
+        using var updates = new AgentCliUpdates(catalog, scanner, installer, session.Settings,
+            new AwDialogCoordinator(), session.PlatformServices.Dispatcher, TimeProvider.System);
+        var settings = new AwSettingsView
+        {
+            Settings = session.Settings,
+            ThemeService = session.ThemeService,
+            AgentCatalog = catalog,
+            AgentUpdates = updates,
+            InitialSection = "agents",
+        };
+        using var handle = session.MountNode(settings, new Size(1152, 720));
+        Assert.NotNull(Find(handle.Root.RootElement, "agent-cli-check"));
+        settings.SelectDevice(AwSettingsDeviceOption.RemoteKey("offline"));
+        session.PumpFrames();
+        Assert.NotNull(Find(handle.Root.RootElement, "settings-remote-context-bar"));
+        Assert.Null(Find(handle.Root.RootElement, "agent-cli-check"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void An_individual_script_confirms_and_runs_once_in_the_terminal_and_cancellation_cannot_report_success(bool cancel)
+    {
+        using var session = AwTestApp.Fresh();
+        var scanner = new Scanner();
+        var installer = new Installer(scanner) { Script = "codex", CanElevateInBackground = false };
+        var dialogs = new AwDialogCoordinator();
+        var terminal = new TestTerminal();
+        using var updates = new AgentCliUpdates(new TwoAgentCatalog(), scanner, installer, session.Settings, dialogs,
+            session.PlatformServices.Dispatcher, TimeProvider.System, planner: terminal, terminals: terminal);
+        using var handle = session.MountNode(new AwModalDialogHost { Coordinator = dialogs }, new Size(1024, 680));
+        _ = updates.CheckAsync();
+        Pump(session, () => !updates.IsBusy);
+        _ = updates.UpdateOneAsync("codex");
+        Assert.Equal(0, terminal.Starts);
+        Assert.Contains("npm", Assert.IsType<AwLongTextDialogRequest>(dialogs.ActivePayload).Text, StringComparison.Ordinal);
+        dialogs.Complete(true);
+        Pump(session, () => terminal.Starts > 0);
+        Assert.Equal(AwDialogKind.AgentUpdateTerminal, dialogs.ActiveKind);
+        if (cancel)
+        {
+            dialogs.Cancel();
+        }
+        else
+        {
+            scanner.SetVersion("codex", "2.0.0");
+            terminal.Exit();
+        }
+        Pump(session, () => !updates.IsBusy && terminal.Disposed);
+        Assert.Equal(1, terminal.Starts);
+        Assert.Empty(installer.Installed);
+        Assert.False(dialogs.IsOpen);
+        if (cancel) Assert.Equal(AgentJobStatus.Cancelled, updates.Job("codex")?.Status);
+        else Assert.False(updates.Row("codex")?.IsError);
+    }
+
+    [Fact]
+    public void Install_opens_key_setup_dialog_handles_rejected_key_and_saves_verified_provider()
+    {
+        using var session = AwTestApp.Fresh();
+        var dsh = new AgentCatalog(session.Paths).Find("deepseek-harness")!;
+        var catalog = new SingleAgentCatalog(dsh);
+        var scanner = new EmptyThenInstalledScanner(dsh.Id);
+        var installer = new SingleInstallInstaller(scanner, "0.1.0-rc.2");
+        var secrets = new InMemorySecretStore();
+        using var http = new HttpClient(new StubKeyHttpHandler());
+        var providers = new ModelProviderService(new JsonProviderStore(session.Paths), secrets, http);
+        var backends = new AgentBackendResolver(providers, new ProviderMaterializer(session.Paths));
+        var keySetup = new AgentKeySetupService(providers, backends, new EmptyLoginEnvironment(session.Paths.DataDirectory));
+        var dialogs = new AwDialogCoordinator();
+        using var updates = new AgentCliUpdates(catalog, scanner, installer, session.Settings, dialogs,
+            session.PlatformServices.Dispatcher, TimeProvider.System, keySetup: keySetup);
+
+        using var handle = session.MountNode(new AwModalDialogHost { Coordinator = dialogs }, new Size(800, 600));
+        _ = updates.InstallAsync(dsh.Id, cancellationToken: Token);
+        Pump(session, () => dialogs.ActiveKind == AwDialogKind.AgentKeySetup);
+        Assert.NotNull(Find(handle.Root.RootElement, "agent-key-setup-dialog-body"));
+        Assert.NotNull(Find(handle.Root.RootElement, "api-key", "data-dialog-input"));
+        Assert.NotNull(Find(handle.Root.RootElement, "open-docs", "data-dialog-action"));
+        Assert.True(updates.NeedsKeySetup(dsh.Id));
+
+        // Mount the dialog view with the live request to exercise invalid-key retry and valid-key completion.
+        var request = Assert.IsType<AwAgentKeySetupDialogRequest>(dialogs.ActivePayload);
+        var view = new AwAgentKeySetupDialogView
+        {
+            Request = request,
+            OnSubmit = result => dialogs.Complete(result),
+            OnCancel = dialogs.Cancel,
+        };
+        using var viewHandle = session.MountNode(view, new Size(500, 400));
+
+        // Submit an invalid key -> inline error banner appears and dialog stays open.
+        view.SetApiKey("sk-wrong");
+        _ = view.SubmitAsync();
+        Pump(session, () => !view.IsSubmitting && view.ErrorMessage is not null);
+        Assert.True(dialogs.IsOpen);
+        Assert.NotNull(Find(viewHandle.Root.RootElement, "dialog-error"));
+
+        // Submit a valid key -> saves provider, sets DefaultBackend, closes dialog, clears pending flag.
+        view.SetApiKey("sk-valid");
+        _ = view.SubmitAsync();
+        Pump(session, () => !dialogs.IsOpen && !updates.NeedsKeySetup(dsh.Id));
+        Assert.Equal("provider:deepseek-anthropic", session.Settings.Current.Agents.ProfileOf(dsh.Id).DefaultBackend);
+        Assert.Equal("sk-valid", secrets.Read(ModelProviderService.SecretServiceName, "deepseek-anthropic"));
+    }
+
+    [Fact]
+    public void Install_with_existing_provider_binds_in_one_click_and_dismissed_dialog_keeps_banner_action()
+    {
+        using var session = AwTestApp.Fresh();
+        var dsh = new AgentCatalog(session.Paths).Find("deepseek-harness")!;
+        var catalog = new SingleAgentCatalog(dsh);
+        var scanner = new EmptyThenInstalledScanner(dsh.Id);
+        var installer = new SingleInstallInstaller(scanner, "0.1.0-rc.2");
+        var secrets = new InMemorySecretStore();
+        var providerStore = new JsonProviderStore(session.Paths);
+        providerStore.Update(doc => doc.Providers.Add(new ModelProviderRecord
+        {
+            Id = "ds-existing",
+            Name = "My DeepSeek",
+            Protocol = ProviderProtocol.OpenAIChat,
+            BaseUrl = "https://api.deepseek.com/v1",
+            Enabled = true,
+        }));
+        secrets.Write(ModelProviderService.SecretServiceName, "ds-existing", "sk-existing");
+        var providers = new ModelProviderService(providerStore, secrets);
+        var backends = new AgentBackendResolver(providers, new ProviderMaterializer(session.Paths));
+        var keySetup = new AgentKeySetupService(providers, backends, new EmptyLoginEnvironment(session.Paths.DataDirectory));
+        var dialogs = new AwDialogCoordinator();
+        using var updates = new AgentCliUpdates(catalog, scanner, installer, session.Settings, dialogs,
+            session.PlatformServices.Dispatcher, TimeProvider.System, keySetup: keySetup);
+
+        using var handle = session.MountNode(new AwModalDialogHost { Coordinator = dialogs }, new Size(800, 600));
+        _ = updates.InstallAsync(dsh.Id, cancellationToken: Token);
+        Pump(session, () => dialogs.ActiveKind == AwDialogKind.AgentKeySetup);
+
+        // User clicks Later -> pending flag remains so the banner can re-open setup later.
+        dialogs.Cancel();
+        session.PumpFrames(2);
+        Assert.False(dialogs.IsOpen);
+        Assert.True(updates.NeedsKeySetup(dsh.Id));
+        Assert.Null(session.Settings.Current.Agents.ProfileOf(dsh.Id).DefaultBackend);
+
+        // Re-opening offers the existing provider for one-click binding.
+        _ = updates.OpenKeySetupAsync(dsh.Id, Token);
+        Pump(session, () => dialogs.ActiveKind == AwDialogKind.AgentKeySetup);
+        Click(handle, "confirm", "data-dialog-action");
+        Pump(session, () => !dialogs.IsOpen && !updates.NeedsKeySetup(dsh.Id));
+        Assert.Equal(AgentBackendRefs.Provider("ds-existing"), session.Settings.Current.Agents.ProfileOf(dsh.Id).DefaultBackend);
     }
 
     private static void Pump(AwTestSession session, Func<bool> ready)
@@ -315,67 +717,9 @@ public sealed class AgentCliUpdatesTests
         handle.Window.SendPointer(in up);
     }
 
-    [Fact]
-    public void Remote_agent_settings_never_show_local_update_actions()
+    private sealed class DummyDisposable : IDisposable
     {
-        using var session = AwTestApp.Fresh();
-        var scanner = new Scanner();
-        var installer = new Installer(scanner);
-        var catalog = new TwoAgentCatalog();
-        using var updates = new AgentCliUpdates(catalog, scanner, installer, session.Settings,
-            new AwDialogCoordinator(), session.PlatformServices.Dispatcher, TimeProvider.System);
-        var settings = new AwSettingsView
-        {
-            Settings = session.Settings,
-            ThemeService = session.ThemeService,
-            AgentCatalog = catalog,
-            AgentUpdates = updates,
-            InitialSection = "agents",
-        };
-        using var handle = session.MountNode(settings, new Size(1152, 720));
-        Assert.NotNull(Find(handle.Root.RootElement, "agent-cli-check"));
-        settings.SelectDevice(AwSettingsDeviceOption.RemoteKey("offline"));
-        session.PumpFrames();
-        Assert.NotNull(Find(handle.Root.RootElement, "settings-remote-context-bar"));
-        Assert.Null(Find(handle.Root.RootElement, "agent-cli-check"));
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void An_individual_script_runs_once_in_the_terminal_and_cancellation_cannot_report_success(bool cancel)
-    {
-        using var session = AwTestApp.Fresh();
-        var scanner = new Scanner();
-        var installer = new Installer(scanner) { Script = "codex", CanElevateInBackground = false };
-        var dialogs = new AwDialogCoordinator();
-        var terminal = new TestTerminal();
-        using var updates = new AgentCliUpdates(new TwoAgentCatalog(), scanner, installer, session.Settings, dialogs,
-            session.PlatformServices.Dispatcher, TimeProvider.System, planner: terminal, terminals: terminal);
-        using var handle = session.MountNode(new AwModalDialogHost { Coordinator = dialogs }, new Size(1024, 680));
-        _ = updates.CheckAsync();
-        Pump(session, () => !updates.IsBusy);
-        _ = updates.UpdateOneAsync("codex");
-        Assert.Equal(0, terminal.Starts);
-        Assert.Contains("npm", Assert.IsType<AwLongTextDialogRequest>(dialogs.ActivePayload).Text, StringComparison.Ordinal);
-        dialogs.Complete(true);
-        Pump(session, () => terminal.Starts > 0);
-        Assert.Equal(AwDialogKind.AgentUpdateTerminal, dialogs.ActiveKind);
-        if (cancel)
-        {
-            dialogs.Cancel();
-        }
-        else
-        {
-            scanner.SetVersion("codex", "2.0.0");
-            terminal.Exit();
-        }
-        Pump(session, () => !updates.IsBusy && terminal.Disposed);
-        Assert.Equal(1, terminal.Starts);
-        Assert.Empty(installer.Installed);
-        Assert.False(dialogs.IsOpen);
-        if (cancel) Assert.Null(updates.Row("codex")?.Message);
-        else Assert.False(updates.Row("codex")?.IsError);
+        public void Dispose() { }
     }
 
     private sealed class TestTerminal : ITerminalLaunchPlanner, ITerminalConnectionFactory, ITerminalConnection
@@ -450,7 +794,19 @@ public sealed class AgentCliUpdatesTests
 
         public void SetVersion(string id, string? version)
         {
-            Current.Installations.Single(i => i.AgentId == id).Version = version;
+            if (Current.Installations.Find(i => i.AgentId == id) is { } existing) existing.Version = version;
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+
+        public void Remove(string id)
+        {
+            Current.Installations.RemoveAll(i => i.AgentId == id);
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+
+        public void AddCopy(string id, string version, string path)
+        {
+            Current.Duplicates.Add(new AgentInstallation { AgentId = id, Version = version, Path = path });
             Changed?.Invoke(this, EventArgs.Empty);
         }
     }
@@ -465,6 +821,7 @@ public sealed class AgentCliUpdatesTests
         public string? After { get; set; } = "1.0.0";
         public string? Script { get; init; }
         public bool NeedsAdmin { get; init; }
+        public string? UserInstallPath { get; init; }
         public bool Elevated { get; private set; }
         public bool CanElevateInBackground { get; init; } = true;
 
@@ -477,6 +834,29 @@ public sealed class AgentCliUpdatesTests
                 IsScript = id == Script,
             });
 
+        public Task<AgentInstallPlan?> PlanVersionAsync(
+            AgentDefinition definition, AgentInstallation installation, string version, CancellationToken cancellationToken = default) =>
+            Task.FromResult<AgentInstallPlan?>(new AgentInstallPlan(
+                definition.Id,
+                new AgentInstallHint { Kind = "npm", Command = $"npm i -g {definition.Id}@{version}" },
+                "npm", "sh", ["-c", $"npm i -g {definition.Id}@{version}"]));
+
+        public Task<AgentInstallPlan?> PlanRemoveAsync(
+            AgentDefinition definition, AgentInstallation installation, CancellationToken cancellationToken = default) =>
+            Task.FromResult<AgentInstallPlan?>(new AgentInstallPlan(
+                definition.Id,
+                new AgentInstallHint { Kind = "npm", Command = $"npm uninstall -g {definition.Id}" },
+                "npm", "sh", ["-c", $"npm uninstall -g {definition.Id}"]));
+
+        public Task<AgentInstallPlan?> PlanUserInstallAsync(
+            AgentDefinition definition, string? version = null, CancellationToken cancellationToken = default) =>
+            UserInstallPath is null
+                ? Task.FromResult<AgentInstallPlan?>(null)
+                : Task.FromResult<AgentInstallPlan?>(new AgentInstallPlan(
+                    definition.Id,
+                    new AgentInstallHint { Kind = "npm", Command = $"npm i -g {definition.Id}@latest --prefix user" },
+                    "npm", "sh", ["-c", $"npm i -g {definition.Id}@latest --prefix user"]));
+
         public Task<string?> CheckLatestVersionAsync(AgentDefinition definition, AgentInstallation? installation = null,
             CancellationToken cancellationToken = default)
         {
@@ -487,6 +867,23 @@ public sealed class AgentCliUpdatesTests
         public Task<AgentInstallResult> InstallAsync(AgentInstallPlan plan, CancellationToken cancellationToken = default)
         {
             Installed.Add(plan.AgentId);
+            if (plan.CommandLine.Contains("--prefix user", StringComparison.Ordinal) && UserInstallPath is not null)
+            {
+                scanner.AddCopy(plan.AgentId, Target ?? "2.0.0", UserInstallPath);
+                return Task.FromResult(new AgentInstallResult(true, ""));
+            }
+            if (plan.CommandLine.Contains("uninstall", StringComparison.Ordinal))
+            {
+                scanner.Remove(plan.AgentId);
+                return Task.FromResult(new AgentInstallResult(true, ""));
+            }
+            if (plan.CommandLine.Contains('@', StringComparison.Ordinal)
+                && !plan.CommandLine.EndsWith("@latest", StringComparison.Ordinal))
+            {
+                var ver = plan.CommandLine[(plan.CommandLine.LastIndexOf('@') + 1)..];
+                scanner.SetVersion(plan.AgentId, ver);
+                return Task.FromResult(new AgentInstallResult(true, ""));
+            }
             if (NeedsAdmin) return Task.FromResult(new AgentInstallResult(false, "EACCES", true));
             scanner.SetVersion(plan.AgentId, plan.AgentId == "codex" ? After : Target);
             InstalledAction?.Invoke();
@@ -587,5 +984,103 @@ public sealed class AgentCliUpdatesTests
                 InstallHints = [new AgentInstallHint { Kind = "npm", Command = "npm i -g " + id }],
             },
         };
+    }
+
+    private sealed class SingleAgentCatalog(AgentDefinition definition) : IAgentCatalog
+    {
+        public IReadOnlyList<AgentDefinition> Definitions { get; } = [definition];
+        public event EventHandler? Changed { add { } remove { } }
+        public AgentDefinition? Find(string agentId) =>
+            string.Equals(agentId, definition.Id, StringComparison.OrdinalIgnoreCase) ? definition : null;
+        public void Reload() { }
+    }
+
+    private sealed class EmptyThenInstalledScanner(string agentId) : IAgentScanner
+    {
+        private string? _version;
+        public AgentScanResult Current => new()
+        {
+            Installations = _version is null
+                ? []
+                : [new AgentInstallation { AgentId = agentId, Path = "/managed/bin/dsh", Version = _version }],
+        };
+        public bool IsScanning => false;
+        public event EventHandler? Changed;
+        public void SetInstalled(string version)
+        {
+            _version = version;
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+        public Task LoadCacheAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<AgentScanResult> ScanAsync(CancellationToken cancellationToken = default) => Task.FromResult(Current);
+        public Task<AgentScanResult> ScanForUpgradeAsync(string id, CancellationToken cancellationToken = default) => Task.FromResult(Current);
+        public AgentInstallation? Find(string id) => Current.Installations.Find(i => i.AgentId == id);
+    }
+
+    private sealed class SingleInstallInstaller(EmptyThenInstalledScanner scanner, string installedVersion) : IAgentInstaller
+    {
+        public bool CanElevateInBackground => true;
+        public Task<AgentInstallPlan?> PlanAsync(AgentDefinition definition, CancellationToken cancellationToken = default) =>
+            PlanAsync(definition.Id, definition.Detect.InstallHints, cancellationToken);
+        public Task<AgentInstallPlan?> PlanAsync(string id, IReadOnlyList<AgentInstallHint> hints, CancellationToken cancellationToken = default) =>
+            Task.FromResult<AgentInstallPlan?>(new AgentInstallPlan(id, hints[0], "npm", "sh", ["-c", hints[0].Command]));
+        public Task<AgentInstallResult> InstallAsync(AgentInstallPlan plan, CancellationToken cancellationToken = default)
+        {
+            scanner.SetInstalled(installedVersion);
+            return Task.FromResult(new AgentInstallResult(true, ""));
+        }
+        public Task<AgentInstallResult> InstallElevatedAsync(AgentInstallPlan plan, CancellationToken cancellationToken = default) =>
+            InstallAsync(plan, cancellationToken);
+        public AgentCommand BuildTerminalCommand(AgentInstallPlan plan, bool elevated) =>
+            new(plan.Shell, plan.ShellArguments, new Dictionary<string, string>());
+    }
+
+    private sealed class EmptyLoginEnvironment(string home) : ILoginEnvironment
+    {
+        public Task<IReadOnlyDictionary<string, string>> GetAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string> { ["HOME"] = home });
+    }
+
+    private sealed class InMemorySecretStore : ISecretStore
+    {
+        private readonly Dictionary<(string Service, string Name), string> _values = [];
+
+        public bool IsAvailable => true;
+
+        public string? Read(string service, string name) => _values.GetValueOrDefault((service, name));
+
+        public void Write(string service, string name, string value) => _values[(service, name)] = value;
+
+        public Task<string?> GetAsync(string service, string name, CancellationToken cancellationToken = default) =>
+            Task.FromResult(_values.GetValueOrDefault((service, name)));
+
+        public Task SetAsync(string service, string name, string value, CancellationToken cancellationToken = default)
+        {
+            _values[(service, name)] = value;
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteAsync(string service, string name, CancellationToken cancellationToken = default)
+        {
+            _values.Remove((service, name));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class StubKeyHttpHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var token = request.Headers.Authorization?.Parameter;
+            if (string.Equals(token, "sk-valid", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"data":[{"id":"deepseek-chat"},{"id":"deepseek-reasoner"}]}"""),
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized));
+        }
     }
 }

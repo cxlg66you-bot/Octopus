@@ -1,0 +1,713 @@
+@using global::Octopus.Agents.Providers
+@using global::Octopus.Agents
+@using global::Octopus.Agents.Accounts
+@using global::Octopus.Core.Agents
+@using global::Octopus.Storage
+
+<div class="octo-agents-list-box" data-slot="agent-config-panel" data-agent-id="@AgentId" data-rev="@EnvRevision">
+    @if (SupportsAcp)
+    {
+        <div class="octo-agents-list-entry">
+            <div class="octo-agent-field-label">
+                <text>@AppLangResources.Get(AppLangResourceKind.SettingsSurfaceSectionTitle)</text>
+            </div>
+            <div class="octo-agent-field-control" style="align-items: flex-start;">
+                <AwA.Arc.SegmentedControl Value="@SurfaceKey"
+                                          ValueChanged="OnSurfaceChanged"
+                                          Options="@SurfaceOptions"
+                                          Size="ControlSize.Small" />
+            </div>
+        </div>
+    }
+
+    @if (SupportsAcp && !string.IsNullOrWhiteSpace(AcpSummary))
+    {
+        <div class="octo-agents-list-entry">
+            <div class="octo-agent-field-label">
+                <text>@AppLangResources.Get(AppLangResourceKind.SettingsAcpCommandLabel)</text>
+            </div>
+            <div class="octo-agent-field-control">
+                <text class="octo-settings-mono">@AcpSummary</text>
+            </div>
+        </div>
+    }
+
+    @if (SupportsAcp)
+    {
+        <div class="octo-agents-list-entry">
+            <div class="octo-agent-field-label">
+                <text>@AppLangResources.Get(AppLangResourceKind.SettingsAcpPromptSuggestions)</text>
+                <AwSettingHelpTip Tip="@AppLangResources.Get(AppLangResourceKind.SettingsAcpPromptSuggestionsHint)" />
+            </div>
+            <div class="octo-agent-field-control" style="align-items: flex-start;">
+                <AwA.Arc.SegmentedControl Value="@PromptSuggestionsKey"
+                                          ValueChanged="OnPromptSuggestionsChanged"
+                                          Options="@PromptSuggestionsOptions"
+                                          Size="ControlSize.Small" />
+            </div>
+        </div>
+    }
+
+    <div class="octo-agents-list-entry" style="align-items: flex-start;">
+        <div class="octo-agent-field-label" style="padding-top: 4px;">
+            <text>@AwSettingsText.Bi("来源与托管", "Source & Hosting")</text>
+        </div>
+        <div class="octo-agent-field-control" style="flex-direction: column; align-items: stretch; gap: 8px;" data-slot="agent-hosting-control">
+            @{
+                var takeoverSvc = EffectiveTakeoverService;
+                var activeTakeover = takeoverSvc?.Find(AgentId);
+                var def = EffectiveCatalog?.Find(AgentId) ?? AgentCatalog.FindBuiltInDefinition(AgentId);
+                var allProviders = ProviderStore?.Current.Providers ?? [];
+                var canTakeOverUnified = def is not null && takeoverSvc is not null
+                    && AgentTakeoverService.TryResolveUnifiedProtocol(def, allProviders, out var unifiedTakeoverProto);
+                var hostingModelOptions = BuildAgentHostingModelOptions(def, activeTakeover);
+            }
+
+            <div class="octo-row-inline" style="gap: 6px; flex-wrap: wrap;">
+                <div style="flex: 1; min-width: 180px;">
+                    @if (activeTakeover is not null)
+                    {
+                        var ownerName = ProviderStore?.Current.Providers.FirstOrDefault(x => string.Equals(x.Id, activeTakeover.ProviderId, StringComparison.OrdinalIgnoreCase))?.Name ?? activeTakeover.ProviderId;
+                        <div class="octo-row-inline" style="gap: 6px; flex-wrap: wrap;">
+                            <AwA.Arc.Badge Variant="BadgeVariant.Success">
+                                @(activeTakeover.Mode == TakeoverMode.UnifiedGateway
+                                    ? AwSettingsText.Bi("全局接管 · Octopus 统一模型池", "Managed · Octopus Unified Pool")
+                                    : AppLangResources.Format(AppLangResourceKind.TakeoverCurrent, ownerName, activeTakeover.ModelId))
+                            </AwA.Arc.Badge>
+                            <text class="octo-settings-mono" style="font-size: 11px; color: var(--arc-text-muted);">@activeTakeover.ModelId</text>
+                        </div>
+                    }
+                    else
+                    {
+                        <AwA.Arc.Select Value="@SelectedBackendRef"
+                                        ValueChanged="OnBackendRefChanged"
+                                        Options="@BackendOptions"
+                                        Size="ControlSize.Small" />
+                    }
+                </div>
+                <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => OnOpenProviders?.Invoke())">
+                    @AwSettingsText.Bi("管理模型提供商…", "Manage Providers…")
+                </AwA.Arc.Button>
+            </div>
+
+            @if (hostingModelOptions.Count > 0)
+            {
+                <div class="octo-row-inline" style="gap: 6px; flex-wrap: wrap;">
+                    <div style="flex: 1; min-width: 180px;">
+                        <AwA.Arc.Select Value="@SelectedHostingModel"
+                                        ValueChanged="OnHostingModelChanged"
+                                        Options="@hostingModelOptions"
+                                        Placeholder="@AwSettingsText.Bi("从提供商模型列表选择…", "Pick from provider models…")"
+                                        Size="ControlSize.Small" />
+                    </div>
+                    @if (takeoverSvc is not null && (activeTakeover is not null || canTakeOverUnified))
+                    {
+                        @if (activeTakeover is not null)
+                        {
+                            <AwA.Arc.Button Variant="ButtonVariant.Secondary"
+                                            Size="ControlSize.Small"
+                                            Disabled="@(TakeoverBusy || takeoverSvc.Unavailable)"
+                                            OnClick="@(_ => ApplyAgentTakeoverFromPanel(takeoverSvc, def, activeTakeover))">
+                                <span>@AwSettingsText.Bi("应用接管模型", "Update Takeover")</span>
+                            </AwA.Arc.Button>
+                            <AwA.Arc.Button Variant="ButtonVariant.Ghost"
+                                            Size="ControlSize.Small"
+                                            Disabled="@TakeoverBusy"
+                                            data-action="agent-takeover-restore"
+                                            OnClick="@(_ => RestoreAgentTakeoverFromPanel(takeoverSvc))">
+                                <span>@AppLangResources.Get(AppLangResourceKind.TakeoverRestore)</span>
+                            </AwA.Arc.Button>
+                        }
+                        else if (canTakeOverUnified)
+                        {
+                            <AwA.Arc.Button Variant="ButtonVariant.Primary"
+                                            Size="ControlSize.Small"
+                                            Disabled="@(TakeoverBusy || takeoverSvc.Unavailable)"
+                                            data-action="agent-takeover-enable"
+                                            OnClick="@(_ => ApplyAgentTakeoverFromPanel(takeoverSvc, def, existing: null))">
+                                <span>@AwSettingsText.Bi("一键全局接管（统一模型池）", "Take Over (Unified Pool)")</span>
+                            </AwA.Arc.Button>
+                        }
+                    }
+                </div>
+            }
+
+            @if (!string.IsNullOrWhiteSpace(TakeoverNotice))
+            {
+                <text class="octo-settings-row-desc" style="@(TakeoverNoticeIsError ? "color: var(--arc-danger);" : "color: var(--arc-success);")">
+                    @TakeoverNotice
+                </text>
+            }
+        </div>
+    </div>
+
+    <div class="octo-agents-list-entry">
+        <div class="octo-agent-field-label">
+            <text>@AppLangResources.Get(AppLangResourceKind.SettingsFieldCommand)</text>
+        </div>
+        <div class="octo-agent-field-control">
+            <div class="octo-row-inline">
+                <div style="flex: 1; min-width: 0;">
+                    <AwA.Arc.Input Value="@CommandOverride"
+                                   ValueChanged="OnCommandChanged"
+                                   Placeholder="@DefaultCommand"
+                                   Size="ControlSize.Small" />
+                </div>
+                @if (!string.IsNullOrWhiteSpace(CommandOverride))
+                {
+                    <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => OnCommandChanged(""))">
+                        @AppLangResources.Get(AppLangResourceKind.SettingsReset)
+                    </AwA.Arc.Button>
+                }
+            </div>
+        </div>
+    </div>
+
+    <div class="octo-agents-list-entry">
+        <div class="octo-agent-field-label">
+            <text>@AppLangResources.Get(AppLangResourceKind.SettingsFieldModel)</text>
+        </div>
+        <div class="octo-agent-field-control">
+            <AwA.Arc.Input Value="@ModelOverride"
+                           ValueChanged="OnModelChanged"
+                           Placeholder="@AppLangResources.Get(AppLangResourceKind.SettingsAgentDefault)"
+                           Size="ControlSize.Small" />
+        </div>
+    </div>
+
+    <div class="octo-agents-list-entry">
+        <div class="octo-agent-field-label">
+            <text>@AppLangResources.Get(AppLangResourceKind.SettingsFieldPermission)</text>
+        </div>
+        <div class="octo-agent-field-control">
+            <AwA.Arc.Select Value="@PermissionOverride"
+                            ValueChanged="OnPermissionChanged"
+                            Options="@PermissionOptions"
+                            Size="ControlSize.Small" />
+        </div>
+    </div>
+
+    <div class="octo-agents-list-entry">
+        <div class="octo-agent-field-label">
+            <text>@AppLangResources.Get(AppLangResourceKind.SettingsFieldArgs)</text>
+        </div>
+        <div class="octo-agent-field-control">
+            <AwA.Arc.Input Value="@ExtraArgsText"
+                           ValueChanged="OnExtraArgsChanged"
+                           Placeholder="@AppLangResources.Get(AppLangResourceKind.SettingsArgsPlaceholder)"
+                           Size="ControlSize.Small" />
+        </div>
+    </div>
+
+    <div class="octo-agents-list-entry" style="align-items: flex-start;">
+        <div class="octo-agent-field-label" style="padding-top: 4px;">
+            <text>@AppLangResources.Get(AppLangResourceKind.SettingsFieldEnv)</text>
+        </div>
+        <div class="octo-agent-field-control">
+            @if (_envEntries.Count == 0)
+            {
+                <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.SettingsEnvEmpty)</text>
+            }
+            else
+            {
+                @foreach (var kv in _envEntries)
+                {
+                    var capturedKey = kv.Key;
+                    <div @key="@capturedKey" class="octo-row-inline">
+                        <text class="octo-settings-mono" style="min-width: 120px;">@capturedKey</text>
+                        <text class="octo-settings-mono" style="flex: 1; overflow: hidden; text-overflow: ellipsis;">=@kv.Value</text>
+                        <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => RemoveEnvVar(capturedKey))">
+                            <Icon Document="@ArcIcons.X" Size="12px" />
+                        </AwA.Arc.Button>
+                    </div>
+                }
+            }
+            <div class="octo-row-inline">
+                <div style="width: 140px;">
+                    <AwA.Arc.Input Value="@NewEnvKey" ValueChanged="@(v => NewEnvKey = v)" Placeholder="KEY" Size="ControlSize.Small" />
+                </div>
+                <div style="flex: 1; min-width: 0;">
+                    <AwA.Arc.Input Value="@NewEnvValue" ValueChanged="@(v => NewEnvValue = v)" Placeholder="VALUE" Size="ControlSize.Small" />
+                </div>
+                <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="AddEnvVar">
+                    <Icon Document="@ArcIcons.Plus" Size="12px" />
+                    <span>@AppLangResources.Get(AppLangResourceKind.SettingsEnvAddCustom)</span>
+                </AwA.Arc.Button>
+            </div>
+        </div>
+    </div>
+
+    @if (_rowAccounts.Count > 0)
+    {
+        <div class="octo-agents-list-entry" style="align-items: flex-start;">
+            <div class="octo-agent-field-label" style="padding-top: 4px;">
+                <text>@AppLangResources.Get(AppLangResourceKind.AccountSectionLabel)</text>
+            </div>
+            <div class="octo-agent-field-control">
+                <div class="octo-wrap-row">
+                    @foreach (var acct in _rowAccounts)
+                    {
+                        var capturedAcct = acct;
+                        var isCurrent = string.Equals(ActiveRowAccountId, capturedAcct.Id, StringComparison.Ordinal);
+                        <AwA.Arc.Button @key="@capturedAcct.Id"
+                                        Variant="@(isCurrent ? ButtonVariant.Primary : ButtonVariant.Secondary)"
+                                        Size="ControlSize.Small"
+                                        OnClick="@(_ => SelectRowAccount(capturedAcct.Id))">
+                            @(string.IsNullOrWhiteSpace(capturedAcct.Label) ? capturedAcct.Id : capturedAcct.Label)
+                        </AwA.Arc.Button>
+                    }
+                    <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => OnEditDefinition?.Invoke())">
+                        @AwSettingsText.Bi("管理账户…", "Manage Accounts…")
+                    </AwA.Arc.Button>
+                </div>
+            </div>
+        </div>
+    }
+</div>
+
+@code {
+    public string AgentId { get; set; } = "";
+    public string DefaultCommand { get; set; } = "";
+    public bool SupportsAcp { get; set; }
+    public string? AcpSummary { get; set; }
+    public ISettingsStore? Settings { get; set; }
+    public IProviderStore? ProviderStore { get; set; }
+    public IAgentCatalog? Catalog { get; set; }
+    public IAgentAccountService? AccountService { get; set; }
+    public AgentTakeoverService? TakeoverService { get; set; }
+    public Action? OnEditDefinition { get; set; }
+    public Action? OnOpenProviders { get; set; }
+    public Action? OnProfileChanged { get; set; }
+
+    [State]
+    private string _surfaceKey = "follow";
+
+    [State]
+    private string _promptSuggestionsKey = "follow";
+
+    [State]
+    private string _selectedBackendRef = "";
+
+    [State]
+    private string _commandOverride = "";
+
+    [State]
+    private string _modelOverride = "";
+
+    [State]
+    private string _permissionOverride = "";
+
+    [State]
+    private string _extraArgsText = "";
+
+    [State]
+    private string _newEnvKey = "";
+
+    [State]
+    private string _newEnvValue = "";
+
+    [State]
+    private int _envRevision;
+
+    [State]
+    private string _activeRowAccountId = AgentAccountRecord.DefaultId;
+
+    [State]
+    private string _selectedHostingModel = "";
+
+    [State]
+    private bool _takeoverBusy;
+
+    [State]
+    private string _takeoverNotice = "";
+
+    [State]
+    private bool _takeoverNoticeIsError;
+
+    private readonly List<KeyValuePair<string, string>> _envEntries = [];
+    private readonly List<AgentAccountRecord> _rowAccounts = [];
+    private bool _mounted;
+
+    private IAgentCatalog? EffectiveCatalog => AwSettingsServices.Resolve(Catalog);
+    private IAgentAccountService? EffectiveAccountService => AwSettingsServices.Resolve(AccountService);
+    private AgentTakeoverService? EffectiveTakeoverService => AwSettingsServices.Resolve(TakeoverService);
+
+    private IReadOnlyList<SegmentedOption> SurfaceOptions =>
+    [
+        new("follow", AppLangResources.Get(AppLangResourceKind.SettingsSurfaceFollow)),
+        new("gui", AppLangResources.Get(AppLangResourceKind.SettingsSurfaceGuiShort)),
+        new("terminal", AppLangResources.Get(AppLangResourceKind.SettingsSurfaceTerminalShort)),
+    ];
+
+    private IReadOnlyList<SegmentedOption> PromptSuggestionsOptions =>
+    [
+        new("follow", AppLangResources.Get(AppLangResourceKind.SettingsSurfaceFollow)),
+        new("on", AwSettingsText.Bi("开启", "On")),
+        new("off", AwSettingsText.Bi("关闭", "Off")),
+    ];
+
+    private IReadOnlyList<SelectOption> PermissionOptions =>
+    [
+        new("", AwSettingsText.Bi("与所有智能体相同", "Follow global default")),
+        new(PermissionModes.Default, AppLangResources.Get(AppLangResourceKind.SettingsPermDefault)),
+        new(PermissionModes.AcceptEdits, AppLangResources.Get(AppLangResourceKind.SettingsPermAcceptEdits)),
+        new(PermissionModes.Plan, AppLangResources.Get(AppLangResourceKind.SettingsPermPlan)),
+        new(PermissionModes.Auto, AppLangResources.Get(AppLangResourceKind.SettingsPermAuto)),
+        new(PermissionModes.DontAsk, AppLangResources.Get(AppLangResourceKind.SettingsPermDontAsk)),
+        new(PermissionModes.Full, AppLangResources.Get(AppLangResourceKind.SettingsPermFull)),
+    ];
+
+    private IReadOnlyList<SelectOption> BackendOptions
+    {
+        get
+        {
+            var opts = new List<SelectOption>
+            {
+                new("", AwSettingsText.Bi("跟随全局默认", "Follow Global Default")),
+                new("account:default", AwSettingsText.Bi("默认订阅账户", "Default Subscription Account")),
+            };
+            if (ProviderStore is { Current.Providers: { } providers })
+            {
+                var definition = EffectiveCatalog?.Find(AgentId) ?? AgentCatalog.FindBuiltInDefinition(AgentId);
+                var compatible = providers
+                    .Where(p => p.Enabled && definition is not null && ManagedClientConfiguration.Supports(definition, p))
+                    .ToList();
+                if (compatible.Count >= 2)
+                {
+                    opts.Add(new SelectOption(
+                        AgentBackendRefs.PoolBackendRef,
+                        AwSettingsText.Bi("Octopus 本地统一模型池（全部提供商）", "Octopus Unified Model Pool (All Providers)")));
+                }
+                foreach (var p in compatible)
+                {
+                    opts.Add(new SelectOption(AgentBackendRefs.Provider(p.Id), $"{p.Name} ({Octopus.Agents.Engine.EngineRules.FormatProtocolSummary(p)})"));
+                }
+            }
+            return opts;
+        }
+    }
+
+    protected override void OnMount()
+    {
+        _mounted = true;
+        SyncProfileFromStore();
+    }
+
+    protected override void OnUnmount() => _mounted = false;
+
+    private IReadOnlyList<SelectOption> BuildAgentHostingModelOptions(AgentDefinition? def, AgentTakeover? takeover)
+    {
+        if (def is null || ProviderStore is not { Current.Providers: { } providers }) return [];
+        var list = new List<SelectOption>();
+
+        var isPool = takeover?.Mode == TakeoverMode.UnifiedGateway
+            || (takeover is null && AgentBackendRefs.IsPool(SelectedBackendRef));
+
+        if (isPool || (takeover is null && string.IsNullOrWhiteSpace(SelectedBackendRef)))
+        {
+            if (AgentTakeoverService.TryResolveUnifiedProtocol(def, providers, out var poolProto))
+            {
+                foreach (var p in providers.Where(p => p.Enabled && !TeamProviderIds.IsTeamProvider(p.Id) && p.SupportsProtocol(poolProto)))
+                {
+                    foreach (var m in p.Models.Where(m => m.Enabled && !string.IsNullOrWhiteSpace(m.Id) && m.SupportsProtocol(poolProto)))
+                    {
+                        var routed = AgentBackendRefs.FormatRoutedModel(p.Id, m.Id);
+                        list.Add(new SelectOption(routed, $"{m.EffectiveLabel} · {p.Name}"));
+                    }
+                }
+            }
+            return list;
+        }
+
+        var targetProviderId = takeover?.ProviderId;
+        if (string.IsNullOrWhiteSpace(targetProviderId) && AgentBackendRefs.TryParseProvider(SelectedBackendRef, out var parsedId))
+        {
+            targetProviderId = parsedId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(targetProviderId))
+        {
+            var provider = providers.FirstOrDefault(p => string.Equals(p.Id, targetProviderId, StringComparison.OrdinalIgnoreCase));
+            if (provider is not null && ManagedClientConfiguration.TryResolveProtocol(def, provider, out var proto))
+            {
+                foreach (var m in provider.Models.Where(m => m.Enabled && !string.IsNullOrWhiteSpace(m.Id) && m.SupportsProtocol(proto)))
+                {
+                    list.Add(new SelectOption(m.Id, m.EffectiveLabel));
+                }
+            }
+        }
+
+        return list;
+    }
+
+    private void OnHostingModelChanged(string value)
+    {
+        SelectedHostingModel = value;
+        if (EffectiveTakeoverService?.Find(AgentId) is null && !string.IsNullOrWhiteSpace(value))
+        {
+            if (AgentBackendRefs.TrySplitRoutedModel(value, out var pid, out var mid)
+                && ProviderStore?.Current.Providers.Any(p => string.Equals(p.Id, pid, StringComparison.OrdinalIgnoreCase)) == true
+                && !AgentBackendRefs.IsPool(SelectedBackendRef))
+            {
+                ModelOverride = mid;
+                MutateProfile(p => p.Model = mid);
+            }
+            else
+            {
+                ModelOverride = value;
+                MutateProfile(p => p.Model = value);
+            }
+        }
+    }
+
+    private void ApplyAgentTakeoverFromPanel(AgentTakeoverService svc, AgentDefinition? def, AgentTakeover? existing)
+    {
+        if (def is null || TakeoverBusy) return;
+        TakeoverBusy = true;
+        TakeoverNotice = "";
+        var allProviders = ProviderStore?.Current.Providers ?? [];
+        var chosenModel = !string.IsNullOrWhiteSpace(SelectedHostingModel)
+            ? SelectedHostingModel
+            : (!string.IsNullOrWhiteSpace(ModelOverride) ? ModelOverride : existing?.ModelId);
+
+        _ = ApplyAgentTakeoverAsync(svc, def, allProviders, existing, chosenModel);
+    }
+
+    private async Task ApplyAgentTakeoverAsync(
+        AgentTakeoverService svc,
+        AgentDefinition def,
+        IReadOnlyList<ModelProviderRecord> allProviders,
+        AgentTakeover? existing,
+        string? chosenModel)
+    {
+        TakeoverResult result;
+        if (existing is { Mode: TakeoverMode.SingleProvider } single)
+        {
+            result = await svc.ApplyAsync(AgentId, single.ProviderId, chosenModel, single.Protocol).ConfigureAwait(false);
+        }
+        else if (AgentTakeoverService.TryResolveUnifiedProtocol(def, allProviders, out var proto))
+        {
+            string? defaultPid = null;
+            if (AgentBackendRefs.TrySplitRoutedModel(chosenModel, out var ownerId, out _))
+            {
+                defaultPid = ownerId;
+            }
+            result = await svc.ApplyUnifiedAsync(AgentId, proto, chosenModel, defaultPid).ConfigureAwait(false);
+        }
+        else
+        {
+            result = TakeoverResult.Unsupported;
+        }
+
+        AwSettingsUiThread.Post(() =>
+        {
+            if (!_mounted) return;
+            TakeoverBusy = false;
+            TakeoverNoticeIsError = result is not (TakeoverResult.Applied or TakeoverResult.Restored);
+            TakeoverNotice = AppLangResources.Get(result switch
+            {
+                TakeoverResult.Applied => AppLangResourceKind.TakeoverApplied,
+                TakeoverResult.NoModel => AppLangResourceKind.TakeoverNoModel,
+                TakeoverResult.MissingKey => AppLangResourceKind.TakeoverMissingKey,
+                TakeoverResult.Conflict => AppLangResourceKind.TakeoverConflict,
+                TakeoverResult.Unsupported => AppLangResourceKind.TakeoverUnsupported,
+                _ => AppLangResourceKind.TakeoverUnavailable,
+            });
+            EnvRevision++;
+            OnProfileChanged?.Invoke();
+        });
+    }
+
+    private void RestoreAgentTakeoverFromPanel(AgentTakeoverService svc)
+    {
+        if (TakeoverBusy) return;
+        TakeoverBusy = true;
+        TakeoverNotice = "";
+        _ = RestoreAgentTakeoverAsync(svc);
+    }
+
+    private async Task RestoreAgentTakeoverAsync(AgentTakeoverService svc)
+    {
+        var result = await svc.RestoreAsync(AgentId).ConfigureAwait(false);
+        AwSettingsUiThread.Post(() =>
+        {
+            if (!_mounted) return;
+            TakeoverBusy = false;
+            TakeoverNoticeIsError = result is not TakeoverResult.Restored;
+            TakeoverNotice = AppLangResources.Get(result switch
+            {
+                TakeoverResult.Restored => AppLangResourceKind.TakeoverRestored,
+                TakeoverResult.RestoredWithConflicts => AppLangResourceKind.TakeoverDrift,
+                TakeoverResult.EndpointConflict => AppLangResourceKind.TakeoverEndpointConflict,
+                _ => AppLangResourceKind.TakeoverUnavailable,
+            });
+            EnvRevision++;
+            OnProfileChanged?.Invoke();
+        });
+    }
+
+    private void SyncProfileFromStore()
+    {
+        var profile = Settings?.Current.Agents.ProfileOf(AgentId);
+        if (profile is null) return;
+
+        SurfaceKey = profile.Surface switch
+        {
+            AgentSurface.Gui => "gui",
+            AgentSurface.Terminal => "terminal",
+            _ => "follow",
+        };
+        PromptSuggestionsKey = profile.PromptSuggestions switch
+        {
+            true => "on",
+            false => "off",
+            _ => "follow",
+        };
+        SelectedBackendRef = profile.DefaultBackend ?? "";
+        SelectedHostingModel = EffectiveTakeoverService?.Find(AgentId)?.ModelId ?? profile.Model ?? "";
+        CommandOverride = profile.Command ?? "";
+        ModelOverride = profile.Model ?? "";
+        PermissionOverride = profile.Permission ?? "";
+        ExtraArgsText = profile.ExtraArgs.Count > 0 ? string.Join(' ', profile.ExtraArgs) : "";
+        _envEntries.Clear();
+        foreach (var kv in profile.Env.OrderBy(static x => x.Key, StringComparer.Ordinal)) _envEntries.Add(kv);
+
+        LoadRowAccounts(profile);
+        EnvRevision++;
+    }
+
+    private void LoadRowAccounts(AgentProfile profile)
+    {
+        _rowAccounts.Clear();
+        var def = EffectiveCatalog?.Find(AgentId);
+        if (def is not null && EffectiveAccountService is { } svc && def.Accounts is not null)
+        {
+            _rowAccounts.AddRange(svc.GetAccounts(def));
+            var isGlobal = string.Equals(def.Accounts.Mode, AccountModes.GlobalKeyring, StringComparison.OrdinalIgnoreCase);
+            ActiveRowAccountId = isGlobal
+                ? (svc.GetActiveGlobalAccountId(AgentId) ?? "")
+                : (string.IsNullOrWhiteSpace(profile.DefaultAccountId) ? AgentAccountRecord.DefaultId : profile.DefaultAccountId!);
+        }
+    }
+
+    private void SelectRowAccount(string accountId)
+    {
+        var def = EffectiveCatalog?.Find(AgentId);
+        if (def?.Accounts is { Mode: AccountModes.GlobalKeyring } && EffectiveAccountService is { } svc)
+        {
+            _ = SwitchGlobalRowAccountAsync(svc, def, accountId);
+            return;
+        }
+
+        ActiveRowAccountId = accountId;
+        MutateProfile(p => p.DefaultAccountId = string.Equals(accountId, AgentAccountRecord.DefaultId, StringComparison.Ordinal) ? null : accountId);
+    }
+
+    private async Task SwitchGlobalRowAccountAsync(IAgentAccountService svc, AgentDefinition def, string accountId)
+    {
+        try
+        {
+            await svc.SwitchGlobalKeyringAsync(def, accountId).ConfigureAwait(false);
+            AwSettingsUiThread.Post(() =>
+            {
+                ActiveRowAccountId = accountId;
+                EnvRevision++;
+                OnProfileChanged?.Invoke();
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+        }
+    }
+
+    private void MutateProfile(Action<AgentProfile> mutate)
+    {
+        Settings?.Update(s =>
+        {
+            if (!s.Agents.Profiles.TryGetValue(AgentId, out var profile))
+            {
+                profile = new AgentProfile();
+                s.Agents.Profiles[AgentId] = profile;
+            }
+            mutate(profile);
+        });
+        OnProfileChanged?.Invoke();
+    }
+
+    private void OnSurfaceChanged(string value)
+    {
+        SurfaceKey = value;
+        MutateProfile(p => p.Surface = value switch
+        {
+            "gui" => AgentSurface.Gui,
+            "terminal" => AgentSurface.Terminal,
+            _ => null,
+        });
+    }
+
+    private void OnPromptSuggestionsChanged(string value)
+    {
+        PromptSuggestionsKey = value;
+        MutateProfile(p => p.PromptSuggestions = value switch
+        {
+            "on" => true,
+            "off" => false,
+            _ => null,
+        });
+    }
+
+    private void OnBackendRefChanged(string value)
+    {
+        SelectedBackendRef = value;
+        if (!AgentBackendRefs.IsPool(value)
+            && AgentBackendRefs.TrySplitRoutedModel(SelectedHostingModel, out _, out var bareModel))
+        {
+            SelectedHostingModel = bareModel;
+        }
+        MutateProfile(p => p.DefaultBackend = string.IsNullOrWhiteSpace(value) ? null : value);
+        EnvRevision++;
+    }
+
+    private void OnCommandChanged(string value)
+    {
+        CommandOverride = value;
+        MutateProfile(p => p.Command = string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    private void OnModelChanged(string value)
+    {
+        ModelOverride = value;
+        MutateProfile(p => p.Model = string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    private void OnPermissionChanged(string value)
+    {
+        PermissionOverride = value;
+        MutateProfile(p => p.Permission = string.IsNullOrWhiteSpace(value) ? null : value);
+    }
+
+    private void OnExtraArgsChanged(string value)
+    {
+        ExtraArgsText = value;
+        MutateProfile(p => p.ExtraArgs = string.IsNullOrWhiteSpace(value)
+            ? []
+            : [.. value.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)]);
+    }
+
+    private void AddEnvVar(global::AwAUI.UI.PointerEvent _)
+    {
+        var key = NewEnvKey.Trim();
+        if (key.Length == 0) return;
+        var val = NewEnvValue;
+        MutateProfile(p => p.Env[key] = val);
+        NewEnvKey = "";
+        NewEnvValue = "";
+        SyncProfileFromStore();
+    }
+
+    private void RemoveEnvVar(string key)
+    {
+        MutateProfile(p => p.Env.Remove(key));
+        SyncProfileFromStore();
+    }
+}

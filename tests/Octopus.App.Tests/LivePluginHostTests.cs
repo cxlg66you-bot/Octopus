@@ -145,6 +145,64 @@ public sealed class LivePluginHostTests
     });
 
     [Fact]
+    public Task Indicator_popover_shows_the_clicked_option_without_being_reopened() =>
+        RunOnUiThreadAsync(async ct =>
+    {
+        using var session = AwTestApp.Fresh();
+        using var root = new TempDir("octopus-awaui-popover-plugin-");
+        var pluginDir = Directory.CreateDirectory(Path.Combine(root.Path, "demo.popover")).FullName;
+        File.WriteAllText(
+            Path.Combine(pluginDir, "plugin.json"),
+            """
+            { "schema": 1, "id": "demo.popover", "name": "Demo Popover", "version": "1.0.0", "engines": { "api": 0 }, "main": "main.js",
+              "activation": ["onStartup"],
+              "contributes": { "indicators": [ { "id": "demo.popover.item", "title": "Demo" } ] } }
+            """);
+        File.WriteAllText(
+            Path.Combine(pluginDir, "main.js"),
+            """
+            import { indicators, ui } from 'octopus';
+            let preset = 'frosty', enabled = false;
+            export function activate() {
+              const item = indicators.create('demo.popover.item');
+              item.popover = { render: () => ui.column({ width: 300 }, [
+                ui.badge(enabled ? 'on' : 'off'),
+                ui.segmented({ value: preset, options: [{ value: 'frosty', label: 'Frosty' }, { value: 'gale', label: 'Gale' }],
+                  onChange: value => { preset = value; enabled = true; } }),
+              ]) };
+              item.update({ visible: true, icon: 'lucide:snowflake' });
+            }
+            """);
+        await using var host = new AwPluginRuntimeHost(new AwPluginRuntimeHostOptions
+        {
+            BuiltinPluginRoots = [root.Path],
+            Paths = session.Paths,
+            Settings = session.Settings,
+            ThemeService = session.ThemeService,
+            PlatformServices = session.PlatformServices,
+        });
+        await host.StartAsync(ct);
+
+        await using var popover = await host.StatusBar.ClickIndicatorAsync("demo.popover.item", ct);
+        Assert.NotNull(popover);
+        using (var opened = session.MountNode(popover!.RenderNode(), new Size(360, 200)))
+        {
+            session.PumpFrames(3);
+            Assert.Equal("Frosty", ActiveSegment(opened)?.TextContent);
+            var gale = FindAllByAttribute(opened.Root.RootElement, "data-slot", "arc-segmented-item").Single(e => e.TextContent == "Gale");
+            ClickElement(opened, gale);
+        }
+
+        await WaitUntilAsync(() => popover.Tree!.ToJsonString().Contains("\"on\"", StringComparison.Ordinal), timeoutMs: 5000, ct);
+        using var refreshed = session.MountNode(popover.RenderNode(), new Size(360, 200));
+        session.PumpFrames(3);
+        Assert.Equal("Gale", ActiveSegment(refreshed)?.TextContent);
+
+        static Element? ActiveSegment(AwMountedNodeHandle handle) =>
+            FindAllByAttribute(handle.Root.RootElement, "data-slot", "arc-segmented-item").SingleOrDefault(e => e.GetAttribute("data-state") == "active");
+    });
+
+    [Fact]
     public Task GitGutter_builtin_plugin_activates_maps_real_git_diff_hunks_to_code_editor_renders_slot_and_viewzone_and_reverts() =>
         RunOnUiThreadAsync(async ct =>
     {
@@ -914,6 +972,360 @@ public sealed class LivePluginHostTests
         Assert.NotNull(FindByAttribute(handle.Root.RootElement, "data-plugin-type", "LineChart"));
         Assert.NotNull(FindByAttribute(handle.Root.RootElement, "data-plugin-type", "Table"));
         Assert.NotNull(FindByAttribute(handle.Root.RootElement, "data-plugin-type", "RelativeTime"));
+    }
+
+    [Fact]
+    public void AwPluginUiRenderer_agent_usage_popover_preserves_tooltip_flex_grow_progress_width_and_wrapped_tabs()
+    {
+        using var session = AwTestApp.Fresh();
+        var fired = new List<(string Handler, string Args)>();
+        var sink = new DelegatePluginEventSink(
+            onFire: (h, a) => fired.Add((h, a.ToJsonString())),
+            onCommand: (_, _) => { });
+
+        var updatedAtMs = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeMilliseconds();
+        var tree = JsonNode.Parse($$"""
+        {
+          "t": "Column",
+          "p": { "gap": 1, "width": 400 },
+          "c": [
+            {
+              "t": "Row",
+              "p": { "gap": 1, "align": "center" },
+              "c": [
+                { "t": "Text", "p": { "value": "智能体用量", "variant": "heading", "grow": 1, "tooltip": "Quotas processed locally." } },
+                { "t": "IconButton", "p": { "icon": "lucide:chart-column", "tooltip": "Usage history", "command": "octopus.agent-usage.history.open" } },
+                { "t": "IconButton", "p": { "icon": "lucide:refresh-cw", "tooltip": "Refresh", "onClick": { "$h": "r:refresh" } } }
+              ]
+            },
+            {
+              "t": "Tabs",
+              "p": {
+                "tabs": [
+                  { "id": "claude", "title": "Claude 0%" },
+                  { "id": "codex", "title": "Codex 0%" },
+                  { "id": "antigravity", "title": "Antigravity 100%" },
+                  { "id": "grok", "title": "Grok" },
+                  { "id": "opencode", "title": "OpenCode" },
+                  { "id": "devin", "title": "Devin" },
+                  { "id": "api", "title": "API 余额" }
+                ],
+                "selected": "claude",
+                "onSelect": { "$h": "r:onSelect" }
+              },
+              "c": [
+                {
+                  "t": "Column",
+                  "p": { "gap": 2, "margin": [1, 0] },
+                  "c": [
+                    {
+                      "t": "Column",
+                      "p": { "gap": 0.75 },
+                      "c": [
+                        {
+                          "t": "Row",
+                          "p": { "gap": 1.5, "align": "center" },
+                          "c": [
+                            { "t": "Text", "p": { "value": "9e2379", "variant": "body", "truncate": true, "grow": 1, "tooltip": "9e2379" } },
+                            { "t": "Text", "p": { "value": "Other", "variant": "caption", "color": "secondary" } },
+                            { "t": "RelativeTime", "p": { "at": {{updatedAtMs}} } }
+                          ]
+                        },
+                        {
+                          "t": "Row",
+                          "p": { "gap": 1.5, "align": "center", "tooltip": "7d · used 0% · has reset" },
+                          "c": [
+                            { "t": "Text", "p": { "value": "7d", "variant": "caption", "color": "secondary", "width": 52, "truncate": true } },
+                            { "t": "Progress", "p": { "value": 0.42, "grow": 1, "height": 4 } },
+                            { "t": "Text", "p": { "value": "42%", "width": 38, "align": "end" } },
+                            { "t": "Text", "p": { "value": "已重置", "variant": "caption", "color": "muted", "width": 68, "align": "end", "truncate": true } }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+        """);
+
+        var renderer = new AwPluginUiRenderer(sink);
+        Octopus.App.Shell.AwShellStyles.EnsureRegistered();
+        var wrapper = new Div
+        {
+            Attributes = { ["data-arc-theme"] = "dark" },
+            Style = "padding: 16px; background-color: #111111; display: flex; align-items: flex-start; justify-content: flex-start;",
+            Children =
+            {
+                new Div
+                {
+                    Class = "octopus-plugin-popover",
+                    Children =
+                    {
+                        new Div
+                        {
+                            Class = "octopus-plugin-popover-body",
+                            Children = { renderer.Render(tree) },
+                        },
+                    },
+                },
+            },
+        };
+        using var handle = session.MountNode(wrapper, new Size(460, 420));
+        session.PumpFrames(3);
+
+        var root = handle.Root.RootElement;
+        var rootColumn = FindByAttribute(root, "data-plugin-type", "Column")!;
+        var rootRect = rootColumn.GetBoundingRect();
+        Assert.InRange(rootRect.Width, 395f, 405f);
+
+        // Header icon buttons must be pushed to the right edge because the tooltip-wrapped title keeps grow: 1.
+        var iconButtons = FindAllByAttribute(root, "data-plugin-type", "IconButton");
+        Assert.Equal(2, iconButtons.Count);
+        var refreshRect = iconButtons[1].GetBoundingRect();
+        Assert.True(
+            refreshRect.X + refreshRect.Width >= rootRect.X + rootRect.Width - 4f,
+            $"Expected refresh icon at right edge of 400px header, got x={refreshRect.X:0.0} w={refreshRect.Width:0.0} (root right={rootRect.X + rootRect.Width:0.0}).");
+        Assert.InRange(refreshRect.Width, 20f, 30f);
+
+        // Account row relative time must also be pushed to the right edge by the tooltip-wrapped grow: 1 account label.
+        var relativeTime = FindByAttribute(root, "data-plugin-type", "RelativeTime")!;
+        var relRect = relativeTime.GetBoundingRect();
+        Assert.True(
+            relRect.X + relRect.Width >= rootRect.X + rootRect.Width - 6f,
+            $"Expected RelativeTime at right edge, got x={relRect.X:0.0} w={relRect.Width:0.0} (root right={rootRect.X + rootRect.Width:0.0}).");
+
+        // Tooltip-wrapped window row must stretch to full popover width so the grow: 1 Progress bar fills the middle track.
+        var progressEl = FindByAttribute(root, "data-plugin-type", "Progress")!;
+        var progressRect = progressEl.GetBoundingRect();
+        Assert.True(
+            progressRect.Width >= 180f,
+            $"Expected Progress bar to stretch across available window row width, got width={progressRect.Width:0.0}.");
+
+        // Wrapped Tabs must NOT render Arc's single-row sliding indicator spanning multiple rows,
+        // and each active trigger must stay single-row height.
+        Assert.Null(FindByAttribute(root, "data-slot", "arc-tabs-indicator"));
+        var triggers = FindAllByAttribute(root, "data-slot", "arc-tabs-trigger");
+        Assert.Equal(7, triggers.Count);
+        var activeTrigger = triggers.Single(e => string.Equals(e.GetAttribute("data-state"), "active", StringComparison.Ordinal));
+        var activeRect = activeTrigger.GetBoundingRect();
+        Assert.InRange(activeRect.Height, 20f, 32f);
+
+        // Verify clicking a wrapped second-row tab fires onSelect with its id.
+        var apiTab = triggers.Last();
+        var apiRect = apiTab.GetBoundingRect();
+        Assert.True(apiRect.Y > activeRect.Y, "Expected 7 tabs in 400px popover to wrap onto a second row.");
+        ClickElement(handle, apiTab);
+        Assert.Contains(fired, f => f.Handler == "r:onSelect" && f.Args.Contains("api", StringComparison.Ordinal));
+    }
+
+    private static void ClickElement(AwMountedNodeHandle handle, Element element)
+    {
+        var rect = element.GetBoundingRect();
+        Assert.True(rect.Width > 0 && rect.Height > 0, $"Expected clickable element to have positive bounds, got {rect.Width}x{rect.Height}.");
+        var center = new Point((float)(rect.X + (rect.Width * 0.5)), (float)(rect.Y + (rect.Height * 0.5)));
+        var down = new AwAUI.Platform.RawPointerEvent(
+            AwAUI.Platform.RawPointerEventType.Down,
+            AwAUI.Platform.PointerType.Mouse,
+            pointerId: 1,
+            center,
+            AwAUI.Platform.PointerButtons.Left,
+            AwAUI.Platform.PointerButtons.Left,
+            AwAUI.Platform.KeyModifiers.None,
+            TimeSpan.FromMilliseconds(10));
+        var up = new AwAUI.Platform.RawPointerEvent(
+            AwAUI.Platform.RawPointerEventType.Up,
+            AwAUI.Platform.PointerType.Mouse,
+            pointerId: 1,
+            center,
+            AwAUI.Platform.PointerButtons.Left,
+            AwAUI.Platform.PointerButtons.None,
+            AwAUI.Platform.KeyModifiers.None,
+            TimeSpan.FromMilliseconds(20));
+        handle.Window.SendPointer(in down);
+        handle.Window.SendPointer(in up);
+        handle.Session.PumpFrames(2);
+    }
+
+    private static List<Element> FindAllByAttribute(Element root, string name, string value)
+    {
+        var results = new List<Element>();
+        CollectByAttribute(root, name, value, results);
+        return results;
+    }
+
+    private static void CollectByAttribute(Element node, string name, string value, List<Element> results)
+    {
+        if (string.Equals(node.GetAttribute(name), value, StringComparison.Ordinal))
+        {
+            results.Add(node);
+        }
+
+        foreach (var child in node.Children)
+        {
+            CollectByAttribute(child, name, value, results);
+        }
+    }
+
+    [Fact]
+    public Task Live_plugin_panel_host_rerenders_automatically_when_segmented_control_updates_view_state() =>
+        RunOnUiThreadAsync(async ct =>
+    {
+        using var session = AwTestApp.Fresh();
+        using var pluginDir = CreateInteractiveChartViewPlugin();
+
+        await using var host = new AwPluginRuntimeHost(new AwPluginRuntimeHostOptions
+        {
+            BuiltinPluginRoots = [pluginDir.Path],
+            Paths = session.Paths,
+            Settings = session.Settings,
+            ThemeService = session.ThemeService,
+            PlatformServices = session.PlatformServices,
+        });
+        await host.StartAsync(ct);
+
+        await using var surface = await host.Views.OpenViewAsync("demo.chart.history", cancellationToken: ct);
+
+        // Mount via the same ApplyToPanelHost path AwWorkbenchRuntime uses for workspace plugin tabs.
+        var panelHost = new AwPluginPanelHost
+        {
+            PanelId = "demo.chart.history",
+            Title = "Usage History",
+            IsLoading = true,
+        };
+        surface.ApplyToPanelHost(panelHost);
+
+        using var mounted = session.MountNode(panelHost, new Size(920, 640));
+        session.PumpFrames(3);
+
+        Assert.NotNull(FindByAttribute(mounted.Root.RootElement, "data-plugin-type", "BarChart"));
+        Assert.Null(FindByAttribute(mounted.Root.RootElement, "data-plugin-type", "LineChart"));
+        Assert.Contains("Mode: stacked", CollectText(mounted.Root.RootElement), StringComparison.Ordinal);
+
+        // Click "Line" in the rendered SegmentedControl: JS updates state, calls ctx.invalidate(),
+        // emits view.update, and AwPluginPanelHost must automatically re-render without parent intervention.
+        var lineOption = FindElementByExactText(mounted.Root.RootElement, "Line");
+        Assert.NotNull(lineOption);
+        ClickElement(mounted, lineOption!);
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline
+            && FindByAttribute(mounted.Root.RootElement, "data-plugin-type", "LineChart") is null)
+        {
+            Thread.Sleep(20);
+            session.PumpFrames(2);
+        }
+
+        Assert.NotNull(FindByAttribute(mounted.Root.RootElement, "data-plugin-type", "LineChart"));
+        Assert.Null(FindByAttribute(mounted.Root.RootElement, "data-plugin-type", "BarChart"));
+        Assert.Contains("Mode: line", CollectText(mounted.Root.RootElement), StringComparison.Ordinal);
+    });
+
+    private static Element? FindElementByExactText(Element root, string text)
+    {
+        if (root is TextElement te && string.Equals(te.Content?.Trim(), text, StringComparison.Ordinal))
+        {
+            return root.Parent ?? root;
+        }
+
+        if (root.Children.Count == 0 && string.Equals(root.TextContent?.Trim(), text, StringComparison.Ordinal))
+        {
+            return root.Parent ?? root;
+        }
+
+        foreach (var child in root.Children)
+        {
+            if (FindElementByExactText(child, text) is { } match)
+            {
+                return match;
+            }
+        }
+
+        return null;
+    }
+
+    private static TempDir CreateInteractiveChartViewPlugin()
+    {
+        var temp = new TempDir("octopus-awaui-chart-view-plugin-");
+        var pluginDir = Path.Combine(temp.Path, "demo.chart");
+        Directory.CreateDirectory(pluginDir);
+
+        File.WriteAllText(
+            Path.Combine(pluginDir, "plugin.json"),
+            """
+            {
+              "schema": 1,
+              "id": "demo.chart",
+              "name": "Demo Chart Plugin",
+              "version": "1.0.0",
+              "description": "Tests live SegmentedControl -> view.update -> AwPluginPanelHost re-rendering.",
+              "publisher": "Octopus",
+              "engines": { "api": 0, "engine": ">=2.7.0" },
+              "main": "main.js",
+              "builtin": true,
+              "activation": ["onStartup"],
+              "contributes": {
+                "views": [
+                  { "id": "demo.chart.history", "title": "Chart History" }
+                ]
+              }
+            }
+            """);
+
+        File.WriteAllText(
+            Path.Combine(pluginDir, "main.js"),
+            """
+            import { ui, views } from 'octopus';
+
+            export function activate(ctx) {
+              ctx.subscriptions.push(
+                views.register('demo.chart.history', {
+                  open(viewCtx) {
+                    let mode = 'stacked';
+                    return {
+                      render() {
+                        const props = {
+                          key: `chart:${mode}`,
+                          categories: ['12-19', '12-20', '12-21'],
+                          series: [
+                            { name: 'Claude', color: '#D97706', values: [120, 80, 150] },
+                            { name: 'Antigravity', color: '#3B82F6', values: [60, 40, 90] }
+                          ],
+                          mode: mode === 'grouped' ? 'grouped' : 'stacked',
+                          plotHeight: 200,
+                          unit: 'USD',
+                          showAverage: true,
+                          showLegend: true
+                        };
+                        return ui.column({ gap: 2, padding: 2 }, [
+                          ui.row({ justify: 'between', align: 'center', gap: 2 }, [
+                            ui.text(`Mode: ${mode}`, { variant: 'heading' }),
+                            ui.segmented({
+                              value: mode,
+                              options: [
+                                { value: 'stacked', label: 'Stacked' },
+                                { value: 'grouped', label: 'Grouped' },
+                                { value: 'line', label: 'Line' }
+                              ],
+                              onChange: v => {
+                                mode = v;
+                                viewCtx.invalidate();
+                              }
+                            })
+                          ]),
+                          mode === 'line' ? ui.lineChart(props) : ui.barChart(props)
+                        ]);
+                      }
+                    };
+                  }
+                })
+              );
+            }
+            """);
+
+        return temp;
     }
 
     [Fact]

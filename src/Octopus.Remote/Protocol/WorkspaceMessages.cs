@@ -102,6 +102,13 @@ public static class RemoteMethods
     public const string SystemSignalProcess = "system/signalProcess";
     public const string ProcessRun = "process/run";
 
+    /// <summary>
+    /// A device that just connected to this host offers the addresses where it can be reached, so this computer can
+    /// connect back to it too. Whether the offering device lets this one in is its own person's decision, made before
+    /// the offer is sent.
+    /// </summary>
+    public const string PeerReverseAccess = "peer/reverseAccess";
+
     // Remote Language Server Protocol (stdio bridged over a binary stream channel).
     public const string LspStart = "lsp/start";
     public const string LspStop = "lsp/stop";
@@ -159,6 +166,12 @@ public static class RemoteMethods
     public const string BotChannelRemove = "bot/channel/remove";
     public const string BotChannelPairingDecide = "bot/channel/pairing/decide";
     public const string BotChannelDetailGet = "bot/channel/detail";
+    public const string BotDelegationState = "bot/delegation/state";
+    public const string BotDelegationDiscover = "bot/delegation/discover";
+    public const string BotDelegationGrant = "bot/delegation/grant";
+    public const string BotDelegationUpdate = "bot/delegation/update";
+    public const string BotDelegationRevoke = "bot/delegation/revoke";
+    public const string BotDelegationTaskCancel = "bot/delegation/task/cancel";
 
     // Bot Groups (multi-bot collaborative rooms).
     public const string BotGroupCandidates = "botGroup/candidates";
@@ -185,6 +198,10 @@ public static class RemoteMethods
     public const string AcpSetOption = "acp/setOption";
     public const string AcpSwitchAgent = "acp/switchAgent";
     public const string AcpFork = "acp/fork";
+    /// <summary>Regenerates a reply (<see cref="CapabilityAcpRetryTurn"/>).</summary>
+    public const string AcpRetryTurn = "acp/retryTurn";
+    /// <summary>Marks one running subagent as stopped (<see cref="CapabilityAcpStopSubagent"/>).</summary>
+    public const string AcpStopSubagent = "acp/stopSubagent";
     public const string AcpSessionList = "acp/sessionList";
     public const string AcpSessionLoad = "acp/sessionLoad";
     public const string AcpQueueAction = "acp/queueAction";
@@ -249,6 +266,18 @@ public static class RemoteMethods
     /// together with an <see cref="AcpSwitchAgent"/> request (<c>acp.switchBackend</c>).
     /// </summary>
     public const string CapabilityAcpSwitchBackend = "acp.switchBackend";
+    /// <summary>
+    /// The host reads <see cref="AcpForkRequestMessage.UpToEntryId"/> and forks conversations of any agent: where the
+    /// agent cannot fork a session itself, the new one starts from the visible conversation (<c>acp.forkAt</c>).
+    /// </summary>
+    public const string CapabilityAcpForkAt = "acp.forkAt";
+    /// <summary>The host reports <see cref="AcpSnapshotMessage.Subagents"/> and answers <see cref="AcpStopSubagent"/>.</summary>
+    public const string CapabilityAcpStopSubagent = "acp.stopSubagent";
+    /// <summary>
+    /// The host answers <see cref="AcpRetryTurn"/>: it drops the prompt behind a reply and everything after it, then sends
+    /// that prompt again (<c>acp.retryTurn</c>).
+    /// </summary>
+    public const string CapabilityAcpRetryTurn = "acp.retryTurn";
     /// <summary>The host honors optional collaboration identity fields on <see cref="AcpCancel"/> and skips cancellation when another turn runs.</summary>
     public const string CapabilityAcpCollabCancel = "acp.collabCancel";
     /// <summary>
@@ -308,6 +337,8 @@ public static class RemoteMethods
     public const string CapabilityBotWorkItems = "bot.items";
     /// <summary>The host supports discovering, creating, configuring, pairing, and managing IM Bot channels (<c>bot/channel/*</c>).</summary>
     public const string CapabilityBotChannels = "bot.channels";
+    /// <summary>The host supports inspecting and managing outbound cross-host Bot delegation grants, discovery, tasks, and audit (<c>bot/delegation/*</c>).</summary>
+    public const string CapabilityBotDelegation = "bot.delegation";
     /// <summary>The host exposes multi-bot Group Rooms (<c>botGroup/*</c>).</summary>
     public const string CapabilityCrossHostBotGroups = "bot.groups.crossHost";
     public const string CapabilityBotGroups = "bot.groups";
@@ -321,6 +352,8 @@ public static class RemoteMethods
     public const string CapabilitySshTunnels = "ssh.tunnels";
     /// <summary>The host enforces team-scoped ECDSA P-256 ticket authentication (<c>team/authenticate</c>, <c>team/refreshTicket</c>).</summary>
     public const string CapabilityTeamAuth = "team.auth";
+    /// <summary>The host answers <see cref="PeerReverseAccess"/>: it remembers the connecting device as one it can connect to.</summary>
+    public const string CapabilityPeerReverse = "peer.reverse";
     /// <summary>The host exposes remote Desktop settings &amp; workspace cleanup controls (<c>host/settings/*</c>).</summary>
     public const string CapabilityHostSettings = "host.settings";
     /// <summary>The host exposes spawned subagent runs on items (<see cref="ItemMessage.Subagents"/>) and ACP snapshots/updates (<see cref="AcpSnapshotMessage.Subagents"/>).</summary>

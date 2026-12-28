@@ -29,7 +29,7 @@ public sealed class ApplicationBootstrapTests
             var shellElement = FindByAttribute(ctx.MainHost.Root.RootElement, "data-slot", "octopus-shell");
             Assert.NotNull(shellElement);
             Assert.NotNull(FindByAttribute(ctx.MainHost.Root.RootElement, "data-slot", "octopus-topbar"));
-            Assert.NotNull(FindByAttribute(ctx.MainHost.Root.RootElement, "data-slot", "octopus-rail"));
+            Assert.NotNull(FindByAttribute(ctx.MainHost.Root.RootElement, "data-slot", "octopus-inset-sidebar"));
             Assert.NotNull(FindByAttribute(ctx.MainHost.Root.RootElement, "data-slot", "octopus-workspace"));
             Assert.True(ctx.MainHost.Root.FrameNumber > 0);
         });
@@ -145,6 +145,9 @@ public sealed class ApplicationBootstrapTests
             AppReopenHandlerOverride = reopen,
             IsHeadlessOverride = false,
         };
+        var windowExistedAtInstall = new List<bool>();
+        application.TitleBarDragGuardOverride = new FakeTitleBarDragGuard(
+            () => windowExistedAtInstall.Add(((DesktopApplicationLifetime)application.Lifetime!).MainWindow is not null));
 
         using var builder = AwAppBuilder.Create()
             .UsePlatform(platform)
@@ -172,6 +175,9 @@ public sealed class ApplicationBootstrapTests
                 Assert.NotNull(desktop.MainWindow);
                 Assert.True(desktop.MainWindow!.IsVisible);
 
+                // The OS caches the drag region per window, so the guard has to be in place before the first one.
+                Assert.Equal([false], windowExistedAtInstall);
+
                 // Hiding the window to tray and triggering OS reopen brings it back.
                 desktop.MainWindow.Hide();
                 Assert.False(desktop.MainWindow.IsVisible);
@@ -192,6 +198,15 @@ public sealed class ApplicationBootstrapTests
         Assert.Equal(0, exitCode);
         Assert.True(verified);
         Assert.False(reopen.IsAttached);
+    }
+
+    private sealed class FakeTitleBarDragGuard(Action onInstall) : ITitleBarDragGuard
+    {
+        public bool Install()
+        {
+            onInstall();
+            return true;
+        }
     }
 
     private sealed class FakeAppReopenHandler : IAppReopenHandler

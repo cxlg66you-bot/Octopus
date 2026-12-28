@@ -4,6 +4,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Octopus.Acp.Process;
 using Octopus.Agents;
+using Octopus.Agents.Jobs;
+using Octopus.Agents.Providers;
 using Octopus.App.Activity;
 using Octopus.App.AgentGui.Live;
 using Octopus.App.Appearance;
@@ -12,11 +14,14 @@ using Octopus.App.Bots;
 using Octopus.App.Bots.Channels;
 using Octopus.App.Bots.Groups;
 using Octopus.App.Bots.Live;
+using Octopus.App.Collab;
 using Octopus.App.Common.Abstractions;
 using Octopus.App.Dialogs;
 using Octopus.App.Explorer;
+using Octopus.App.Fleet;
 using Octopus.App.Files.Live;
 using Octopus.App.Platform;
+using Octopus.App.Plugins;
 using Octopus.App.Plugins.Live;
 using Octopus.App.Remote;
 using Octopus.App.Runtime;
@@ -25,6 +30,7 @@ using Octopus.App.Settings.Agents;
 using Octopus.App.Shell;
 using Octopus.App.Sidebar;
 using Octopus.App.Workspace;
+using Octopus.Core.Agents;
 using Octopus.Core.Updates;
 using Octopus.FileSystem;
 using Octopus.Git;
@@ -39,6 +45,7 @@ using Octopus.Plugins.Security;
 using Octopus.Plugins.Usage;
 using Octopus.Runtime;
 using Octopus.Runtime.Headless;
+using Octopus.Runtime.Remote;
 using Octopus.Ssh;
 using Octopus.Storage;
 using Octopus.Terminal;
@@ -90,6 +97,11 @@ internal static class AwAppRegistration
         services.Replace(ServiceDescriptor.Singleton<ISandboxStore>(static sp =>
             new JsonSandboxStore(sp.GetRequiredService<IAppPaths>(), JsonSandboxStore.DefaultWriteDelay)));
 
+        services.Replace(ServiceDescriptor.Singleton(static sp => new AgentTakeoverService(
+            sp.GetRequiredService<IModelProviderService>(), sp.GetRequiredService<ProviderGateway>(),
+            sp.GetRequiredService<IAppPaths>(), sp.GetRequiredService<ISecretStore>(), sp.GetRequiredService<ILoginEnvironment>(),
+            sp.GetService<UserHome>()?.Path)));
+
         // Custom agent & skill discovery service (uses registered UserHome so tests stay isolated from real ~/).
         services.TryAddSingleton(static sp => new AgentCustomizationService(sp.GetService<UserHome>()?.Path));
 
@@ -101,7 +113,13 @@ internal static class AwAppRegistration
         RegisterUpdates(services);
 
         // AwAUI platform services, dispatcher bridge, theme, and workbench state models.
-        services.AddSingleton(_ => new AwPlatformServices(platformBackend));
+        services.AddSingleton(sp =>
+        {
+            var logDirectory = Path.Combine(sp.GetRequiredService<IAppPaths>().DataDirectory, "logs");
+            return new AwPlatformServices(
+                platformBackend,
+                onDispatcherPostException: ex => AwCrashLog.HandleDispatcherException("Dispatcher.Post", ex, logDirectory));
+        });
         services.AddSingleton<AwHostDispatcherAdapter>(static sp =>
             new AwHostDispatcherAdapter(sp.GetRequiredService<AwPlatformServices>().Dispatcher));
         services.AddSingleton<IUiDispatcher>(static sp => sp.GetRequiredService<AwHostDispatcherAdapter>());
@@ -115,19 +133,50 @@ internal static class AwAppRegistration
 
         services.AddSingleton(static _ => AwThemeEffectsState.Current);
         services.AddSingleton<AwDialogCoordinator>();
-        services.AddSingleton(static sp => new AgentCliUpdates(
-            sp.GetRequiredService<IAgentCatalog>(),
-            sp.GetRequiredService<IAgentScanner>(),
-            sp.GetRequiredService<IAgentInstaller>(),
-            sp.GetRequiredService<ISettingsStore>(),
+        services.AddSingleton(static sp => new AwDeviceDispatchGate(
+            sp.GetRequiredService<AwDialogCoordinator>(), sp.GetRequiredService<IUiDispatcher>(), sp.GetService<TimeProvider>()));
+        services.AddSingleton<IDeviceDispatchGate>(static sp => sp.GetRequiredService<AwDeviceDispatchGate>());
+        services.AddSingleton<AwSidebarState>();
+        services.TryAddSingleton(static sp => new AgentJobHistory(sp.GetRequiredService<IAppPaths>()));
+        services.TryAddSingleton<IAgentJobTerminal>(static sp => new AwAgentJobTerminal(
             sp.GetRequiredService<AwDialogCoordinator>(),
+            sp.GetRequiredService<ISettingsStore>(),
             sp.GetRequiredService<AwPlatformServices>().Dispatcher,
-            sp.GetService<TimeProvider>() ?? TimeProvider.System,
-            sp.GetService<AcpAdapterInstaller>(),
             sp.GetService<ITerminalLaunchPlanner>(),
             sp.GetService<ITerminalConnectionFactory>()));
+        services.TryAddSingleton<IAgentJobQueue>(static sp => new AgentJobQueue(
+            sp.GetRequiredService<IAgentInstaller>(),
+            sp.GetRequiredService<IAgentScanner>(),
+            sp.GetService<TimeProvider>() ?? TimeProvider.System,
+            sp.GetService<IAgentJobTerminal>(),
+            sp.GetService<AgentJobHistory>()));
+        services.AddSingleton(static sp =>
+        {
+            var sidebar = sp.GetRequiredService<AwSidebarState>();
+            return new AgentCliUpdates(
+                sp.GetRequiredService<IAgentCatalog>(),
+                sp.GetRequiredService<IAgentScanner>(),
+                sp.GetRequiredService<IAgentInstaller>(),
+                sp.GetRequiredService<ISettingsStore>(),
+                sp.GetRequiredService<AwDialogCoordinator>(),
+                sp.GetRequiredService<AwPlatformServices>().Dispatcher,
+                sp.GetService<TimeProvider>() ?? TimeProvider.System,
+                sp.GetService<AcpAdapterInstaller>(),
+                sp.GetService<ITerminalLaunchPlanner>(),
+                sp.GetService<ITerminalConnectionFactory>(),
+                sp.GetRequiredService<IAgentJobQueue>(),
+                sp.GetRequiredService<IAppPaths>(),
+                activeSessions: sidebar.CountLocalAgentSessions,
+                subscribeSessions: callback =>
+                {
+                    EventHandler handler = (_, _) => callback();
+                    sidebar.Changed += handler;
+                    return new SidebarSubscription(() => sidebar.Changed -= handler);
+                },
+                keySetup: sp.GetService<AgentKeySetupService>(),
+                opener: sp.GetService<IFileOpener>());
+        });
         services.AddSingleton<IAwDialogService>(static sp => sp.GetRequiredService<AwDialogCoordinator>());
-        services.AddSingleton<AwSidebarState>();
         services.AddSingleton(static sp => new LayoutCustomizerState(sp.GetRequiredService<ISettingsStore>()));
         services.AddSingleton<QuickJumpPaletteState>();
         services.AddSingleton<AwExplorerPanelState>();
@@ -164,13 +213,20 @@ internal static class AwAppRegistration
             sp.GetRequiredService<AwPlatformServices>(),
             sp.GetRequiredService<AwDeferredPluginWorkbenchModule>(),
             sp.GetService<AwDeferredTextEditorBufferProvider>(),
-            gitService: sp.GetService<IGitService>()));
+            gitService: sp.GetService<IGitService>(),
+            pluginMcp: sp.GetService<PluginMcpServer>()));
 
         services.TryAddSingleton(static sp => new BotScheduleMcpServer(
             sp.GetRequiredService<IBotService>(),
             sp.GetRequiredService<BotScheduler>(),
             channelRuntime: () => sp.GetService<BotChannelRuntime>(),
-            sessionHost: () => sp.GetService<IRuntimeSessionHost>()));
+            sessionHost: () => sp.GetService<IRuntimeSessionHost>(),
+            agentCatalog: () => sp.GetService<IAgentCatalog>(),
+            agentScanner: () => sp.GetService<IAgentScanner>(),
+            crossHostDelegation: () => sp.GetService<Octopus.App.Bots.Remote.CrossHostBotDelegationService>())
+        {
+            GroupServiceProvider = () => sp.GetService<IBotGroupService>(),
+        });
 
         services.AddSingleton(static sp => new AwBotRuntimeBridge(
             sp.GetRequiredService<IBotService>(),
@@ -178,7 +234,11 @@ internal static class AwAppRegistration
             sp.GetService<IBotGroupService>(),
             sp.GetRequiredService<AwSidebarState>(),
             sp.GetRequiredService<AwPlatformServices>().Dispatcher,
-            sp.GetService<TimeProvider>()));
+            sp.GetService<TimeProvider>(),
+            channelRuntime: sp.GetService<BotChannelRuntime>(),
+            secretStore: sp.GetService<ISecretStore>()));
+
+        services.TryAddSingleton<SystemConnectivityMonitor>();
 
         // Resolve RemoteHostRuntime (and its 38-dependency HeadlessHostWorkspace) lazily on demand so cold startup
         // skips it completely when both LAN and Relay hosting are disabled.
@@ -214,11 +274,57 @@ internal static class AwAppRegistration
                 resolveDeviceName: clientRuntime is null
                     ? null
                     : hostId => clientRuntime.Hosts.Peers
-                        .FirstOrDefault(p => string.Equals(p.Id, hostId, StringComparison.Ordinal))?.Name);
+                        .FirstOrDefault(p => string.Equals(p.Id, hostId, StringComparison.Ordinal))?.Name,
+                agentScanner: sp.GetService<IAgentScanner>(),
+                resolveDeviceAgents: clientRuntime is null
+                    ? null
+                    : hostId => ResolveRemoteDeviceMentionAgents(clientRuntime, hostId));
         });
 
+        // Wrap HeadlessSessionHost so collaboration MCP tools see already-open desktop AwAcpSessionController
+        // tabs without spawning a duplicate headless ACP subprocess for the same ProjectItem, and wire
+        // HeadlessHostWorkspace.SessionHostResolver + DesktopConversationHostResolver lazily so remote devices
+        // share open desktop GUI conversations directly without adding cold-startup cost (#470).
+        services.AddSingleton<IDesktopConversationHost>(static sp => new AwDesktopConversationHost(
+            () => sp.GetService<AwWorkbenchRuntime>(),
+            sp.GetService<IProjectService>(),
+            sp.GetRequiredService<AwPlatformServices>().Dispatcher));
+        services.Replace(ServiceDescriptor.Singleton<IHostWorkspaceRuntime>(static sp =>
+        {
+            var workspace = sp.GetRequiredService<HeadlessHostWorkspace>();
+            workspace.SessionHostResolver = () => sp.GetService<IRuntimeSessionHost>();
+            workspace.DesktopConversationHostResolver = () => sp.GetService<IDesktopConversationHost>();
+            return workspace;
+        }));
+        services.Replace(ServiceDescriptor.Singleton<IRuntimeSessionHost>(static sp =>
+        {
+            var workspace = sp.GetRequiredService<HeadlessHostWorkspace>();
+            workspace.SessionHostResolver = () => sp.GetService<IRuntimeSessionHost>();
+            workspace.DesktopConversationHostResolver = () => sp.GetService<IDesktopConversationHost>();
+            var headlessHost = new HeadlessSessionHost(
+                sp.GetRequiredService<HeadlessAcpManager>(),
+                sp.GetRequiredService<IAgentScanner>(),
+                workspace.IsAttachmentPathAllowed,
+                workspace.CaptureTerminalForRelease,
+                workspace.IsTerminalRunning);
+            return new AwDesktopSessionHost(headlessHost, () => sp.GetService<AwWorkbenchRuntime>());
+        }));
+
+        services.AddSingleton<AwCloudServices>();
+
         // End-to-end live workbench runtime coordinator.
-        services.AddSingleton(static sp => new AwWorkbenchRuntime(
+        services.AddSingleton(static sp =>
+        {
+            var runtime = CreateWorkbenchRuntime(sp);
+            sp.GetRequiredService<AwCloudServices>().Attach(() => runtime.CloudAutoStartService, () => runtime.TeamSyncBridge);
+            return runtime;
+        });
+
+        return services;
+    }
+
+    private static AwWorkbenchRuntime CreateWorkbenchRuntime(IServiceProvider sp) =>
+        new(
             sp.GetRequiredService<IProjectService>(),
             sp.GetRequiredService<ISettingsStore>(),
             sp.GetRequiredService<IAgentCatalog>(),
@@ -253,10 +359,23 @@ internal static class AwAppRegistration
             sp.GetService<RelayAccess>(),
             sp.GetService<ITunnelService>(),
             sp.GetService<ISshHostCatalog>(),
-            sp.GetService<ISecretStore>()));
+            sp.GetService<ISecretStore>(),
+            headlessAcpManager: sp.GetService<HeadlessAcpManager>());
 
-        return services;
-    }
+    private static IReadOnlyList<CollabAvailableAgentInfo> ResolveRemoteDeviceMentionAgents(
+        RemoteClientRuntime clientRuntime,
+        string hostId) =>
+        clientRuntime.AgentsOf(hostId)
+            .OrderByDescending(static a => a.IsDefault)
+            .Select(static a => new CollabAvailableAgentInfo(
+                AgentId: a.Id,
+                Name: string.IsNullOrWhiteSpace(a.Name) ? a.Id : a.Name,
+                SupportsAcp: a.SupportsAcp,
+                DefaultSurface: string.IsNullOrWhiteSpace(a.DefaultSurface)
+                    ? (a.SupportsAcp ? "gui" : "terminal")
+                    : a.DefaultSurface,
+                Aliases: CollabAgentAliases.For(a.Id).ToArray()))
+            .ToList();
 
     private static string[] ResolveBuiltinPluginRoots()
     {
@@ -284,5 +403,10 @@ internal static class AwAppRegistration
             IsDevelopment = development,
         };
         services.AddOctopusUpdates(options, feed, keys);
+    }
+
+    private sealed class SidebarSubscription(Action unsubscribe) : IDisposable
+    {
+        public void Dispose() => unsubscribe();
     }
 }

@@ -20,6 +20,8 @@ public sealed class AwSearchPanelView : Component
     private bool _localShowFilters;
     private bool _localShowReplace;
 
+    public int RenderVersion { get; set; }
+
     public string Query { get; set; } = string.Empty;
 
     public string IncludeGlob { get; set; } = string.Empty;
@@ -105,7 +107,7 @@ public sealed class AwSearchPanelView : Component
 
             var headerChildren = new NodeList
             {
-                new FileIconView { IconKey = FileIcons.KeyFor(fileName, isDirectory: false), Size = 14 },
+                new FileIconView { Key = $"file-icon:{filePath}", IconKey = FileIcons.KeyFor(fileName, isDirectory: false), Size = 14 },
                 new Span
                 {
                     Style = "font-size: var(--arc-type-sm, 12px); font-weight: 500; color: var(--arc-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; max-width: 145px;",
@@ -156,14 +158,14 @@ public sealed class AwSearchPanelView : Component
                         e.StopPropagation();
                         OnReplaceInFileRequested?.Invoke(filePath);
                     },
-                    Children = [new Icon { Document = ArcIcons.ReplaceAll, Size = "12px" }],
+                    Children = [new Icon { Key = $"replace-icon:{filePath}", Document = ArcIcons.ReplaceAll, Size = "12px" }],
                 });
             }
 
             headerChildren.Add(new Div
             {
                 Class = isExpanded ? "octopus-disclosure-chevron expanded" : "octopus-disclosure-chevron",
-                Children = { new Icon { Document = ArcIcons.ChevronDown, Size = "12px" } },
+                Children = { new Icon { Key = $"chevron:{filePath}", Document = ArcIcons.ChevronDown, Size = "12px" } },
             });
 
             var groupDiv = new Div
@@ -635,11 +637,30 @@ public sealed class AwSearchPanelView : Component
         return (normalized[(slash + 1)..], normalized[..slash]);
     }
 
-    protected override bool PropsEqual(Component other) => false;
+    protected override bool PropsEqual(Component other) =>
+        other is AwSearchPanelView o
+        && RenderVersion == o.RenderVersion
+        && string.Equals(Query, o.Query, StringComparison.Ordinal)
+        && string.Equals(IncludeGlob, o.IncludeGlob, StringComparison.Ordinal)
+        && string.Equals(ExcludeGlob, o.ExcludeGlob, StringComparison.Ordinal)
+        && string.Equals(ReplaceText, o.ReplaceText, StringComparison.Ordinal)
+        && ShowFilters == o.ShowFilters
+        && ShowReplace == o.ShowReplace
+        && CaseSensitive == o.CaseSensitive
+        && WholeWord == o.WholeWord
+        && UseRegex == o.UseRegex
+        && ResultsOnly == o.ResultsOnly
+        && IsSearching == o.IsSearching
+        && string.Equals(SearchError, o.SearchError, StringComparison.Ordinal)
+        && IsSearchTruncated == o.IsSearchTruncated
+        && CanUndoLastReplace == o.CanUndoLastReplace
+        && string.Equals(LastReplaceSummary, o.LastReplaceSummary, StringComparison.Ordinal)
+        && ReferenceEquals(Results, o.Results);
 
     protected override void AdoptProps(Component other)
     {
         var o = (AwSearchPanelView)other;
+        RenderVersion = o.RenderVersion;
         Query = o.Query;
         IncludeGlob = o.IncludeGlob;
         ExcludeGlob = o.ExcludeGlob;

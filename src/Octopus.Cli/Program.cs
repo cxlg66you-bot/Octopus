@@ -1,5 +1,6 @@
 using Octopus.Cli;
 using Octopus.Cli.Commands;
+using Octopus.Runtime.Diagnostics;
 using Octopus.SignalForwarder;
 
 // Multicall fast path (design/cli/01 §1.3): run agent hook/status-line signal forwarding without constructing DI.
@@ -35,6 +36,9 @@ var command = global.CommandArgs[0].ToLowerInvariant();
 var subArgs = global.CommandArgs[1..];
 
 await using var ctx = CliContext.Build(global);
+var logDirectory = CrashLogCore.ResolveLogDirectory(ctx.Paths.DataDirectory);
+_ = CrashLogCore.Install(logDirectory, out _);
+CrashLogCore.RecordBreadcrumb("cli:command", command);
 using var cts = new CancellationTokenSource();
 
 try
@@ -61,6 +65,7 @@ try
         "import" => await ImportCommands.RunAsync(ctx, subArgs, cts.Token).ConfigureAwait(false),
         "schedule" or "schedules" => await ScheduleCommands.RunAsync(ctx, subArgs, cts.Token).ConfigureAwait(false),
         "agents" => await WorkspaceCommands.RunAgentsAsync(ctx, subArgs, cts.Token).ConfigureAwait(false),
+        "assets" => await FleetAssetCommands.RunAsync(ctx, subArgs, cts.Token).ConfigureAwait(false),
         "update" => await MaintenanceCommands.RunUpdateAsync(ctx, subArgs, cts.Token).ConfigureAwait(false),
         "doctor" => await MaintenanceCommands.RunDoctorAsync(ctx, cts.Token).ConfigureAwait(false),
         _ => UnknownCommand(ctx, command),
@@ -72,6 +77,7 @@ catch (OperationCanceledException)
 }
 catch (Exception ex)
 {
+    _ = CrashLogCore.WriteCrash($"Octopus.Cli.{command}", ex, isTerminating: true, directory: logDirectory, writeStderr: false);
     ctx.Output.Error(ex.Message);
     return CliExitCodes.Error;
 }
@@ -143,6 +149,8 @@ static void PrintHelp()
           schedule list|create|update|pause|resume|delete|runs|run
                                                           Manage project-level scheduled agent tasks
           agents list [--all]                             Detect installed coding agents
+          assets check <asset.json|folder> [--preview <file.png>]
+                                                          Check a fleet workbench look and draw it
           update [--check|--now|--preview]                Check or apply ECDSA-signed CLI updates
           doctor                                          Diagnose environment, service, and auth
           version                                         Show version and target triple

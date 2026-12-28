@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -224,12 +225,12 @@ public class OwnedProcessTests
             thread.Start();
             thread.Join();
 
-            using var process = started!;
-            process.StandardOutput.Dispose();
-            process.StandardInput.WriteByte((byte)'x');
-            process.CloseStandardInput();
-
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.NotNull(started);
+            using var process = started;
+            // Test the inherited mask directly. A concurrent fork can briefly keep a pipe reader open,
+            // allowing a one-byte write to succeed instead of generating SIGPIPE.
+            Assert.Equal(0, UnixKill(process.Id, 13));
+            await process.WaitForExitAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             Assert.Equal(13, process.ExitSignal);
             Assert.Equal(141, process.ExitCode);
         }
@@ -475,6 +476,17 @@ public class OwnedProcessTests
         }
     }
 
+    [Fact]
+    public void Spawn_failure_includes_errno_and_os_reason()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var missing = Path.Combine(Path.GetTempPath(), $"octopus-missing-{Guid.NewGuid():N}");
+        var ex = Assert.Throws<System.ComponentModel.Win32Exception>(() => OwnedProcess.Start(Redirected(missing)));
+        Assert.Contains("posix_spawn failed for", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("errno 2", ex.Message, StringComparison.Ordinal);
+    }
+
     private static ProcessStartInfo Redirected(string fileName) => new()
     {
         FileName = fileName,
@@ -493,8 +505,8 @@ public class OwnedProcessTests
 
     private static void AssertCloseOnExec(Stream stream)
     {
-        var fileStream = Assert.IsType<FileStream>(stream);
-        AssertCloseOnExec((int)fileStream.SafeFileHandle.DangerousGetHandle());
+        var pipe = Assert.IsType<AnonymousPipeClientStream>(stream);
+        AssertCloseOnExec((int)pipe.SafePipeHandle.DangerousGetHandle());
     }
 
     private static void AssertCloseOnExec(int fd)

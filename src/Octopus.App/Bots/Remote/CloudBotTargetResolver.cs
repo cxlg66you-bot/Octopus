@@ -38,12 +38,20 @@ public static class CloudBotTargetResolver
                 {
                     return fromBotKey;
                 }
+
+                // The shell may know this very host as a cloud device before the cloud service has loaded its machine.
+                // A bot on any other host must not borrow the active cloud device.
+                return activeDevice is { Kind: AwDeviceKind.Cloud }
+                    && string.Equals(NormalizeHostId(activeDevice.Id), NormalizeHostId(rawKey), StringComparison.Ordinal)
+                    ? FromDevice(activeDevice)
+                    : ResolveByPairing(NormalizeHostId(rawKey));
             }
         }
 
-        // 2. Check the currently selected host in the shell (e.g. top-left switcher set to "Octopus Cloud").
+        // 2. Check the active host device when explicitly supplied, or fall back to shell sidebar device only when bot is null.
+        // Avoid reaching into ambient sidebar Cloud state when resolving a specific local bot with activeDevice == null.
         var effectiveDevice = activeDevice;
-        if (effectiveDevice is null && AwAppHost.IsInitialized)
+        if (effectiveDevice is null && bot is null && AwAppHost.IsInitialized)
         {
             effectiveDevice = AwAppHost.TryGetExisting<AwSidebarState>()?.CurrentDevice;
         }
@@ -56,38 +64,40 @@ public static class CloudBotTargetResolver
                 return fromDevice;
             }
 
-            if (AwAppHost.IsInitialized
-                && AwAppHost.TryGetExisting<AwCloudAutoStartService>() is { } cloud
-                && cloud.Machine is { } personalMachine)
-            {
-                var hibernated = string.Equals(personalMachine.State, "hibernated", StringComparison.OrdinalIgnoreCase);
-                var entitled = personalMachine.DesktopEnabled || personalMachine.Plan.DesktopEnabled;
-                return new CloudBotTarget(
-                    IsCloud: true,
-                    HostDeviceId: personalMachine.DeviceId ?? NormalizeHostId(effectiveDevice.Id),
-                    MachineId: personalMachine.Id,
-                    TeamId: null,
-                    DesktopEnabled: entitled,
-                    IsHibernated: hibernated,
-                    CloudState: personalMachine.State);
-            }
-
-            var state = effectiveDevice.CloudState;
-            var isHibernated = string.Equals(state, "hibernated", StringComparison.OrdinalIgnoreCase)
-                || effectiveDevice.Status == AwDeviceConnectionStatus.Offline;
-            return new CloudBotTarget(
-                IsCloud: true,
-                HostDeviceId: NormalizeHostId(effectiveDevice.Id),
-                MachineId: effectiveDevice.Id.StartsWith("cloud:", StringComparison.OrdinalIgnoreCase)
-                    ? effectiveDevice.Id["cloud:".Length..]
-                    : null,
-                TeamId: null,
-                DesktopEnabled: false,
-                IsHibernated: isHibernated,
-                CloudState: state);
+            return FromDevice(effectiveDevice);
         }
 
         return CloudBotTarget.NotCloud;
+    }
+
+    private static CloudBotTarget FromDevice(AwDeviceEntry device) => new(
+        IsCloud: true,
+        HostDeviceId: NormalizeHostId(device.Id),
+        MachineId: device.Id.StartsWith("cloud:", StringComparison.OrdinalIgnoreCase) ? device.Id["cloud:".Length..] : null,
+        TeamId: null,
+        DesktopEnabled: true,
+        IsHibernated: string.Equals(device.CloudState, "hibernated", StringComparison.OrdinalIgnoreCase)
+            || device.Status == AwDeviceConnectionStatus.Offline,
+        CloudState: device.CloudState);
+
+    /// <summary>Cloud hosts are paired through the account, so the pairing alone tells them from other machines.</summary>
+    private static CloudBotTarget ResolveByPairing(string hostId)
+    {
+        if (!AwAppHost.IsInitialized
+            || AwAppHost.TryGetExisting<RemoteClientRuntime>() is not { } clients
+            || !clients.IsCloudHost(hostId))
+        {
+            return CloudBotTarget.NotCloud;
+        }
+
+        return new CloudBotTarget(
+            IsCloud: true,
+            HostDeviceId: hostId,
+            MachineId: null,
+            TeamId: null,
+            DesktopEnabled: true,
+            IsHibernated: clients.ClientOf(hostId) is null,
+            CloudState: null);
     }
 
     private static CloudBotTarget ResolveByHostKey(string rawKey)
@@ -95,25 +105,24 @@ public static class CloudBotTargetResolver
         var hostId = NormalizeHostId(rawKey);
         if (AwAppHost.IsInitialized)
         {
-            if (AwAppHost.TryGetExisting<AwCloudAutoStartService>() is { } cloud
+            if (AwAppHost.TryGetExisting<AwCloudServices>()?.AutoStart is { } cloud
                 && cloud.Machine is { } personalMachine
                 && (cloud.IsCloudHost(hostId)
                     || (!string.IsNullOrWhiteSpace(personalMachine.DeviceId) && string.Equals(personalMachine.DeviceId, hostId, StringComparison.Ordinal))
                     || string.Equals(rawKey, $"cloud:{personalMachine.Id}", StringComparison.OrdinalIgnoreCase)))
             {
                 var hibernated = string.Equals(personalMachine.State, "hibernated", StringComparison.OrdinalIgnoreCase);
-                var entitled = personalMachine.DesktopEnabled || personalMachine.Plan.DesktopEnabled;
                 return new CloudBotTarget(
                     IsCloud: true,
                     HostDeviceId: personalMachine.DeviceId ?? hostId,
                     MachineId: personalMachine.Id,
                     TeamId: null,
-                    DesktopEnabled: entitled,
+                    DesktopEnabled: true,
                     IsHibernated: hibernated,
                     CloudState: personalMachine.State);
             }
 
-            if (AwAppHost.TryGetExisting<AwTeamSyncBridge>() is { } teamSync)
+            if (AwAppHost.TryGetExisting<AwCloudServices>()?.TeamSync is { } teamSync)
             {
                 foreach (var tm in teamSync.CloudMachines)
                 {
@@ -126,7 +135,7 @@ public static class CloudBotTargetResolver
                             HostDeviceId: tm.DeviceId ?? hostId,
                             MachineId: tm.Id,
                             TeamId: tm.TeamId,
-                            DesktopEnabled: tm.DesktopEnabled,
+                            DesktopEnabled: true,
                             IsHibernated: hibernated,
                             CloudState: tm.State);
                     }
@@ -141,7 +150,7 @@ public static class CloudBotTargetResolver
                 HostDeviceId: hostId,
                 MachineId: rawKey["cloud:".Length..],
                 TeamId: null,
-                DesktopEnabled: false,
+                DesktopEnabled: true,
                 IsHibernated: true,
                 CloudState: "hibernated");
         }
@@ -156,7 +165,7 @@ public static class CloudBotTargetResolver
             return null;
         }
 
-        if (bridgeResolver?.Invoke(hostDeviceId) is { } fromBridge)
+        if (bridgeResolver?.Invoke(hostDeviceId) is { } fromBridge && !fromBridge.Completion.IsCompleted)
         {
             return fromBridge;
         }
@@ -173,7 +182,8 @@ public static class CloudBotTargetResolver
         }
 
         var normalized = NormalizeHostId(hostDeviceId);
-        return runtime.ClientOf(hostDeviceId) ?? runtime.ClientOf(normalized);
+        var resolved = runtime.ClientOf(hostDeviceId) ?? runtime.ClientOf(normalized);
+        return resolved is not null && !resolved.Completion.IsCompleted ? resolved : null;
     }
 
     private static string NormalizeHostId(string hostDeviceKey)
@@ -187,6 +197,11 @@ public static class CloudBotTargetResolver
         if (trimmed.StartsWith("host:", StringComparison.OrdinalIgnoreCase))
         {
             return trimmed["host:".Length..];
+        }
+
+        if (trimmed.StartsWith("cloud:", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed["cloud:".Length..];
         }
 
         return trimmed;

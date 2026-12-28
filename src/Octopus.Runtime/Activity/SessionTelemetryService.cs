@@ -94,6 +94,10 @@ public interface ISessionTelemetryService
     void RecordContextUsage(string itemId, long used, long size, double? costAmount, string? costCurrency);
     /// <summary>Records authoritative cumulative token totals reported by the agent itself (rather than summing per-turn usage locally).</summary>
     void RecordCumulativeUsage(string itemId, AcpUsage usage);
+    /// <summary>Takes finished figures for a session that runs on another computer, which measured them itself.</summary>
+    void ReportSnapshot(SessionTelemetrySnapshot snapshot);
+    /// <summary>Reads the active tab again, for callers that change it without an <see cref="IProjectService"/> event.</summary>
+    void RefreshActiveItem();
     void Remove(string itemId);
 }
 
@@ -109,6 +113,9 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
         public string AgentId { get; set; }
         public string AgentName { get; set; }
         public string? ModelId { get; set; }
+
+        /// <summary>Figures measured on another computer; they replace everything counted here.</summary>
+        public SessionTelemetrySnapshot? Reported { get; set; }
 
         public bool IsStreaming { get; set; }
         public long TurnStartTimestamp { get; set; }
@@ -145,6 +152,8 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
         public int TurnCount { get; set; }
 
         public bool HasReportedCumulativeUsage { get; set; }
+        public bool HasReportedCumulativeTotalTokens { get; set; }
+        public bool HasReportedCumulativeCachedRead { get; set; }
         public long ReportedInputTokens { get; set; }
         public long ReportedOutputTokens { get; set; }
         public long ReportedThoughtTokens { get; set; }
@@ -157,6 +166,7 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
         public long TurnStartReportedCachedReadTokens { get; set; }
         public long TurnStartReportedCachedWriteTokens { get; set; }
         public long TurnStartReportedTotalTokens { get; set; }
+        public bool TurnStartHadReportedTotalTokens { get; set; }
 
         public long ContextUsed { get; set; }
         public long ContextSize { get; set; }
@@ -174,6 +184,11 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
 
         public SessionTelemetrySnapshot ToSnapshot()
         {
+            if (Reported is { } reported)
+            {
+                return reported;
+            }
+
             var averageTps = TotalGenerationSeconds > 0.05 && TotalOutputTokens > 0
                 ? TotalOutputTokens / TotalGenerationSeconds
                 : CurrentTps;
@@ -248,17 +263,7 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
         SessionTelemetrySnapshot? toEmit = null;
         lock (_gate)
         {
-            if (!_sessions.TryGetValue(itemId, out var state))
-            {
-                state = new SessionState(itemId, agentId, agentName, modelId);
-                _sessions[itemId] = state;
-            }
-            else
-            {
-                state.AgentId = agentId;
-                state.AgentName = agentName;
-                if (!string.IsNullOrWhiteSpace(modelId)) state.ModelId = modelId;
-            }
+            var state = GetOrCreateLocked(itemId, agentId, agentName, modelId);
             if (IsActiveLocked(itemId))
             {
                 _active = state.ToSnapshot();
@@ -294,7 +299,8 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
             state.TurnStartReportedThoughtTokens = state.ReportedThoughtTokens;
             state.TurnStartReportedCachedReadTokens = state.ReportedCachedReadTokens;
             state.TurnStartReportedCachedWriteTokens = state.ReportedCachedWriteTokens;
-            state.TurnStartReportedTotalTokens = state.ReportedTotalTokens;
+            state.TurnStartReportedTotalTokens = state.HasReportedCumulativeTotalTokens ? state.ReportedTotalTokens : 0;
+            state.TurnStartHadReportedTotalTokens = state.HasReportedCumulativeTotalTokens;
             state.UpdatedAt = _time.GetUtcNow();
             if (IsActiveLocked(itemId))
             {
@@ -446,29 +452,40 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
             state.LastTurnDurationSeconds = Math.Max(0, elapsedSeconds);
             state.TurnCount++;
 
-            var reportedDelta = state.HasReportedCumulativeUsage
-                ? new AcpUsage
-                {
-                    InputTokens = Math.Max(0, state.ReportedInputTokens - state.TurnStartReportedInputTokens),
-                    OutputTokens = Math.Max(0, state.ReportedOutputTokens - state.TurnStartReportedOutputTokens),
-                    ThoughtTokens = Math.Max(0, state.ReportedThoughtTokens - state.TurnStartReportedThoughtTokens),
-                    CachedReadTokens = Math.Max(0, state.ReportedCachedReadTokens - state.TurnStartReportedCachedReadTokens),
-                    CachedWriteTokens = Math.Max(0, state.ReportedCachedWriteTokens - state.TurnStartReportedCachedWriteTokens),
-                }
-                : null;
-            if (reportedDelta is { } delta)
+            AcpUsage? reportedDelta = null;
+            if (state.HasReportedCumulativeUsage)
             {
-                var reportedTotalDelta = state.ReportedTotalTokens - state.TurnStartReportedTotalTokens;
-                delta.TotalTokens = reportedTotalDelta > 0
-                    ? reportedTotalDelta
-                    : delta.InputTokens + delta.OutputTokens
-                        + (delta.ThoughtTokens ?? 0) + (delta.CachedReadTokens ?? 0) + (delta.CachedWriteTokens ?? 0);
+                var deltaInput = Math.Max(0, state.ReportedInputTokens - state.TurnStartReportedInputTokens);
+                var deltaOutput = Math.Max(0, state.ReportedOutputTokens - state.TurnStartReportedOutputTokens);
+                var deltaThought = Math.Max(0, state.ReportedThoughtTokens - state.TurnStartReportedThoughtTokens);
+                var deltaCachedRead = Math.Max(0, state.ReportedCachedReadTokens - state.TurnStartReportedCachedReadTokens);
+                var deltaCachedWrite = Math.Max(0, state.ReportedCachedWriteTokens - state.TurnStartReportedCachedWriteTokens);
+                var hasAuthoritativeTotalDelta = state.HasReportedCumulativeTotalTokens
+                    && (state.TurnStartHadReportedTotalTokens || state.TurnStartReportedTotalTokens == 0);
+                var deltaTotal = hasAuthoritativeTotalDelta
+                    ? Math.Max(0, state.ReportedTotalTokens - state.TurnStartReportedTotalTokens)
+                    : 0;
+                if (deltaInput > 0 || deltaOutput > 0 || deltaThought > 0 || deltaCachedRead > 0 || deltaCachedWrite > 0 || deltaTotal > 0)
+                {
+                    reportedDelta = new AcpUsage
+                    {
+                        InputTokens = deltaInput,
+                        OutputTokens = deltaOutput,
+                        ThoughtTokens = deltaThought > 0 ? deltaThought : null,
+                        CachedReadTokens = state.HasReportedCumulativeCachedRead || deltaCachedRead > 0 ? deltaCachedRead : null,
+                        CachedWriteTokens = deltaCachedWrite > 0 ? deltaCachedWrite : null,
+                        TotalTokens = deltaTotal,
+                    };
+                }
             }
 
-            var hasPromptUsage = usage is not null && (usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.TotalTokens > 0);
-            var effectiveUsage = reportedDelta is { TotalTokens: > 0 } ? reportedDelta : hasPromptUsage ? usage : null;
+            var hasPromptUsage = usage is not null
+                && (usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.TotalTokens > 0
+                    || usage.CachedReadTokens is > 0 || usage.CachedWriteTokens is > 0);
+            var effectiveUsage = reportedDelta ?? (hasPromptUsage ? usage : null);
             if (effectiveUsage is not null)
             {
+                var metrics = AcpUsageMetrics.Analyze(effectiveUsage);
                 var input = Math.Max(0, effectiveUsage.InputTokens);
                 var output = Math.Max(0, effectiveUsage.OutputTokens);
                 var thought = Math.Max(0, effectiveUsage.ThoughtTokens ?? 0);
@@ -481,7 +498,7 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
                 state.LastThoughtTokens = thought;
                 state.LastCachedReadTokens = cachedRead;
                 state.LastCachedWriteTokens = cachedWrite;
-                state.LastTotalTokens = total > 0 ? total : input + output + thought + cachedRead + cachedWrite;
+                state.LastTotalTokens = total > 0 ? total : metrics.NormalizedTotalTokens;
 
                 if (!state.HasReportedCumulativeUsage)
                 {
@@ -491,6 +508,10 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
                     state.TotalCachedReadTokens += cachedRead;
                     state.TotalCachedWriteTokens += cachedWrite;
                     state.TotalTokens += state.LastTotalTokens;
+                    if (metrics.CacheHitRate.HasValue)
+                    {
+                        state.TotalCacheDenominator += metrics.PromptInputTokens;
+                    }
                 }
 
                 var effectiveOutput = output > 0 ? output : (long)Math.Round(state.EstimatedStreamTokens);
@@ -504,11 +525,9 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
                     state.TotalGenerationSeconds += tpsDuration;
                 }
 
-                var (hitRate, cacheDenominator) = ComputeCacheHitRate(input, output, cachedRead, cachedWrite, total, effectiveUsage.CachedReadTokens.HasValue);
-                if (hitRate.HasValue)
+                if (metrics.CacheHitRate.HasValue)
                 {
-                    state.LastCacheHitRate = hitRate;
-                    state.TotalCacheDenominator += cacheDenominator;
+                    state.LastCacheHitRate = metrics.CacheHitRate;
                 }
             }
             else if (state.EstimatedStreamTokens > 0)
@@ -589,7 +608,10 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
         lock (_gate)
         {
             if (!_sessions.TryGetValue(itemId, out var state)) return;
+            var metrics = AcpUsageMetrics.Analyze(usage);
             state.HasReportedCumulativeUsage = true;
+            state.HasReportedCumulativeTotalTokens = usage.TotalTokens > 0;
+            state.HasReportedCumulativeCachedRead = usage.CachedReadTokens.HasValue;
             state.ReportedInputTokens = Math.Max(0, usage.InputTokens);
             state.ReportedOutputTokens = Math.Max(0, usage.OutputTokens);
             state.ReportedThoughtTokens = Math.Max(0, usage.ThoughtTokens ?? 0);
@@ -597,8 +619,7 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
             state.ReportedCachedWriteTokens = Math.Max(0, usage.CachedWriteTokens ?? 0);
             state.ReportedTotalTokens = usage.TotalTokens > 0
                 ? usage.TotalTokens
-                : state.ReportedInputTokens + state.ReportedOutputTokens + state.ReportedThoughtTokens
-                    + state.ReportedCachedReadTokens + state.ReportedCachedWriteTokens;
+                : metrics.NormalizedTotalTokens;
 
             state.TotalInputTokens = state.ReportedInputTokens;
             state.TotalOutputTokens = state.ReportedOutputTokens;
@@ -606,6 +627,10 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
             state.TotalCachedReadTokens = state.ReportedCachedReadTokens;
             state.TotalCachedWriteTokens = state.ReportedCachedWriteTokens;
             state.TotalTokens = state.ReportedTotalTokens;
+            if (metrics.CacheHitRate.HasValue)
+            {
+                state.TotalCacheDenominator = metrics.PromptInputTokens;
+            }
             state.UpdatedAt = _time.GetUtcNow();
             if (IsActiveLocked(itemId))
             {
@@ -614,6 +639,31 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
             }
         }
         if (toEmit is not null) Changed?.Invoke(this, toEmit);
+    }
+
+    public void ReportSnapshot(SessionTelemetrySnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (string.IsNullOrEmpty(snapshot.ItemId)) return;
+        var emit = false;
+        lock (_gate)
+        {
+            GetOrCreateLocked(snapshot.ItemId, snapshot.AgentId, snapshot.AgentName, snapshot.ModelId).Reported = snapshot;
+            if (IsActiveLocked(snapshot.ItemId))
+            {
+                _active = snapshot;
+                emit = true;
+            }
+        }
+        if (emit) Changed?.Invoke(this, snapshot);
+    }
+
+    public void RefreshActiveItem()
+    {
+        if (_projects is not null)
+        {
+            SetActiveItem(ResolveActiveItemId(_projects));
+        }
     }
 
     public void Remove(string itemId)
@@ -648,8 +698,8 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
 
     /// <summary>
     /// Normalizes cache hit rate across providers:
-    /// OpenAI / Gemini report <c>CachedReadTokens</c> as a subset of <c>InputTokens</c>, while Anthropic reports
-    /// uncached <c>InputTokens</c> separately from <c>CachedReadTokens</c> and <c>CachedWriteTokens</c>.
+    /// OpenAI / DeepSeek / Gemini report <c>CachedReadTokens</c> as a subset of <c>InputTokens</c>, while Anthropic
+    /// reports uncached <c>InputTokens</c> separately from <c>CachedReadTokens</c> and <c>CachedWriteTokens</c>.
     /// </summary>
     internal static (double? HitRate, long Denominator) ComputeCacheHitRate(
         long inputTokens,
@@ -657,26 +707,18 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
         long cachedReadTokens,
         long cachedWriteTokens,
         long totalTokens,
-        bool hasCachedField)
+        bool hasCachedField,
+        long thoughtTokens = 0)
     {
-        if (!hasCachedField && cachedReadTokens == 0)
-        {
-            return (null, 0);
-        }
-        if (cachedReadTokens == 0 && inputTokens == 0 && cachedWriteTokens == 0)
-        {
-            return (null, 0);
-        }
-
-        var nonOutput = totalTokens > outputTokens ? totalTokens - outputTokens : 0;
-        var isSubsetStyle = inputTokens > 0
-            && cachedReadTokens <= inputTokens
-            && (nonOutput == 0 || Math.Abs(nonOutput - inputTokens) <= Math.Max(32, cachedWriteTokens + 32));
-        var denominator = isSubsetStyle
-            ? inputTokens
-            : inputTokens + cachedReadTokens + cachedWriteTokens;
-        if (denominator <= 0) return (null, 0);
-        return (Math.Clamp((double)cachedReadTokens / denominator, 0.0, 1.0), denominator);
+        var metrics = AcpUsageMetrics.Analyze(
+            inputTokens,
+            outputTokens,
+            thoughtTokens,
+            cachedReadTokens,
+            cachedWriteTokens,
+            totalTokens,
+            hasCachedField);
+        return (metrics.CacheHitRate, metrics.CacheHitRate.HasValue ? metrics.PromptInputTokens : 0);
     }
 
     /// <summary>Lightweight CJK-aware token count estimate used only while streaming before final provider usage arrives.</summary>
@@ -699,6 +741,7 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
         }
         else
         {
+            state.Reported = null;
             state.AgentId = agentId;
             state.AgentName = agentName;
             if (!string.IsNullOrWhiteSpace(modelId)) state.ModelId = modelId;
@@ -716,7 +759,7 @@ public sealed class SessionTelemetryService : ISessionTelemetryService, IDisposa
         {
             return;
         }
-        SetActiveItem(ResolveActiveItemId(_projects));
+        RefreshActiveItem();
     }
 
     private static string? ResolveActiveItemId(IProjectService projects)

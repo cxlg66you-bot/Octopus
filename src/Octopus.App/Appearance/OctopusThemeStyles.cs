@@ -61,6 +61,9 @@ public static class OctopusThemeStyles
             --octopus-traffic-yellow: #FEBC2E;
             --octopus-traffic-green: #28C840;
             --octopus-brand-accent-gradient: linear-gradient(135deg, #FF7A38 0%, #FF9F43 100%);
+            --octopus-scrollbar-thumb: #0F172A3D;
+            --octopus-scrollbar-track: transparent;
+            scrollbar-color: var(--octopus-theme-scrollbar-thumb, var(--octopus-scrollbar-thumb)) var(--octopus-theme-scrollbar-track, var(--octopus-scrollbar-track));
         }
 
         [data-arc-theme="dark"] {
@@ -111,6 +114,9 @@ public static class OctopusThemeStyles
             --octopus-traffic-yellow: #FEBC2E;
             --octopus-traffic-green: #28C840;
             --octopus-brand-accent-gradient: linear-gradient(135deg, #FF7A38 0%, #FF9F43 100%);
+            --octopus-scrollbar-thumb: #FFFFFF3D;
+            --octopus-scrollbar-track: transparent;
+            scrollbar-color: var(--octopus-theme-scrollbar-thumb, var(--octopus-scrollbar-thumb)) var(--octopus-theme-scrollbar-track, var(--octopus-scrollbar-track));
         }
 
         .octopus-shell {
@@ -206,6 +212,163 @@ public static class OctopusThemeStyles
             align-items: center;
             justify-content: center;
             flex-shrink: 0;
+        }
+
+        .octopus-arc-popup {
+            color: var(--arc-foreground);
+            font-family: var(--arc-font-body);
+            font-size: var(--arc-type-base);
+        }
+
+        .octopus-arc-popup[data-side="bottom"] {
+            --arc-popup-x: 0px;
+            --arc-popup-y: -5px;
+        }
+
+        .octopus-arc-popup[data-side="top"] {
+            --arc-popup-x: 0px;
+            --arc-popup-y: 5px;
+        }
+
+        .octopus-arc-popup[data-side="left"] {
+            --arc-popup-x: 5px;
+            --arc-popup-y: 0px;
+        }
+
+        .octopus-arc-popup[data-side="right"] {
+            --arc-popup-x: -5px;
+            --arc-popup-y: 0px;
+        }
+
+        .octopus-plugin-tooltip-host {
+            display: flex;
+            min-width: 0;
+        }
+
+        .octopus-plugin-tooltip-host > [data-slot="arc-tooltip-trigger"] {
+            display: flex;
+            flex: 1 1 auto;
+            width: 100%;
+            min-width: 0;
+        }
+
+        .octopus-plugin-tooltip-host > [data-slot="arc-tooltip-trigger"] > * {
+            flex: 1 1 auto;
+            min-width: 0;
+        }
+
+        .octopus-plugin-tabs {
+            gap: 8px;
+        }
+
+        .octopus-plugin-tabs-list {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 3px;
+            width: 100%;
+            padding: 3px;
+            border-radius: 9px;
+            border: 1px solid var(--arc-border-subtle);
+            background-color: var(--arc-surface-muted);
+        }
+
+        .octopus-plugin-tabs-list .octopus-plugin-tabs-trigger {
+            min-height: 24px;
+            padding: 3px 8px;
+            gap: 5px;
+            border-radius: 6px;
+            border: 1px solid transparent;
+            font-size: var(--arc-type-xs, 12px);
+            font-weight: 500;
+            line-height: 1.25;
+            white-space: nowrap;
+        }
+
+        .octopus-plugin-tabs-list .octopus-plugin-tabs-trigger[data-state="active"] {
+            background-color: var(--arc-surface);
+            border-color: var(--arc-border);
+            color: var(--arc-foreground);
+            box-shadow: var(--arc-shadow-resting, 0 1px 2px rgba(0, 0, 0, 0.16));
+        }
+
+        .octopus-plugin-tabs-list .octopus-plugin-tabs-trigger[data-state="inactive"] {
+            background-color: transparent;
+            border-color: transparent;
+            color: var(--arc-text-muted);
+        }
+
+        .octopus-plugin-tabs-list .octopus-plugin-tabs-trigger[data-state="inactive"]:hover {
+            color: var(--arc-foreground);
+            background-color: var(--octopus-theme-list-hover-background, rgba(128, 128, 128, 0.1));
+        }
+
+        button.octopus-plugin-icon-btn {
+            width: 24px;
+            height: 24px;
+            min-height: 24px;
+            padding: 0;
+            border-radius: 6px;
+        }
+
+        /* Constrain Arc floating menus (ContextMenu, DropdownMenu, UserMenu) inside the viewport
+           and allow vertical scrolling when a tall menu exceeds the available window height (#511).
+           Scrolling on the outer surface keeps ArcListHighlight's inner container aligned while scrolling. */
+        [data-slot="arc-menu-content"] {
+            box-sizing: border-box;
+            max-width: calc(100vw - 16px);
+            max-height: var(--arc-menu-context-max-height, calc(100vh - 16px));
+            overflow-x: hidden;
+            overflow-y: auto;
+            overscroll-behavior: contain;
+        }
+
+        [data-slot="arc-menu-content"] > * {
+            flex-shrink: 0;
+        }
+
+        button.octopus-plugin-link {
+            min-width: 0;
+            max-width: 100%;
+            flex-shrink: 1;
+            overflow: hidden;
+            justify-content: flex-start;
+        }
+
+        button.octopus-plugin-link > span {
+            min-width: 0;
+            max-width: 100%;
+            overflow: hidden;
+            justify-content: flex-start;
+        }
+
+        .octopus-plugin-link-label {
+            display: block;
+            min-width: 0;
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        /* Work around AwAUI 0.3.16 RenderPipeline.PaintUnit hit-only replay freeing
+           TranslationSlot (with _dc == null) while an ancestor's cached DisplayList
+           still references the old slot generation, causing translated leaf thumbs
+           inside animated popups to snap back to translateX(0px) on sibling repaints
+           (e.g. composer snow ticking). Identity `scale: 1` opts these leaf thumbs
+           out of the TranslationSlot fast path without changing visuals or motion. */
+        span[data-slot="arc-switch-thumb"],
+        span[data-slot="arc-segmented-thumb"],
+        span[data-slot="arc-tabs-indicator"],
+        span[data-slot="arc-fluid-tab-indicator"],
+        span[data-slot="arc-pagination-indicator"],
+        span[data-slot="arc-toggle-group-indicator"],
+        span[data-slot="arc-billing-thumb"],
+        span[data-slot="arc-button-group-highlight"],
+        span[data-slot="arc-floating-highlight"],
+        span[data-slot="arc-list-highlight"] {
+            scale: 1;
         }
         """;
 

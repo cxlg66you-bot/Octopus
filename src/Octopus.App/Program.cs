@@ -7,8 +7,11 @@ using AwAUI.DevTools;
 using AwAUI.Media.Desktop;
 using AwAUI.UI;
 using AwAUI.WebView.Desktop;
+using Microsoft.Extensions.DependencyInjection;
+using Octopus.Agents.Providers;
 using Octopus.App.Composition;
 using Octopus.App.Services;
+using Octopus.Platform;
 
 namespace Octopus.App;
 
@@ -16,15 +19,37 @@ internal static class Program
 {
     private const long MiB = 1024L * 1024L;
 
+    private static bool RestoreProviders()
+    {
+        try
+        {
+            using var services = new ServiceCollection().AddCurrentPlatform().BuildServiceProvider();
+            var paths = services.GetRequiredService<IAppPaths>();
+            if (!File.Exists(Path.Combine(paths.DataDirectory, "provider-gateway", "takeovers.dat"))) return true;
+            using var guard = File.Open(Path.Combine(paths.DataDirectory, AwSingleInstanceGuard.LockFileName),
+                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return AgentTakeoverService.RestoreOfflineAsync(paths, services.GetRequiredService<ISecretStore>()).GetAwaiter().GetResult();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
     [STAThread]
     public static int Main(string[] args)
     {
-        if (UninstallHookCleanup.TryHandleCommandLine(args))
+        if (UninstallHookCleanup.IsRequested(args) || args.Contains("--restore-providers", StringComparer.Ordinal))
         {
-            return 0;
+            var restored = RestoreProviders();
+            // Existing uninstallers call --cleanup-hooks before deleting the desktop binaries.
+            if (UninstallHookCleanup.TryHandleCommandLine(args)) return 0;
+            return restored ? 0 : 1;
         }
 
         _ = AwCrashLog.Install();
+        _ = AwCrashLog.InstallStderrMirror();
+        AwCrashLog.RecordBreadcrumb("main:enter");
 
         AwSingleInstanceGuard? instanceGuard = null;
         if (!AwSingleInstanceGuard.ShouldBypass(args)
@@ -61,6 +86,7 @@ internal static class Program
             .UseAppId("dev.octopus.desktop")
             .ConfigureHost((host, ctx) =>
             {
+                _ = AwCrashLog.AttachRoot(host.Root);
                 host.Root.UseArcFonts();
                 application.AttachPlatform(ctx.Platform, host.Root, ctx.Renderer);
                 if (application.ThemeService is not null)
@@ -70,6 +96,8 @@ internal static class Program
                 else
                 {
                     ArcTheme.Attach(host.Root);
+                    Appearance.AwThemeService.ApplyGlobalScrollbarStyle(host.Root);
+                    _ = Common.AwMenuViewportClamper.Attach(host.Root);
                 }
 
 #if OCTOPUS_ENABLE_DEVTOOLS
@@ -95,6 +123,8 @@ internal static class Program
         }
         finally
         {
+            AwCrashLog.RecordBreadcrumb("main:exit");
+            AwCrashLog.FlushStderrMirror();
             AwAppHost.Reset();
         }
     }

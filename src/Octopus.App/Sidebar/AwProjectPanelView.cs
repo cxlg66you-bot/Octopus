@@ -55,6 +55,7 @@ public sealed class AwProjectPanelView : Component
     private string? _draggingSessionId;
     private AwSessionDropTarget? _sessionDropTarget;
     private DragSession? _dragSession;
+    private (AwSidebarState State, string ProjectId, PendingDragCommit Move)? _deferredCommit;
     private IDisposable? _autoScrollTimer;
     private int _dragGeneration;
     private bool _committingDrag;
@@ -66,6 +67,31 @@ public sealed class AwProjectPanelView : Component
     }
 
     public AwSidebarState? State { get; set; }
+
+    /// <summary>
+    /// Shows the sessions of this project instead of the current one, without the project's own header, search and scroll
+    /// area: the inset sidebar puts one such list under every open project.
+    /// </summary>
+    public string? EmbeddedProjectId { get; set; }
+
+    /// <summary>The surrounding list's scroll controller, which a drag scrolls. Only with <see cref="EmbeddedProjectId"/>.</summary>
+    public ScrollController? HostScrollController { get; set; }
+
+    /// <summary>The surrounding list's visible area. Only with <see cref="EmbeddedProjectId"/>.</summary>
+    public Ref<Element>? HostScrollRef { get; set; }
+
+    private bool IsEmbedded => EmbeddedProjectId is not null;
+
+    /// <summary>What the embedded list was last built from; null while that is not known.</summary>
+    private List<object?>? _embeddedInputs;
+
+    private AwProjectChipItem? ShownProject => EmbeddedProjectId is { } id
+        ? State?.Projects.FirstOrDefault(p => string.Equals(p.Id, id, StringComparison.Ordinal))
+        : State?.CurrentProject;
+
+    private ScrollController EffectiveScrollController => HostScrollController ?? _sessionScrollController;
+
+    private Ref<Element> EffectiveScrollHostRef => HostScrollRef ?? _scrollHostRef;
 
     /// <summary>Optional test clock override for deterministic headless animation tests.</summary>
     public UIClock? ClockOverride { get; set; }
@@ -121,6 +147,12 @@ public sealed class AwProjectPanelView : Component
         return 1.0;
     }
 
+    private MotionHandle SwitchMotion => __GetMotionHandle(0, 1);
+
+    protected override void __WriteMotionSlotField(int slot, float value) => _switchMotion?.OnMotionValue(value);
+
+    protected override float __ReadMotionSlotField(int slot) => _switchMotion?.MotionValue ?? 1f;
+
     protected override void OnMount()
     {
         AwShellStyles.EnsureRegistered();
@@ -128,9 +160,9 @@ public sealed class AwProjectPanelView : Component
         _switchMotion = new AwProjectSwitchMotion.ContentEntranceTransition(
             () => _contentHostRef.Current,
             () => Root,
-            () => ClockOverride,
+            () => SwitchMotion,
             () => AwProjectSwitchMotion.ResolveEffectiveMotionLevel(Root, MotionLevelOverride, ClockOverride));
-        _lastProjectId = State?.CurrentProject?.Id;
+        _lastProjectId = ShownProject?.Id;
         State?.Changed += OnStateChanged;
 
         AppLangResources.LanguageChanged += OnLanguageChanged;
@@ -141,7 +173,18 @@ public sealed class AwProjectPanelView : Component
         State?.Changed -= OnStateChanged;
 
         AppLangResources.LanguageChanged -= OnLanguageChanged;
-        AbortDragImmediate(invalidate: false);
+        if (_dragSession is { IsSettling: true, PendingCommit: { } pending } && State is { } state)
+        {
+            var projectId = _dragSession.ProjectId;
+            AbortDragImmediate(invalidate: false);
+            CommitMove(state, projectId, pending);
+        }
+        else
+        {
+            AbortDragImmediate(invalidate: false);
+        }
+
+        FlushDeferredCommit();
         _switchMotion?.Dispose();
         _switchMotion = null;
     }
@@ -154,12 +197,54 @@ public sealed class AwProjectPanelView : Component
             ValidateActiveDragAgainstState();
         }
 
-        Invalidate();
+        if (!IsEmbedded || HasEmbeddedListChanged())
+        {
+            Invalidate();
+        }
+    }
+
+    /// <summary>
+    /// Whether the last change of the state touched anything the embedded list shows. The inset sidebar has one list per open
+    /// project, and most changes, such as another session becoming active, concern one of them or none.
+    /// </summary>
+    private bool HasEmbeddedListChanged()
+    {
+        var previous = _embeddedInputs;
+        _embeddedInputs = null;
+        // A drag and a filter are rare, and nested sessions are new lists every time, which cannot be compared cheaply.
+        if (State is not { } state || ShownProject is not { } project || _dragSession is not null || _isDraggingSession || state.IsFiltering)
+        {
+            return true;
+        }
+
+        var sessions = state.GetFilteredSessions(project.Id);
+        var inputs = new List<object?>((sessions.Count * 4) + 8) { project.DeviceId, state.GetAllSessions(project.Id).Count };
+        foreach (var session in sessions)
+        {
+            if (session.SpawnedChildren is { Count: > 0 })
+            {
+                return true;
+            }
+
+            inputs.Add(session);
+            inputs.Add(string.Equals(state.ActiveSessionId, session.Id, StringComparison.Ordinal));
+            inputs.Add(state.AreSubagentsExpanded(session.Id));
+            inputs.Add(state.AreFinishedSubagentsExpanded(session.Id));
+        }
+
+        foreach (var workspace in state.GetWorkspaces(project.Id))
+        {
+            inputs.Add(workspace);
+            inputs.Add(state.IsWorkspaceExpanded(workspace.Id));
+        }
+
+        _embeddedInputs = inputs;
+        return previous is null || !previous.SequenceEqual(inputs);
     }
 
     private void CheckProjectSwitch()
     {
-        var nextProjectId = State?.CurrentProject?.Id;
+        var nextProjectId = ShownProject?.Id;
         var prevProjectId = _lastProjectId;
         if (string.Equals(prevProjectId, nextProjectId, StringComparison.Ordinal))
         {
@@ -167,7 +252,16 @@ public sealed class AwProjectPanelView : Component
         }
 
         _lastProjectId = nextProjectId;
-        AbortDragImmediate(invalidate: false);
+        if (_dragSession is { IsSettling: true, PendingCommit: { } pending } && State is { } state)
+        {
+            var commitProjectId = _dragSession.ProjectId;
+            AbortDragImmediate(invalidate: false);
+            ScheduleDeferredCommit(state, commitProjectId, pending);
+        }
+        else
+        {
+            AbortDragImmediate(invalidate: false);
+        }
         if (!string.IsNullOrEmpty(prevProjectId) && !string.IsNullOrEmpty(nextProjectId))
         {
             var direction = AwProjectSwitchMotion.ResolveDirection(State, prevProjectId, nextProjectId);
@@ -186,7 +280,7 @@ public sealed class AwProjectPanelView : Component
         AwSidebarStyles.EnsureRegistered();
         var state = State;
         var children = new NodeList();
-        var currentProject = state?.CurrentProject;
+        var currentProject = ShownProject;
 
         // Cancel inline rename if the active project changed
         if (_isRenamingProject
@@ -198,39 +292,55 @@ public sealed class AwProjectPanelView : Component
 
         var contentChildren = new NodeList();
 
+        if (IsEmbedded)
+        {
+            return state is null || currentProject is null
+                ? new Fragment([])
+                : BuildSessionList(state, currentProject);
+        }
+
         // Empty project state
         if (currentProject is null)
         {
+            var isLocalDevice = state is null
+                || string.Equals(state.ActiveDeviceId, "local", StringComparison.OrdinalIgnoreCase);
+            var emptyChildren = new NodeList
+            {
+                new Svg(ArcIcons.FolderOpen) { Style = "width:20px;height:20px;color:var(--arc-text-muted);opacity:0.75;" },
+                new Text(AppLangResources.Get(AppLangResourceKind.ExplorerNoProject))
+                {
+                    Style = "font-size:12px;color:var(--arc-text-muted);",
+                },
+                new ArcButton
+                {
+                    Variant = ButtonVariant.Secondary,
+                    Size = ControlSize.Small,
+                    OnClick = _ => state?.RequestNewProject(),
+                    Children = [new Text(AppLangResources.Get(AppLangResourceKind.NewProject))],
+                },
+            };
+
+            if (isLocalDevice)
+            {
+                emptyChildren.Add(new ArcButton
+                {
+                    Variant = ButtonVariant.Ghost,
+                    Size = ControlSize.Small,
+                    OnClick = _ => state?.RequestImportExternal(),
+                    Rest = new AttributeDictionary { ["data-action"] = "panel-import-external" },
+                    Children = [new Text(AppLangResources.Get(AppLangResourceKind.ExternalImportTooltip))],
+                });
+            }
+
             contentChildren.Add(new Div
             {
                 Style = "display:flex;flex-direction:column;align-items:center;justify-content:center;flex:1;padding:24px 16px;gap:10px;text-align:center;",
-                Children =
-                [
-                    new Svg(ArcIcons.FolderOpen) { Style = "width:20px;height:20px;color:var(--arc-text-muted);opacity:0.75;" },
-                    new Text(AppLangResources.Get(AppLangResourceKind.ExplorerNoProject))
-                    {
-                        Style = "font-size:12px;color:var(--arc-text-muted);",
-                    },
-                    new ArcButton
-                    {
-                        Variant = ButtonVariant.Secondary,
-                        Size = ControlSize.Small,
-                        OnClick = _ => state?.RequestNewProject(),
-                        Children = [new Text(AppLangResources.Get(AppLangResourceKind.NewProject))],
-                    },
-                    new ArcButton
-                    {
-                        Variant = ButtonVariant.Ghost,
-                        Size = ControlSize.Small,
-                        OnClick = _ => state?.RequestImportExternal(),
-                        Rest = new AttributeDictionary { ["data-action"] = "panel-import-external" },
-                        Children = [new Text(AppLangResources.Get(AppLangResourceKind.ExternalImportTooltip))],
-                    },
-                ],
+                Children = emptyChildren,
             });
         }
         else
         {
+            var isLocalProject = string.Equals(currentProject.DeviceId, "local", StringComparison.OrdinalIgnoreCase);
             // Row 1: Group Name (only when project belongs to a group)
             if (state!.GetProjectGroup(currentProject.GroupId) is { } group)
             {
@@ -291,148 +401,22 @@ public sealed class AwProjectPanelView : Component
             var allSessions = state.GetAllSessions(currentProject.Id);
             if (allSessions.Count > 0)
             {
-                var workingCount = allSessions.Count(static s => s.Activity is AwSessionActivity.Working or AwSessionActivity.Waiting);
-                var hasWaiting = allSessions.Any(static s => s.Activity == AwSessionActivity.Waiting);
-                var completedCount = allSessions.Count(static s => s.Activity is AwSessionActivity.Done or AwSessionActivity.Error);
+                var counts = state.CountSessions(currentProject.Id);
                 contentChildren.Add(new Div
                 {
                     Class = "octopus-status-filter-bar octopus-panel-status-filter",
                     Attributes = { ["data-slot"] = "panel-status-filter" },
                     Children =
                     [
-                        BuildFilterPill(state, SessionStatusFilter.All, AppLangResources.Get(AppLangResourceKind.SidebarFilterAll), allSessions.Count, showWarningDot: false),
-                        BuildFilterPill(state, SessionStatusFilter.Working, AppLangResources.Get(AppLangResourceKind.SidebarFilterWorking), workingCount, showWarningDot: hasWaiting),
-                        BuildFilterPill(state, SessionStatusFilter.Completed, AppLangResources.Get(AppLangResourceKind.SidebarFilterCompleted), completedCount, showWarningDot: false),
+                        BuildFilterPill(state, SessionStatusFilter.All, AppLangResources.Get(AppLangResourceKind.SidebarFilterAll), counts.All, showWarningDot: false),
+                        BuildFilterPill(state, SessionStatusFilter.Working, AppLangResources.Get(AppLangResourceKind.SidebarFilterWorking), counts.Working, showWarningDot: counts.HasWaiting),
+                        BuildFilterPill(state, SessionStatusFilter.Completed, AppLangResources.Get(AppLangResourceKind.SidebarFilterCompleted), counts.Completed, showWarningDot: false),
                     ],
                 });
             }
 
             // Row 6 & Row 7 inside ScrollArea: Section Header + Session Rows / Worktree Tree
-            var workspaces = state.GetWorkspaces(currentProject.Id);
-            var listNodes = new NodeList
-            {
-                BuildSectionHeader(state, workspaces.Count > 0),
-            };
-
-            var filtered = state.GetFilteredSessions(currentProject.Id);
-            if (workspaces.Count > 0)
-            {
-                foreach (var ws in workspaces)
-                {
-                    var wsSessions = filtered.Where(s =>
-                        ws.IsDefault
-                            ? string.IsNullOrEmpty(s.WorkspaceId) || string.Equals(s.WorkspaceId, ws.Id, StringComparison.Ordinal)
-                            : string.Equals(s.WorkspaceId, ws.Id, StringComparison.Ordinal)).ToList();
-                    listNodes.Add(new AwWorkspaceGroupView
-                    {
-                        Key = $"ws-group-{ws.Id}",
-                        Workspace = ws,
-                        Sessions = wsSessions,
-                        State = state,
-                        IsExpanded = state.IsWorkspaceExpanded(ws.Id),
-                        DraggingSessionId = _isDraggingSession ? _draggingSessionId : null,
-                        ShouldSuppressClick = _suppressClickCallback,
-                    });
-                }
-            }
-            else if (filtered.Count > 0)
-            {
-                var tierCounts = new Dictionary<(string WorkspaceId, bool IsPinned), int>();
-                for (var i = 0; i < filtered.Count; i++)
-                {
-                    var tierKey = (filtered[i].WorkspaceId ?? string.Empty, filtered[i].IsPinned);
-                    tierCounts[tierKey] = tierCounts.TryGetValue(tierKey, out var count) ? count + 1 : 1;
-                }
-
-                foreach (var session in filtered)
-                {
-                    var canReorder = tierCounts[(session.WorkspaceId ?? string.Empty, session.IsPinned)] >= 2;
-                    var isDraggingThis = _isDraggingSession
-                        && string.Equals(_draggingSessionId, session.Id, StringComparison.Ordinal);
-
-                    listNodes.Add(new AwItemRowView
-                    {
-                        Key = $"session-{session.Id}",
-                        Item = session,
-                        State = state,
-                        IsActive = string.Equals(state.ActiveSessionId, session.Id, StringComparison.Ordinal),
-                        IsSubagentsExpanded = state.AreSubagentsExpanded(session.Id),
-                        IsFinishedSubagentsExpanded = state.AreFinishedSubagentsExpanded(session.Id),
-                        IsTopLevel = true,
-                        CanReorder = canReorder,
-                        IsDragging = isDraggingThis,
-                        ShouldSuppressClick = _suppressClickCallback,
-                    });
-                }
-            }
-            else if (allSessions.Count > 0 && state.StatusFilter != SessionStatusFilter.All)
-            {
-                listNodes.Add(new Div
-                {
-                    Class = "octopus-panel-empty",
-                    Children =
-                    [
-                        new Text(state.StatusFilter == SessionStatusFilter.Working
-                            ? AppLangResources.Get(AppLangResourceKind.SidebarFilterEmptyWorking)
-                            : AppLangResources.Get(AppLangResourceKind.SidebarFilterEmptyCompleted))
-                        {
-                            Style = "font-size:11.5px;color:var(--arc-text-muted);",
-                        },
-                        new ArcButton
-                        {
-                            Variant = ButtonVariant.Secondary,
-                            Size = ControlSize.Small,
-                            OnClick = _ => state.SetStatusFilter(SessionStatusFilter.All),
-                            Children = [new Text(AppLangResources.Get(AppLangResourceKind.SidebarFilterShowAll))],
-                        },
-                    ],
-                });
-            }
-            else
-            {
-                listNodes.Add(new Div
-                {
-                    Class = "octopus-panel-empty",
-                    Attributes = { ["data-slot"] = "panel-empty-sessions" },
-                    Children =
-                    [
-                        new Text(AppLangResources.Get(AppLangResourceKind.GroupEmpty))
-                        {
-                            Style = "font-size:11.5px;color:var(--arc-text-muted);",
-                        },
-                        new ArcButton
-                        {
-                            Variant = ButtonVariant.Secondary,
-                            Size = ControlSize.Small,
-                            OnClick = _ => state.RequestNewSession(null),
-                            Children =
-                            [
-                                new Svg(ArcIcons.Plus) { Style = "width:12px;height:12px;margin-right:4px;" },
-                                new Text(AppLangResources.Get(AppLangResourceKind.NewItem)),
-                            ],
-                        },
-                    ],
-                });
-            }
-
-            var listInner = new Div
-            {
-                Ref = _sessionListRef,
-                Class = _isDraggingSession ? "octopus-panel-list-inner dragging" : "octopus-panel-list-inner",
-                TabIndex = -1,
-                OnPointerDown = HandleSessionListPointerDown,
-                OnPointerMove = HandleSessionListPointerMove,
-                OnPointerUp = HandleSessionListPointerUp,
-                OnPointerCancel = HandleSessionListPointerCancel,
-                OnKeyDown = HandleSessionListKeyDown,
-                Children = listNodes,
-            };
-            listInner.Attributes["data-slot"] = "panel-session-list";
-            if (_isDraggingSession && _draggingSessionId is not null)
-            {
-                listInner.Attributes["data-dragging-session"] = _draggingSessionId;
-            }
-
+            var listInner = BuildSessionList(state, currentProject);
             contentChildren.Add(new Div
             {
                 Ref = _scrollHostRef,
@@ -466,6 +450,193 @@ public sealed class AwProjectPanelView : Component
         };
         panel.Attributes["data-slot"] = "octopus-project-panel";
         return panel;
+    }
+
+    private Div BuildSessionList(AwSidebarState state, AwProjectChipItem currentProject)
+    {
+        var isLocalProject = string.Equals(currentProject.DeviceId, "local", StringComparison.OrdinalIgnoreCase);
+        var allSessions = state.GetAllSessions(currentProject.Id);
+        var workspaces = state.GetWorkspaces(currentProject.Id);
+        var listNodes = new NodeList();
+        if (!IsEmbedded)
+        {
+            listNodes.Add(BuildSectionHeader(state, workspaces.Count > 0, isLocalProject));
+        }
+
+        var filtered = state.GetFilteredSessions(currentProject.Id);
+        if (workspaces.Count > 0)
+        {
+            var worktreeIds = workspaces.Where(static w => !w.IsDefault).Select(static w => w.Id).ToHashSet(StringComparer.Ordinal);
+            var nestedWorktreeIds = AwSessionTree.CollectNestedWorkspaceIds(state.GetSessionTree(currentProject.Id));
+            foreach (var ws in workspaces)
+            {
+                // The default group also takes sessions of a worktree this project does not have, so none goes missing.
+                var wsSessions = filtered.Where(s =>
+                    ws.IsDefault
+                        ? string.IsNullOrEmpty(s.WorkspaceId) || !worktreeIds.Contains(s.WorkspaceId)
+                        : string.Equals(s.WorkspaceId, ws.Id, StringComparison.Ordinal)).ToList();
+                if (ws.IsDelegated && wsSessions.Count == 0 && nestedWorktreeIds.Contains(ws.Id))
+                {
+                    // Its sessions are listed under the one that delegated to them.
+                    continue;
+                }
+
+                if (IsEmbedded && wsSessions.Count == 0 && state.IsFiltering)
+                {
+                    continue;
+                }
+
+                listNodes.Add(new AwWorkspaceGroupView
+                {
+                    Key = $"ws-group-{ws.Id}",
+                    Workspace = ws,
+                    ProjectId = EmbeddedProjectId,
+                    Sessions = wsSessions,
+                    State = state,
+                    IsLocalProject = isLocalProject,
+                    IsExpanded = state.IsWorkspaceExpanded(ws.Id),
+                    DraggingSessionId = _isDraggingSession ? _draggingSessionId : null,
+                    ShouldSuppressClick = _suppressClickCallback,
+                    ClockOverride = ClockOverride,
+                    MotionLevelOverride = MotionLevelOverride,
+                });
+            }
+        }
+        else if (filtered.Count > 0)
+        {
+            var tierCounts = new Dictionary<(string WorkspaceId, bool IsPinned), int>();
+            for (var i = 0; i < filtered.Count; i++)
+            {
+                if (!filtered[i].CanReorder)
+                {
+                    continue;
+                }
+
+                var tierKey = (filtered[i].WorkspaceId ?? string.Empty, filtered[i].IsPinned);
+                tierCounts[tierKey] = tierCounts.TryGetValue(tierKey, out var count) ? count + 1 : 1;
+            }
+
+            foreach (var session in filtered)
+            {
+                var canReorder = session.CanReorder
+                    && tierCounts.TryGetValue((session.WorkspaceId ?? string.Empty, session.IsPinned), out var tierCount)
+                    && tierCount >= 2;
+                var isDraggingThis = _isDraggingSession
+                    && string.Equals(_draggingSessionId, session.Id, StringComparison.Ordinal);
+
+                listNodes.Add(new AwItemRowView
+                {
+                    Key = $"session-{session.Id}",
+                    Item = session,
+                    State = state,
+                    IsLocalProject = isLocalProject,
+                    IsActive = string.Equals(state.ActiveSessionId, session.Id, StringComparison.Ordinal),
+                    IsSubagentsExpanded = state.AreSubagentsExpanded(session.Id),
+                    IsFinishedSubagentsExpanded = state.AreFinishedSubagentsExpanded(session.Id),
+                    IsTopLevel = true,
+                    CanReorder = canReorder,
+                    IsDragging = isDraggingThis,
+                    ShouldSuppressClick = _suppressClickCallback,
+                });
+            }
+        }
+        else if (IsEmbedded)
+        {
+            // Under a filter the project itself is what matched.
+            if (allSessions.Count == 0)
+            {
+                listNodes.Add(BuildEmbeddedEmptyRow(state, currentProject));
+            }
+        }
+        else if (allSessions.Count > 0 && state.StatusFilter != SessionStatusFilter.All)
+        {
+            listNodes.Add(new Div
+            {
+                Class = "octopus-panel-empty",
+                Children =
+                [
+                    new Text(state.StatusFilter == SessionStatusFilter.Working
+                        ? AppLangResources.Get(AppLangResourceKind.SidebarFilterEmptyWorking)
+                        : AppLangResources.Get(AppLangResourceKind.SidebarFilterEmptyCompleted))
+                    {
+                        Style = "font-size:11.5px;color:var(--arc-text-muted);",
+                    },
+                    new ArcButton
+                    {
+                        Variant = ButtonVariant.Secondary,
+                        Size = ControlSize.Small,
+                        OnClick = _ => state.SetStatusFilter(SessionStatusFilter.All),
+                        Children = [new Text(AppLangResources.Get(AppLangResourceKind.SidebarFilterShowAll))],
+                    },
+                ],
+            });
+        }
+        else
+        {
+            listNodes.Add(new Div
+            {
+                Class = "octopus-panel-empty",
+                Attributes = { ["data-slot"] = "panel-empty-sessions" },
+                Children =
+                [
+                    new Text(AppLangResources.Get(AppLangResourceKind.GroupEmpty))
+                    {
+                        Style = "font-size:11.5px;color:var(--arc-text-muted);",
+                    },
+                    new ArcButton
+                    {
+                        Variant = ButtonVariant.Secondary,
+                        Size = ControlSize.Small,
+                        OnClick = _ => state.RequestNewSession(null),
+                        Children =
+                        [
+                            new Svg(ArcIcons.Plus) { Style = "width:12px;height:12px;margin-right:4px;" },
+                            new Text(AppLangResources.Get(AppLangResourceKind.NewItem)),
+                        ],
+                    },
+                ],
+            });
+        }
+
+        var listInner = new Div
+        {
+            Ref = _sessionListRef,
+            Class = _isDraggingSession ? "octopus-panel-list-inner dragging" : "octopus-panel-list-inner",
+            TabIndex = -1,
+            OnPointerDown = HandleSessionListPointerDown,
+            OnPointerMove = HandleSessionListPointerMove,
+            OnPointerUp = HandleSessionListPointerUp,
+            OnPointerCancel = HandleSessionListPointerCancel,
+            OnKeyDown = HandleSessionListKeyDown,
+            Children = listNodes,
+        };
+        listInner.Attributes["data-slot"] = "panel-session-list";
+        if (_isDraggingSession && _draggingSessionId is not null)
+        {
+            listInner.Attributes["data-dragging-session"] = _draggingSessionId;
+        }
+
+        return listInner;
+    }
+
+    private static Div BuildEmbeddedEmptyRow(AwSidebarState state, AwProjectChipItem project)
+    {
+        var row = new Div
+        {
+            Class = "octopus-inset-empty-row",
+            OnClick = _ =>
+            {
+                state.SelectProject(project.Id);
+                state.RequestNewSession(null);
+            },
+            Children =
+            [
+                new Svg(ArcIcons.Plus) { Style = "width:13px;height:13px;flex-shrink:0;" },
+                new Text(AppLangResources.Get(AppLangResourceKind.NewItem)),
+            ],
+        };
+        row.Attributes["data-slot"] = "inset-empty-sessions";
+        return row;
     }
 
     private Div BuildProjectNameRow(AwSidebarState state, AwProjectChipItem project)
@@ -563,126 +734,141 @@ public sealed class AwProjectPanelView : Component
 
     private static Div BuildProjectPathAndPills(AwSidebarState state, AwProjectChipItem project)
     {
-        var isZh = AppLangResources.CurrentLanguage.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
-        var runLabel = project.RunConfigCount > 0
-            ? (isZh
-                ? string.Create(CultureInfo.InvariantCulture, $"运行 · {project.RunConfigCount}")
-                : string.Create(CultureInfo.InvariantCulture, $"Run · {project.RunConfigCount}"))
-            : (isZh ? "运行 / 测试" : "Run / Test");
-        var runTip = isZh
-            ? "查看、编辑或按当前 worktree 启动命令"
-            : "Configure and launch Run/Test commands in the active worktree";
-
-        var runBtn = new Div
+        var isLocal = string.Equals(project.DeviceId, "local", StringComparison.OrdinalIgnoreCase);
+        var pills = new NodeList();
+        if (isLocal)
         {
-            Class = "octopus-panel-run-btn",
-            OnClick = _ => state.RequestRunConfigs(),
-            Children =
-            [
-                new Svg(ArcIcons.Play)
-                {
-                    Style = "width:11px;height:11px;color:var(--arc-accent-strong);flex-shrink:0;",
-                },
-                new Text(runLabel)
-                {
-                    Style = "font-size:12px;font-weight:500;color:var(--arc-foreground);white-space:nowrap;",
-                },
-            ],
-        };
-        runBtn.Attributes["data-slot"] = "panel-run-configs-btn";
-        runBtn.Attributes["title"] = runTip;
-        runBtn.Attributes["aria-label"] = runLabel;
+            var isZh = AppLangResources.CurrentLanguage.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+            var runLabel = project.RunConfigCount > 0
+                ? (isZh
+                    ? string.Create(CultureInfo.InvariantCulture, $"运行 · {project.RunConfigCount}")
+                    : string.Create(CultureInfo.InvariantCulture, $"Run · {project.RunConfigCount}"))
+                : (isZh ? "运行 / 测试" : "Run / Test");
+            var runTip = isZh
+                ? "查看、编辑或按当前 worktree 启动命令"
+                : "Configure and launch Run/Test commands in the active worktree";
 
-        var pills = new NodeList { runBtn };
-        if (!string.IsNullOrWhiteSpace(project.SandboxBadge))
-        {
-            var sandboxTip = AppLangResources.Get(AppLangResourceKind.SettingsNavSandboxes);
-            var sandboxBtn = new Div
+            var runBtn = new Div
             {
                 Class = "octopus-panel-run-btn",
-                Style = "cursor:pointer;",
-                OnClick = _ => state.RequestProjectSandbox(project),
+                OnClick = _ => state.RequestRunConfigs(),
                 Children =
                 [
-                    new Svg(ArcIcons.Box)
+                    new Svg(ArcIcons.Play)
                     {
                         Style = "width:11px;height:11px;color:var(--arc-accent-strong);flex-shrink:0;",
                     },
-                    new Text(project.SandboxBadge)
+                    new Text(runLabel)
                     {
-                        Style = "font-size:var(--arc-type-xs, 11px);font-weight:500;color:var(--arc-accent-strong);white-space:nowrap;",
+                        Style = "font-size:12px;font-weight:500;color:var(--arc-foreground);white-space:nowrap;",
                     },
                 ],
             };
-            sandboxBtn.Attributes["data-slot"] = "panel-sandbox-btn";
-            sandboxBtn.Attributes["title"] = sandboxTip;
-            sandboxBtn.Attributes["aria-label"] = sandboxTip;
-            pills.Add(sandboxBtn);
+            runBtn.Attributes["data-slot"] = "panel-run-configs-btn";
+            runBtn.Attributes["title"] = runTip;
+            runBtn.Attributes["aria-label"] = runLabel;
+            pills.Add(runBtn);
+
+            if (!string.IsNullOrWhiteSpace(project.SandboxBadge))
+            {
+                var sandboxTip = AppLangResources.Get(AppLangResourceKind.SettingsNavSandboxes);
+                var sandboxBtn = new Div
+                {
+                    Class = "octopus-panel-run-btn",
+                    Style = "cursor:pointer;",
+                    OnClick = _ => state.RequestProjectSandbox(project),
+                    Children =
+                    [
+                        new Svg(ArcIcons.Box)
+                        {
+                            Style = "width:11px;height:11px;color:var(--arc-accent-strong);flex-shrink:0;",
+                        },
+                        new Text(project.SandboxBadge)
+                        {
+                            Style = "font-size:var(--arc-type-xs, 11px);font-weight:500;color:var(--arc-accent-strong);white-space:nowrap;",
+                        },
+                    ],
+                };
+                sandboxBtn.Attributes["data-slot"] = "panel-sandbox-btn";
+                sandboxBtn.Attributes["title"] = sandboxTip;
+                sandboxBtn.Attributes["aria-label"] = sandboxTip;
+                pills.Add(sandboxBtn);
+            }
+        }
+
+        var pathBlockChildren = new NodeList
+        {
+            new Text(project.Path)
+            {
+                Class = "octopus-panel-project-path",
+                Attributes = { ["title"] = project.Path },
+            },
+        };
+        if (pills.Count > 0)
+        {
+            pathBlockChildren.Add(new Div
+            {
+                Class = "octopus-panel-pills-row",
+                Children = pills,
+            });
         }
 
         return new Div
         {
             Class = "octopus-panel-path-block",
-            Children =
-            [
-                new Text(project.Path)
-                {
-                    Class = "octopus-panel-project-path",
-                    Attributes = { ["title"] = project.Path },
-                },
-                new Div
-                {
-                    Class = "octopus-panel-pills-row",
-                    Children = pills,
-                },
-            ],
+            Children = pathBlockChildren,
         };
     }
 
-    private static Div BuildSectionHeader(AwSidebarState state, bool hasWorkspaces)
+    private static Div BuildSectionHeader(AwSidebarState state, bool hasWorkspaces, bool isLocalProject)
     {
         var sectionTitle = AppLangResources.Get(
             hasWorkspaces ? AppLangResourceKind.WorkspaceSectionHeader : AppLangResourceKind.ItemList);
 
-        var newBranchLabel = AppLangResources.Get(AppLangResourceKind.WorkspaceNewBranch);
-        var newBranchTip = AppLangResources.Get(AppLangResourceKind.WorkspaceNewBranchTip);
-        var newBranchBtn = new Div
+        var actions = new NodeList();
+        if (isLocalProject)
         {
-            Class = "octopus-panel-branch-btn",
-            OnClick = _ => state.RequestNewWorkspace(),
-            Children =
-            [
-                new Svg(ArcIcons.GitBranch) { Style = "width:12px;height:12px;color:var(--arc-accent-strong);" },
-                new Text(newBranchLabel),
-            ],
-        };
-        newBranchBtn.Attributes["data-slot"] = "panel-new-branch-btn";
-        newBranchBtn.Attributes["title"] = newBranchTip;
-        newBranchBtn.Attributes["aria-label"] = newBranchLabel;
+            var newBranchLabel = AppLangResources.Get(AppLangResourceKind.WorkspaceNewBranch);
+            var newBranchTip = AppLangResources.Get(AppLangResourceKind.WorkspaceNewBranchTip);
+            var newBranchBtn = new Div
+            {
+                Class = "octopus-panel-branch-btn",
+                OnClick = _ => state.RequestNewWorkspace(),
+                Children =
+                [
+                    new Svg(ArcIcons.GitBranch) { Style = "width:12px;height:12px;color:var(--arc-accent-strong);" },
+                    new Text(newBranchLabel),
+                ],
+            };
+            newBranchBtn.Attributes["data-slot"] = "panel-new-branch-btn";
+            newBranchBtn.Attributes["title"] = newBranchTip;
+            newBranchBtn.Attributes["aria-label"] = newBranchLabel;
 
-        var fanOutTip = AppLangResources.Get(AppLangResourceKind.CollabFanOutTip);
-        var fanOutBtn = new Div
-        {
-            Class = "octopus-panel-icon-btn",
-            OnClick = _ => state.RequestFanOutDispatch(),
-            Children = [new Svg(AwSidebarStyles.GitForkIcon) { Style = "width:13px;height:13px;" }],
-        };
-        fanOutBtn.Attributes["data-slot"] = "panel-fanout-btn";
-        fanOutBtn.Attributes["title"] = fanOutTip;
-        fanOutBtn.Attributes["aria-label"] = fanOutTip;
-
-        var actions = new NodeList { newBranchBtn, fanOutBtn };
-
-        if (hasWorkspaces)
-        {
-            var mergeBtn = new Div
+            var fanOutTip = AppLangResources.Get(AppLangResourceKind.CollabFanOutTip);
+            var fanOutBtn = new Div
             {
                 Class = "octopus-panel-icon-btn",
-                OnClick = _ => state.RequestWorktreeConvergence(),
-                Children = [new Svg(AwSidebarStyles.GitMergeIcon) { Style = "width:13px;height:13px;" }],
+                OnClick = _ => state.RequestFanOutDispatch(),
+                Children = [new Svg(AwSidebarStyles.GitForkIcon) { Style = "width:13px;height:13px;" }],
             };
-            mergeBtn.Attributes["data-slot"] = "panel-convergence-btn";
-            actions.Add(mergeBtn);
+            fanOutBtn.Attributes["data-slot"] = "panel-fanout-btn";
+            fanOutBtn.Attributes["title"] = fanOutTip;
+            fanOutBtn.Attributes["aria-label"] = fanOutTip;
+
+            actions.Add(newBranchBtn);
+            actions.Add(fanOutBtn);
+
+            if (hasWorkspaces)
+            {
+                var mergeBtn = new Div
+                {
+                    Class = "octopus-panel-icon-btn",
+                    OnClick = _ => state.RequestWorktreeConvergence(),
+                    Children = [new Svg(AwSidebarStyles.GitMergeIcon) { Style = "width:13px;height:13px;" }],
+                };
+                mergeBtn.Attributes["data-slot"] = "panel-convergence-btn";
+                actions.Add(mergeBtn);
+            }
         }
 
         actions.Add(BuildNewSessionHeaderButton(state));
@@ -717,7 +903,7 @@ public sealed class AwProjectPanelView : Component
         return btn;
     }
 
-    private static Div BuildFilterPill(
+    internal static Div BuildFilterPill(
         AwSidebarState state,
         SessionStatusFilter filter,
         string label,
@@ -800,6 +986,7 @@ public sealed class AwProjectPanelView : Component
     {
         _suppressNextClick = false;
         ClearPendingPress();
+        FlushDeferredCommit();
 
         if (_dragSession is { IsSettling: true })
         {
@@ -819,7 +1006,7 @@ public sealed class AwProjectPanelView : Component
         }
 
         var state = State;
-        var project = state?.CurrentProject;
+        var project = ShownProject;
         if (state is null || project is null)
         {
             return;
@@ -832,7 +1019,7 @@ public sealed class AwProjectPanelView : Component
 
         var session = state.GetFilteredSessions(project.Id)
             .FirstOrDefault(s => string.Equals(s.Id, sessionId, StringComparison.Ordinal));
-        if (session is null)
+        if (session is null || !session.CanReorder)
         {
             return;
         }
@@ -850,14 +1037,23 @@ public sealed class AwProjectPanelView : Component
         {
             if (e.PointerType == PointerType.Mouse && !e.Buttons.HasFlag(PointerButtons.Left))
             {
+                if (_sessionListRef.Current is not null)
+                {
+                    active.LastPointerGlobalY = e.Position.Y;
+                    var finalPanelY = ResolvePanelY(active, e.Position.Y);
+                    active.LastPointerPanelY = finalPanelY;
+                    UpdateDragPosition(active, finalPanelY);
+                }
+
                 FinishDrag(active, commit: true);
                 e.StopPropagation();
                 return;
             }
 
-            if (_sessionListRef.Current is { } listEl)
+            if (_sessionListRef.Current is not null)
             {
-                var panelY = e.Position.Y - listEl.GetBoundingRect().Y;
+                active.LastPointerGlobalY = e.Position.Y;
+                var panelY = ResolvePanelY(active, e.Position.Y);
                 active.LastPointerPanelY = panelY;
                 UpdateAutoScrollState(active, e.Position.Y);
                 UpdateDragPosition(active, panelY);
@@ -900,6 +1096,14 @@ public sealed class AwProjectPanelView : Component
         ClearPendingPress();
         if (_dragSession is { IsSettling: false } active)
         {
+            if (_sessionListRef.Current is not null)
+            {
+                active.LastPointerGlobalY = e.Position.Y;
+                var panelY = ResolvePanelY(active, e.Position.Y);
+                active.LastPointerPanelY = panelY;
+                UpdateDragPosition(active, panelY);
+            }
+
             e.StopPropagation();
             FinishDrag(active, commit: true);
         }
@@ -928,7 +1132,7 @@ public sealed class AwProjectPanelView : Component
     {
         var listEl = _sessionListRef.Current;
         var state = State;
-        var project = state?.CurrentProject;
+        var project = ShownProject;
         var draggedId = _pressedSessionId;
         if (listEl is null || state is null || project is null || string.IsNullOrEmpty(draggedId))
         {
@@ -942,7 +1146,7 @@ public sealed class AwProjectPanelView : Component
             sessionsById[filtered[i].Id] = filtered[i];
         }
 
-        if (!sessionsById.TryGetValue(draggedId, out var draggedSession))
+        if (!sessionsById.TryGetValue(draggedId, out var draggedSession) || !draggedSession.CanReorder)
         {
             return false;
         }
@@ -950,6 +1154,8 @@ public sealed class AwProjectPanelView : Component
         var expectedWorkspace = _pressedSessionWorkspaceId ?? (draggedSession.WorkspaceId ?? string.Empty);
         var expectedPinned = _pressedSessionPinned;
         var listTop = listEl.GetBoundingRect().Y;
+        var initialScrollY = EffectiveScrollController.OffsetY;
+        var initialScrollHostTop = EffectiveScrollHostRef.Current?.GetBoundingRect().Top ?? listTop;
         var entries = new List<DragEntry>();
         CollectTierEntries(listEl, listTop, sessionsById, expectedWorkspace, expectedPinned, entries);
         entries.Sort(static (a, b) => a.RestTop.CompareTo(b.RestTop));
@@ -982,7 +1188,11 @@ public sealed class AwProjectPanelView : Component
             Entries = entries,
             OriginIndex = originIndex,
             TargetIndex = originIndex,
+            InitialListTop = listTop,
+            InitialScrollY = initialScrollY,
+            InitialScrollHostTop = initialScrollHostTop,
             PointerStartPanelY = pressPanelY,
+            LastPointerGlobalY = e.Position.Y,
             LastPointerPanelY = currentPanelY,
             Gap = gap,
             TierTop = tierTop,
@@ -1209,52 +1419,171 @@ public sealed class AwProjectPanelView : Component
     {
         var session = _dragSession;
         var state = State;
-        var project = state?.CurrentProject;
+        var project = ShownProject;
         if (session is null || state is null || project is null
             || !string.Equals(project.Id, session.ProjectId, StringComparison.Ordinal))
         {
-            AbortDragImmediate(invalidate: false);
+            if (session is { IsSettling: true, PendingCommit: { } pending } && state is not null)
+            {
+                var commitProjectId = session.ProjectId;
+                AbortDragImmediate(invalidate: false);
+                ScheduleDeferredCommit(state, commitProjectId, pending);
+            }
+            else
+            {
+                AbortDragImmediate(invalidate: false);
+            }
+
             return;
         }
 
         var tierIds = state.GetFilteredSessions(project.Id)
-            .Where(s => string.Equals(s.WorkspaceId ?? string.Empty, session.WorkspaceId, StringComparison.Ordinal)
+            .Where(s => s.CanReorder
+                && string.Equals(s.WorkspaceId ?? string.Empty, session.WorkspaceId, StringComparison.Ordinal)
                 && s.IsPinned == session.IsPinned)
             .Select(static s => s.Id)
-            .ToHashSet(StringComparer.Ordinal);
+            .ToList();
 
-        if (tierIds.Count != session.Entries.Count)
+        var membershipMatches = tierIds.Count == session.Entries.Count;
+        if (membershipMatches)
         {
-            AbortDragImmediate(invalidate: false);
+            var tierSet = tierIds.ToHashSet(StringComparer.Ordinal);
+            for (var i = 0; i < session.Entries.Count; i++)
+            {
+                if (!tierSet.Contains(session.Entries[i].SessionId))
+                {
+                    membershipMatches = false;
+                    break;
+                }
+            }
+        }
+
+        var orderMatches = membershipMatches;
+        if (orderMatches)
+        {
+            for (var i = 0; i < session.Entries.Count; i++)
+            {
+                if (!string.Equals(tierIds[i], session.Entries[i].SessionId, StringComparison.Ordinal))
+                {
+                    orderMatches = false;
+                    break;
+                }
+            }
+        }
+
+        if (session.IsSettling)
+        {
+            if (!orderMatches)
+            {
+                if (session.PendingCommit is { } pending)
+                {
+                    var commitProjectId = session.ProjectId;
+                    AbortDragImmediate(invalidate: false);
+                    ScheduleDeferredCommit(state, commitProjectId, pending);
+                }
+                else
+                {
+                    AbortDragImmediate(invalidate: false);
+                }
+            }
+
             return;
         }
 
-        for (var i = 0; i < session.Entries.Count; i++)
+        if (!membershipMatches)
         {
-            if (!tierIds.Contains(session.Entries[i].SessionId))
-            {
-                AbortDragImmediate(invalidate: false);
-                return;
-            }
+            AbortDragImmediate(invalidate: false);
+        }
+    }
+
+    private void ScheduleDeferredCommit(AwSidebarState state, string projectId, PendingDragCommit move)
+    {
+        _deferredCommit = (state, projectId, move);
+        if (Root is { } root)
+        {
+            // Defer outside AwWorkbenchRuntime's _syncingSidebar guard so SessionReordered persists to ProjectService.
+            root.RequestAfterLayout(FlushDeferredCommit);
+        }
+        else
+        {
+            FlushDeferredCommit();
+        }
+    }
+
+    private void FlushDeferredCommit()
+    {
+        if (_deferredCommit is not { } deferred)
+        {
+            return;
+        }
+
+        _deferredCommit = null;
+        CommitMove(deferred.State, deferred.ProjectId, deferred.Move);
+        if (IsMounted)
+        {
+            Invalidate();
         }
     }
 
     private void CommitMove(string projectId, PendingDragCommit move)
     {
-        if (State is not { } state || string.IsNullOrEmpty(projectId))
+        if (State is { } state)
+        {
+            CommitMove(state, projectId, move);
+        }
+    }
+
+    private void CommitMove(AwSidebarState state, string projectId, PendingDragCommit move)
+    {
+        if (string.IsNullOrEmpty(projectId))
         {
             return;
+        }
+
+        var anchorSessionId = move.AnchorSessionId;
+        var insertAfter = move.InsertAfter;
+        if (move.TargetEdge is DragTargetEdge.Top or DragTargetEdge.Bottom)
+        {
+            // Re-resolve edge anchor against the live tier so background auto-sort cannot steal slot 0 / last slot.
+            var siblings = state.GetFilteredSessions(projectId)
+                .Where(s => s.CanReorder
+                    && string.Equals(s.WorkspaceId ?? string.Empty, move.WorkspaceId, StringComparison.Ordinal)
+                    && s.IsPinned == move.IsPinned
+                    && !string.Equals(s.Id, move.SourceSessionId, StringComparison.Ordinal))
+                .ToList();
+            if (siblings.Count > 0)
+            {
+                if (move.TargetEdge == DragTargetEdge.Top)
+                {
+                    anchorSessionId = siblings[0].Id;
+                    insertAfter = false;
+                }
+                else
+                {
+                    anchorSessionId = siblings[^1].Id;
+                    insertAfter = true;
+                }
+            }
         }
 
         _committingDrag = true;
         try
         {
-            state.ReorderSession(projectId, move.SourceSessionId, move.AnchorSessionId, move.InsertAfter);
+            state.ReorderSession(projectId, move.SourceSessionId, anchorSessionId, insertAfter);
         }
         finally
         {
             _committingDrag = false;
         }
+    }
+
+    private double ResolvePanelY(DragSession session, double pointerGlobalY)
+    {
+        var scrollHostTop = EffectiveScrollHostRef.Current?.GetBoundingRect().Top ?? session.InitialScrollHostTop;
+        var hostShift = scrollHostTop - session.InitialScrollHostTop;
+        var scrollDelta = EffectiveScrollController.OffsetY - session.InitialScrollY;
+        var currentListTop = session.InitialListTop + hostShift - scrollDelta;
+        return pointerGlobalY - currentListTop;
     }
 
     private (bool UseSpring, UIClock? Clock) ResolveDragMotion()
@@ -1266,7 +1595,7 @@ public sealed class AwProjectPanelView : Component
 
     private void UpdateAutoScrollState(DragSession session, double pointerGlobalY)
     {
-        var scrollHost = _scrollHostRef.Current;
+        var scrollHost = EffectiveScrollHostRef.Current;
         var clock = ClockOverride ?? Root?.Clock;
         if (scrollHost is null || clock is null)
         {
@@ -1275,7 +1604,7 @@ public sealed class AwProjectPanelView : Component
         }
 
         var bounds = scrollHost.GetBoundingRect();
-        if (bounds.Height <= AutoScrollEdgeZone * 2.0 || _sessionScrollController.MaxOffset.Y <= 0.5)
+        if (bounds.Height <= AutoScrollEdgeZone * 2.0 || EffectiveScrollController.MaxOffset.Y <= 0.5)
         {
             StopAutoScroll();
             return;
@@ -1306,7 +1635,7 @@ public sealed class AwProjectPanelView : Component
             if (!IsMounted
                 || _dragSession is not { IsSettling: false } session
                 || session.Generation != expectedGeneration
-                || _scrollHostRef.Current is not { } scrollHost)
+                || EffectiveScrollHostRef.Current is not { } scrollHost)
             {
                 return;
             }
@@ -1330,8 +1659,8 @@ public sealed class AwProjectPanelView : Component
                 return;
             }
 
-            var currentY = _sessionScrollController.OffsetY;
-            var maxY = _sessionScrollController.MaxOffset.Y;
+            var currentY = EffectiveScrollController.OffsetY;
+            var maxY = EffectiveScrollController.MaxOffset.Y;
             var nextY = Math.Clamp(currentY + step, 0.0, maxY);
             var delta = nextY - currentY;
             if (Math.Abs(delta) < 0.1)
@@ -1339,9 +1668,10 @@ public sealed class AwProjectPanelView : Component
                 return;
             }
 
-            _sessionScrollController.JumpTo(0.0, nextY);
-            session.LastPointerPanelY += delta;
-            UpdateDragPosition(session, session.LastPointerPanelY);
+            EffectiveScrollController.JumpTo(0.0, nextY);
+            var panelY = ResolvePanelY(session, session.LastPointerGlobalY);
+            session.LastPointerPanelY = panelY;
+            UpdateDragPosition(session, panelY);
             ScheduleAutoScrollTick(clock, expectedGeneration);
         });
     }
@@ -1363,14 +1693,32 @@ public sealed class AwProjectPanelView : Component
     private static PendingDragCommit ComputeCommitTarget(DragSession session)
     {
         var dragged = session.Entries[session.OriginIndex];
+        var edge = session.TargetIndex == 0
+            ? DragTargetEdge.Top
+            : session.TargetIndex == session.Entries.Count - 1
+                ? DragTargetEdge.Bottom
+                : DragTargetEdge.None;
+
         if (session.TargetIndex > session.OriginIndex)
         {
             var aboveOrigIdx = GetOriginalIndexAtSlot(session, session.TargetIndex - 1);
-            return new PendingDragCommit(dragged.SessionId, session.Entries[aboveOrigIdx].SessionId, InsertAfter: true);
+            return new PendingDragCommit(
+                dragged.SessionId,
+                session.Entries[aboveOrigIdx].SessionId,
+                InsertAfter: true,
+                session.WorkspaceId,
+                session.IsPinned,
+                edge);
         }
 
         var belowOrigIdx = GetOriginalIndexAtSlot(session, session.TargetIndex + 1);
-        return new PendingDragCommit(dragged.SessionId, session.Entries[belowOrigIdx].SessionId, InsertAfter: false);
+        return new PendingDragCommit(
+            dragged.SessionId,
+            session.Entries[belowOrigIdx].SessionId,
+            InsertAfter: false,
+            session.WorkspaceId,
+            session.IsPinned,
+            edge);
     }
 
     private static AwSessionDropTarget? ComputeLogicalDropTarget(DragSession session)
@@ -1431,6 +1779,7 @@ public sealed class AwProjectPanelView : Component
         if (!string.IsNullOrEmpty(sessionId))
         {
             if (sessionsById.TryGetValue(sessionId, out var session)
+                && session.CanReorder
                 && string.Equals(session.WorkspaceId ?? string.Empty, expectedWorkspaceId, StringComparison.Ordinal)
                 && session.IsPinned == expectedPinned)
             {
@@ -1459,7 +1808,6 @@ public sealed class AwProjectPanelView : Component
             var slot = cur.GetAttribute("data-slot");
             if (string.Equals(slot, "session-row-close", StringComparison.Ordinal)
                 || string.Equals(slot, "session-row-popout", StringComparison.Ordinal)
-                || string.Equals(slot, "session-spawned-toggle", StringComparison.Ordinal)
                 || string.Equals(slot, "session-subagents-toggle", StringComparison.Ordinal))
             {
                 return true;
@@ -1483,7 +1831,20 @@ public sealed class AwProjectPanelView : Component
         return true;
     }
 
-    private sealed record PendingDragCommit(string SourceSessionId, string AnchorSessionId, bool InsertAfter);
+    private enum DragTargetEdge
+    {
+        None,
+        Top,
+        Bottom,
+    }
+
+    private sealed record PendingDragCommit(
+        string SourceSessionId,
+        string AnchorSessionId,
+        bool InsertAfter,
+        string WorkspaceId,
+        bool IsPinned,
+        DragTargetEdge TargetEdge);
 
     private sealed class DragEntry(string sessionId, Element element, double restTop, double height)
     {
@@ -1667,7 +2028,15 @@ public sealed class AwProjectPanelView : Component
 
         public int TargetIndex { get; set; }
 
+        public required double InitialListTop { get; init; }
+
+        public required double InitialScrollY { get; init; }
+
+        public required double InitialScrollHostTop { get; init; }
+
         public required double PointerStartPanelY { get; init; }
+
+        public double LastPointerGlobalY { get; set; }
 
         public double LastPointerPanelY { get; set; }
 
@@ -1689,6 +2058,9 @@ public sealed class AwProjectPanelView : Component
     protected override bool PropsEqual(Component other) =>
         other is AwProjectPanelView o
         && ReferenceEquals(o.State, State)
+        && string.Equals(o.EmbeddedProjectId, EmbeddedProjectId, StringComparison.Ordinal)
+        && ReferenceEquals(o.HostScrollController, HostScrollController)
+        && ReferenceEquals(o.HostScrollRef, HostScrollRef)
         && ReferenceEquals(o.ClockOverride, ClockOverride)
         && ReferenceEquals(o.MotionLevelOverride, MotionLevelOverride);
 
@@ -1697,6 +2069,10 @@ public sealed class AwProjectPanelView : Component
         var o = (AwProjectPanelView)other;
         ClockOverride = o.ClockOverride;
         MotionLevelOverride = o.MotionLevelOverride;
+        EmbeddedProjectId = o.EmbeddedProjectId;
+        _embeddedInputs = null;
+        HostScrollController = o.HostScrollController;
+        HostScrollRef = o.HostScrollRef;
         if (!ReferenceEquals(State, o.State))
         {
             if (IsMounted && State is not null)
@@ -1706,7 +2082,7 @@ public sealed class AwProjectPanelView : Component
 
             State = o.State;
             _switchMotion?.CancelAndReset();
-            _lastProjectId = State?.CurrentProject?.Id;
+            _lastProjectId = ShownProject?.Id;
             if (IsMounted && State is not null)
             {
                 State.Changed += OnStateChanged;

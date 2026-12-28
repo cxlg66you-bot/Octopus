@@ -16,6 +16,10 @@ public interface IAcpSession : IAsyncDisposable
 
     event Action<AcpRuntimeEvent>? EventReceived;
     bool IsConnected { get; }
+    /// <summary>True while the agent has not confirmed the end of its last turn and would refuse a prompt sent now.</summary>
+    bool IsAwaitingIdle => false;
+    /// <summary>Waits until <see cref="IsAwaitingIdle"/> clears (or returns immediately if already idle).</summary>
+    Task WaitForIdleAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
     /// <summary>
     /// Completes when an active started session exits/closes or when the session is disposed.
     /// Auth-pending runtime replacement does not complete it, independently of whether stdout/stderr has drained.
@@ -201,6 +205,9 @@ public sealed class AcpProcessSession : IAcpSession
             }
         }
     }
+    public bool IsAwaitingIdle => _runtime?.IsAwaitingIdle ?? false;
+    public Task WaitForIdleAsync(CancellationToken cancellationToken = default) =>
+        _runtime?.WaitForIdleAsync(cancellationToken) ?? Task.CompletedTask;
     public Task ProcessExited => _processExited.Task;
     public string? SessionId => _runtime?.SessionId;
     public AcpInitializeResult? Initialized => _runtime?.Initialized;
@@ -1009,6 +1016,9 @@ public sealed class AcpRemoteSession : IAcpSession
             }
         }
     }
+    public bool IsAwaitingIdle => _runtime?.IsAwaitingIdle ?? false;
+    public Task WaitForIdleAsync(CancellationToken cancellationToken = default) =>
+        _runtime?.WaitForIdleAsync(cancellationToken) ?? Task.CompletedTask;
     public Task ProcessExited => _processExited.Task;
     public string? SessionId => _runtime?.SessionId;
     public AcpInitializeResult? Initialized => _runtime?.Initialized;

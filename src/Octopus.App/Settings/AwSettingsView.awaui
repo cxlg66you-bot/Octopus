@@ -113,7 +113,7 @@
                                  Size="ControlSize.Small" />
         </div>
 
-        <div class="octo-settings-nav-scroll" data-slot="settings-nav-list">
+        <div class="octo-settings-nav-scroll" data-slot="settings-nav-list" @ref="_navScrollRef">
             @if (!string.IsNullOrWhiteSpace(SearchQuery))
             {
                 var matches = AwSettingsSearchCatalog.Search(SearchQuery, _allNavItems);
@@ -202,8 +202,24 @@
             </div>
         }
 
-        <div class="octo-settings-content-scroll">
-            <div class="octo-settings-content-inner">
+        @if (CurrentDevice.IsLocal && SelectedKey == "agents")
+        {
+            <div class="octo-settings-content-fullbleed">
+                <AwAgentsPageView Settings="@EffectiveSettings"
+                                  Updates="@AgentUpdates"
+                                  Catalog="@EffectiveAgentCatalog"
+                                  AccountStore="@EffectiveAccountStore"
+                                  ProviderStore="@EffectiveProviderStore"
+                                  OnNavigateSection="SelectSection" />
+            </div>
+        }
+        else
+        {
+            var isFullBleedPage = CurrentDevice.IsLocal
+                && (string.Equals(SelectedKey, "providers", StringComparison.Ordinal)
+                    || string.Equals(SelectedKey, "mcp", StringComparison.Ordinal));
+            <div class="@(isFullBleedPage ? "octo-settings-content-scroll full-bleed" : "octo-settings-content-scroll")" @ref="_contentScrollRef">
+                <div class="@(isFullBleedPage ? "octo-settings-content-inner full-bleed" : "octo-settings-content-inner")">
                 @if (!CurrentDevice.IsLocal && CurrentSectionIsDeviceScoped)
                 {
                     <AwRemoteDeviceSettingsView @key="@($"{CurrentDevice.Key}-{RemoteSettingsRevision}")"
@@ -212,7 +228,10 @@
                                                 SectionKey="@SelectedKey"
                                                 IsOnline="@CurrentDevice.IsOnline"
                                                 IsCloud="@CurrentDevice.IsCloud"
+                                                IsHibernated="@CurrentRemoteIsHibernated"
+                                                CloudMachineId="@CurrentRemoteCloudMachineId"
                                                 RemoteClientRuntime="@EffectiveRemoteClientRuntime"
+                                                RelayAccess="@EffectiveRelayAccess"
                                                 OnPushFromLocal="@(() => { SyncError = ""; IsSyncModalOpen = true; })"
                                                 OnSwitchToLocal="@(() => SelectDevice(AwSettingsDeviceOption.LocalKey))"
                                                 OnWoken="@(() => RemoteSettingsRevision++)" />
@@ -232,25 +251,20 @@
                                                   Settings="@EffectiveSettings"
                                                   EffectsState="@EffectiveEffectsState" />
                             break;
-                        case "agents":
-                            <AwAgentsPageView Settings="@EffectiveSettings"
-                                              Updates="@AgentUpdates"
-                                              Catalog="@EffectiveAgentCatalog"
-                                              AccountStore="@EffectiveAccountStore"
-                                              ProviderStore="@EffectiveProviderStore"
-                                              OnNavigateSection="SelectSection" />
-                            break;
                         case "providers":
                             <AwProvidersPageView @key="@($"providers-{ProvidersRevision}")"
                                                  Settings="@EffectiveSettings"
                                                  ProviderStore="@EffectiveProviderStore"
                                                  SecretStore="@EffectiveSecretStore"
                                                  ModelProviderService="@EffectiveProviderService"
+                                                 AgentCatalog="@EffectiveAgentCatalog"
                                                  RefreshVersion="@ProvidersRevision"
                                                  OnImportDeepLinkRequested="HandleProviderImportRequested" />
                             break;
                         case "mcp":
-                            <AwMcpPageView Settings="@EffectiveSettings" />
+                            <AwMcpPageView Settings="@EffectiveSettings"
+                                           AgentCatalog="@EffectiveAgentCatalog"
+                                           ProjectRoot="@ProjectRoot" />
                             break;
                         case "skills":
                             <AwSkillsPageView Settings="@EffectiveSettings"
@@ -325,6 +339,7 @@
                 }
             </div>
         </div>
+        }
     </div>
 
     <!-- External Import Dialog Modal (Orca / T3 Code) -->
@@ -451,6 +466,9 @@
 
     public string InitialSection { get; set; } = "general";
 
+    /// <summary>The paired machine whose settings are shown first; null for this computer.</summary>
+    public string? InitialHostId { get; set; }
+
     public string? PendingProviderImportUri { get; set; }
 
     public int PendingProviderImportVersion { get; set; }
@@ -528,6 +546,15 @@
 
     [State]
     private int _devicesRevision;
+
+    // AwAUI anchors overflow scrollers by default, and the markup compiler does not accept
+    // ScrollController on a div. The first scroll after opening settings shares a frame with the
+    // follow-up layout (cache stats, device list); anchoring then subtracts that shift and snaps
+    // the pane back to the top. The flag is cleared after the first layout, while the offset is
+    // still zero, so later reflows no longer rewrite it.
+    private readonly global::AwAUI.UI.Ref<global::AwAUI.UI.Element> _navScrollRef = new();
+    private readonly global::AwAUI.UI.Ref<global::AwAUI.UI.Element> _contentScrollRef = new();
+    private global::AwAUI.UI.UIRoot? _scrollLayoutRoot;
 
     private AwRemoteHostBridge? _subscribedBridge;
     private RemoteClientRuntime? _subscribedClient;
@@ -608,7 +635,8 @@
 
     private RelayAccess? EffectiveRelayAccess => AwSettingsServices.Resolve(RelayAccess);
 
-    private AwCloudAutoStartService? EffectiveCloudAutoStartService => AwSettingsServices.Resolve(CloudAutoStartService);
+    private AwCloudAutoStartService? EffectiveCloudAutoStartService =>
+        CloudAutoStartService ?? AwSettingsServices.Resolve<AwCloudServices>(null)?.AutoStart;
 
     private IUsageBudgetGuard? EffectiveBudgetGuard => AwSettingsServices.Resolve(UsageBudgetGuard);
 
@@ -728,6 +756,70 @@
             ? SelectedDeviceKey["remote:".Length..]
             : null;
 
+    private string? CurrentRemoteCloudMachineId
+    {
+        get
+        {
+            var hostId = CurrentRemoteHostId;
+            if (string.IsNullOrWhiteSpace(hostId))
+            {
+                return null;
+            }
+
+            if (EffectiveCloudAutoStartService is { Machine: { } personal }
+                && (EffectiveCloudAutoStartService.IsCloudHost(hostId)
+                    || string.Equals(personal.DeviceId, hostId, StringComparison.Ordinal)))
+            {
+                return personal.Id;
+            }
+
+            if (AwSettingsServices.Resolve<AwCloudServices>(null)?.TeamSync is { } teamSync)
+            {
+                var teamMachine = teamSync.CloudMachines.FirstOrDefault(m =>
+                    !string.IsNullOrWhiteSpace(m.DeviceId)
+                    && string.Equals(m.DeviceId, hostId, StringComparison.Ordinal));
+                if (teamMachine is not null)
+                {
+                    return teamMachine.Id;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    private bool CurrentRemoteIsHibernated
+    {
+        get
+        {
+            var hostId = CurrentRemoteHostId;
+            if (string.IsNullOrWhiteSpace(hostId))
+            {
+                return false;
+            }
+
+            if (EffectiveCloudAutoStartService is { Machine: { } personal }
+                && (EffectiveCloudAutoStartService.IsCloudHost(hostId)
+                    || string.Equals(personal.DeviceId, hostId, StringComparison.Ordinal)))
+            {
+                return string.Equals(personal.State, "hibernated", StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (AwSettingsServices.Resolve<AwCloudServices>(null)?.TeamSync is { } teamSync)
+            {
+                var teamMachine = teamSync.CloudMachines.FirstOrDefault(m =>
+                    !string.IsNullOrWhiteSpace(m.DeviceId)
+                    && string.Equals(m.DeviceId, hostId, StringComparison.Ordinal));
+                if (teamMachine is not null)
+                {
+                    return string.Equals(teamMachine.State, "hibernated", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            return false;
+        }
+    }
+
     private string CurrentSectionTitle =>
         _allNavItems.FirstOrDefault(i => string.Equals(i.Key, SelectedKey, StringComparison.Ordinal))?.Title ?? SelectedKey;
 
@@ -739,6 +831,11 @@
         if (!string.IsNullOrWhiteSpace(InitialSection))
         {
             SelectSection(InitialSection);
+        }
+
+        if (!string.IsNullOrWhiteSpace(InitialHostId))
+        {
+            SelectDevice(AwSettingsDeviceOption.RemoteKey(InitialHostId));
         }
 
         _subscribedBridge = EffectiveRemoteHostBridge;
@@ -755,7 +852,57 @@
         }
 
         AppLangResources.LanguageChanged += OnLanguageChanged;
+        SubscribeScrollLayout();
         ConsumePendingProviderImport();
+    }
+
+    private void SubscribeScrollLayout()
+    {
+        var root = Root;
+        if (ReferenceEquals(_scrollLayoutRoot, root))
+        {
+            return;
+        }
+
+        UnsubscribeScrollLayout();
+        if (root is null)
+        {
+            return;
+        }
+
+        _scrollLayoutRoot = root;
+        _scrollLayoutRoot.LayoutCompleted += OnScrollLayoutCompleted;
+    }
+
+    private void UnsubscribeScrollLayout()
+    {
+        if (_scrollLayoutRoot is null)
+        {
+            return;
+        }
+
+        _scrollLayoutRoot.LayoutCompleted -= OnScrollLayoutCompleted;
+        _scrollLayoutRoot = null;
+    }
+
+    private void OnScrollLayoutCompleted(global::AwAUI.UI.UIRoot _)
+    {
+        DisableScrollAnchoring(_navScrollRef.Current);
+        DisableScrollAnchoring(_contentScrollRef.Current);
+    }
+
+    private static void DisableScrollAnchoring(global::AwAUI.UI.Element? element)
+    {
+        if (element is not { IsAttached: true })
+        {
+            return;
+        }
+
+        var scroll = element.ScrollController;
+        if (scroll.ScrollAnchoring)
+        {
+            scroll.ScrollAnchoring = false;
+        }
     }
 
     protected override void AdoptProps(global::AwAUI.UI.Component other)
@@ -786,6 +933,7 @@
             ProjectRoot = next.ProjectRoot;
             Devices = next.Devices;
             InitialSection = next.InitialSection;
+            InitialHostId = next.InitialHostId;
             PendingProviderImportUri = next.PendingProviderImportUri;
             PendingProviderImportVersion = next.PendingProviderImportVersion;
             OnPendingProviderImportHandled = next.OnPendingProviderImportHandled;
@@ -814,6 +962,7 @@
     protected override void OnUnmount()
     {
         _mounted = false;
+        UnsubscribeScrollLayout();
         AppLangResources.LanguageChanged -= OnLanguageChanged;
         if (_subscribedBridge is not null)
         {

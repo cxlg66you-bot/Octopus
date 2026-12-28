@@ -1,4 +1,5 @@
 using AwA.Arc;
+using Octopus.App.Common;
 using Octopus.Core.Settings;
 using StreamMark.AwAUI;
 using StreamMark.AwAUI.Extensions;
@@ -19,12 +20,22 @@ public static class AwMarkdownServicesFactory
     [ThreadStatic]
     private static MarkdownServices? s_sharedServices;
 
+    [ThreadStatic]
+    private static MarkdownServices? s_sharedTimelineServices;
+
     /// <summary>
     /// Thread-affine shared <see cref="MarkdownServices"/> instance with Highlight + Mermaid + RaTeX plugins.
     /// Scoped per UI thread so StreamMark's internal <c>State&lt;T&gt;</c> observers never cross UI threads
     /// (AwAUI design/38) while keeping a single shared instance on the main desktop UI thread.
     /// </summary>
     public static MarkdownServices Shared => s_sharedServices ??= Create();
+
+    /// <summary>
+    /// Thread-affine shared <see cref="MarkdownServices"/> for timeline rows where the outer
+    /// <see cref="AwAgentTimelineMessageRow"/> <c>ContextMenu</c> handles right-clicks (including local file link
+    /// reveal/copy/open actions from #409) instead of StreamMark's built-in generic overlay menu.
+    /// </summary>
+    public static MarkdownServices SharedTimeline => s_sharedTimelineServices ??= CreateTimeline();
 
     /// <summary>Creates a fresh <see cref="MarkdownServices"/> configured with Octopus's standard plugin suite.</summary>
     public static MarkdownServices Create() => new()
@@ -36,6 +47,20 @@ public static class AwMarkdownServicesFactory
             new RaTeXPlugin(),
         },
         ContextMenu = true,
+        Images = AwMarkdownImages.Local,
+    };
+
+    /// <summary>Creates timeline <see cref="MarkdownServices"/> with StreamMark's built-in context menu disabled.</summary>
+    public static MarkdownServices CreateTimeline() => new()
+    {
+        Plugins = new IMarkdownPlugin[]
+        {
+            new MarkdownHighlightPlugin(),
+            new MermaidPlugin(),
+            new RaTeXPlugin(),
+        },
+        ContextMenu = false,
+        Images = AwMarkdownImages.Local,
     };
 
     /// <summary>Creates a streaming <see cref="MarkdownStream"/> with smooth pacing and optional tail fade-in.</summary>
@@ -45,7 +70,9 @@ public static class AwMarkdownServicesFactory
         TimeSpan? fadeDuration = null)
     {
         var effectiveServices = services ?? Shared;
-        return effectiveServices.CreateStream(smooth: smooth, fadeDuration: fadeDuration);
+        var stream = effectiveServices.CreateStream(smooth: smooth, fadeDuration: fadeDuration);
+        stream.ShowCaret = false;
+        return stream;
     }
 
     /// <summary>

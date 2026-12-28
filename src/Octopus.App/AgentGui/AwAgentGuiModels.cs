@@ -8,8 +8,10 @@ using Octopus.Acp.Protocol;
 using Octopus.App.Collab;
 using Octopus.App.Common;
 using Octopus.App.Localization;
+using Octopus.Core.Agents;
 using Octopus.Core.Common;
 using Octopus.Core.Settings;
+using Octopus.Remote.Protocol;
 using StreamMark.AwAUI;
 
 namespace Octopus.App.AgentGui;
@@ -117,13 +119,18 @@ public sealed record AwSessionMcpItem(
     string Name,
     string Transport,
     string State,
-    string? Reason = null)
+    string? Reason = null,
+    bool IsEnabled = true,
+    bool IsToggleable = true,
+    bool IsBuiltIn = false)
 {
     public bool IsLoaded => string.Equals(State, "loaded", StringComparison.OrdinalIgnoreCase);
 
     public bool IsFailed => string.Equals(State, "failed", StringComparison.OrdinalIgnoreCase);
 
-    public bool IsSkipped => !IsLoaded && !IsFailed;
+    public bool IsDisabled => string.Equals(State, "disabled", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsSkipped => !IsLoaded && !IsFailed && !IsDisabled;
 }
 
 /// <summary>One past session row displayed in the AgentGui header session history popover (#213).</summary>
@@ -217,54 +224,6 @@ public sealed record AwBackgroundActivityItem(
     }
 }
 
-public sealed record AwSubagentActivityItem(
-    string Id,
-    string Name,
-    string AgentId,
-    string StatusText,
-    bool IsRunning,
-    string? DurationText = null,
-    ObservableCollection<string>? TraceLines = null,
-    DateTimeOffset? StartedAt = null,
-    DateTimeOffset? CompletedAt = null)
-{
-    private static readonly ObservableCollection<string> EmptyTraceLines = [];
-
-    public ObservableCollection<string> EffectiveTraceLines => TraceLines ?? EmptyTraceLines;
-
-    public bool HasTraceLines => TraceLines is { Count: > 0 };
-
-    public string EffectiveDurationText
-    {
-        get
-        {
-            if (!string.IsNullOrWhiteSpace(DurationText))
-            {
-                return DurationText;
-            }
-
-            if (StartedAt is { } start)
-            {
-                var end = CompletedAt ?? DateTimeOffset.UtcNow;
-                var elapsed = end - start;
-                if (elapsed < TimeSpan.Zero)
-                {
-                    elapsed = TimeSpan.Zero;
-                }
-
-                if (elapsed.TotalMinutes >= 1.0)
-                {
-                    return string.Create(CultureInfo.InvariantCulture, $"{(int)elapsed.TotalMinutes}m {elapsed.Seconds}s");
-                }
-
-                return string.Create(CultureInfo.InvariantCulture, $"{elapsed.TotalSeconds:0.0}s");
-            }
-
-            return string.Empty;
-        }
-    }
-}
-
 /// <summary>
 /// Permission or approval request bubbled up from a child collab session into the parent AgentGui tab.
 /// </summary>
@@ -301,13 +260,25 @@ public sealed record AwBackgroundShellItem(
     bool IsFailed = false,
     IReadOnlyList<AwBackgroundShellLogLine>? Logs = null,
     int? Port = null,
-    int UnreadCount = 0)
+    int UnreadCount = 0,
+    string? ToolCallId = null,
+    string? TaskId = null,
+    string? OutputFilePath = null,
+    int? Pid = null,
+    string Status = "",
+    int? ExitCode = null)
 {
     public bool HasLogs => Logs is { Count: > 0 };
 
     public bool HasPort => Port is > 0;
 
     public bool HasUnread => UnreadCount > 0;
+
+    public bool IsStatusUnknown => string.Equals(Status, "ended", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsStopped =>
+        string.Equals(Status, "stopped", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Status, "session_ended", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed record AwCollabActivityItem(
@@ -367,13 +338,70 @@ public sealed partial class AwActivityTrayState : ObservableObject
     [ObservableProperty]
     private string? _selectedSubagentId;
 
+    private bool _isHostVisible = true;
+    private bool _lastHasAny;
+    private bool _lastHasRunning;
+    private bool _lastHasBackgroundWork;
+    private bool _lastHasFailed;
+    private bool _lastHasPaused;
+    private bool _lastIsMuted;
+    private bool _lastHasBackgroundActivities;
+    private bool _lastHasSubagents;
+    private bool _lastHasBackgroundShells;
+    private bool _lastHasCollabSessions;
+    private AwSubagentActivityItem? _lastSelectedSubagent;
+    private bool _lastHasWorkflowTasks;
+    private bool _lastIsOnlyWorkflowTasks;
+    private bool _lastIsAllWorkflowTasksCompleted;
+    private string _lastActiveWorkflowTaskTitle = string.Empty;
+    private bool _lastShowCollapsedActiveTaskPreview;
+    private bool _lastShowHeaderSummary;
+    private int _lastWorkflowCompletedCount;
+    private int _lastWorkflowTotalCount;
+    private double _lastWorkflowProgressFraction;
+    private string _lastWorkflowProgressBadgeText = string.Empty;
+    private string _lastTitle = string.Empty;
+    private string _lastSummaryText = string.Empty;
+
+    public bool IsHostVisible => _isHostVisible;
+
+    public event EventHandler<bool>? HostVisibilityChanged;
+
+    /// <summary>Raised about once a second while a subagent runs, so elapsed times on visible rows can move.</summary>
+    public event EventHandler? ElapsedChanged;
+
+    internal void NotifyElapsedChanged() => ElapsedChanged?.Invoke(this, EventArgs.Empty);
+
+    internal void SetHostVisible(bool visible)
+    {
+        if (_isHostVisible == visible)
+        {
+            return;
+        }
+
+        _isHostVisible = visible;
+        OnPropertyChanged(nameof(IsHostVisible));
+        HostVisibilityChanged?.Invoke(this, visible);
+    }
+
     public AwSubagentActivityItem? SelectedSubagent =>
         string.IsNullOrWhiteSpace(SelectedSubagentId)
             ? null
             : Subagents.FirstOrDefault(s => string.Equals(s.Id, SelectedSubagentId, StringComparison.Ordinal));
 
+    partial void OnIsExpandedChanged(bool value)
+    {
+        var showCollapsed = ShowCollapsedActiveTaskPreview;
+        if (_lastShowCollapsedActiveTaskPreview != showCollapsed)
+        {
+            _lastShowCollapsedActiveTaskPreview = showCollapsed;
+            OnPropertyChanged(nameof(ShowCollapsedActiveTaskPreview));
+        }
+    }
+
     partial void OnSelectedSubagentIdChanged(string? value)
     {
+        _lastSelectedSubagent = SelectedSubagent;
         OnPropertyChanged(nameof(SelectedSubagent));
     }
 
@@ -450,10 +478,20 @@ public sealed partial class AwActivityTrayState : ObservableObject
         || CollabSessions.Any(static c => c.IsRunning)
         || WorkflowTasks.Any(static t => t.IsInProgress);
 
+    /// <summary>
+    /// Whether work this session's own agent started is still running. Unlike <see cref="HasRunning"/> it leaves out
+    /// <see cref="CollabSessions"/>, which lists every other live session, and the agent's checklist.
+    /// </summary>
+    public bool HasBackgroundWork =>
+        Subagents.Any(static s => s.IsRunning)
+        || BackgroundShells.Any(static s => s.IsRunning)
+        || BackgroundActivities.Any(static a => a.IsRunning);
+
     public bool HasFailed =>
         BackgroundShells.Any(static s => s.IsFailed)
         || BackgroundActivities.Any(static a => a.IsFailed)
-        || WorkflowTasks.Any(static t => t.IsFailed);
+        || WorkflowTasks.Any(static t => t.IsFailed)
+        || (!HasRunning && Subagents.Any(static s => s.IsFailed));
 
     public bool HasPaused => WorkflowTasks.Any(static t => t.IsPaused);
 
@@ -523,8 +561,10 @@ public sealed partial class AwActivityTrayState : ObservableObject
 
             if (HasSubagents)
             {
-                var runningSubagents = Subagents.Count(static s => s.IsRunning);
-                parts.Add(AppLangResources.Format(AppLangResourceKind.AgentGuiActivityTraySubagentsSummary, runningSubagents, Subagents.Count));
+                parts.Add(AppLangResources.Format(
+                    AppLangResourceKind.AgentGuiActivityTraySubagentsSummary,
+                    Subagents.Count(static s => s.IsDone),
+                    Subagents.Count));
             }
 
             if (HasBackgroundShells)
@@ -545,8 +585,11 @@ public sealed partial class AwActivityTrayState : ObservableObject
             {
                 var runningCollab = CollabSessions.Count(static c => c.IsRunning);
                 parts.Add(runningCollab > 0
-                    ? AppLangResources.Format(AppLangResourceKind.AgentGuiActivityTrayCollabRunningSummary, runningCollab)
-                    : AppLangResources.Format(AppLangResourceKind.AgentGuiActivityTrayCollabCountSummary, CollabSessions.Count));
+                    ? AppLangResources.Format(AppLangResourceKind.AgentGuiActivityTrayCollabRunningSummary, runningCollab, CollabSessions.Count)
+                    : AppLangResources.Format(
+                        AppLangResourceKind.AgentGuiActivityTrayCollabCountSummary,
+                        CollabSessions.Count(static c => !c.IsWaiting),
+                        CollabSessions.Count));
             }
 
             return string.Join(" · ", parts);
@@ -600,6 +643,56 @@ public sealed partial class AwActivityTrayState : ObservableObject
         NotifyDerivedChanged();
     }
 
+    public bool DismissBackgroundShell(string id)
+    {
+        var existing = BackgroundShells.FirstOrDefault(x =>
+            string.Equals(x.Id, id, StringComparison.Ordinal)
+            || (!string.IsNullOrWhiteSpace(x.TaskId) && string.Equals(x.TaskId, id, StringComparison.Ordinal))
+            || (!string.IsNullOrWhiteSpace(x.ToolCallId) && string.Equals(x.ToolCallId, id, StringComparison.Ordinal)));
+        if (existing is null)
+        {
+            return false;
+        }
+
+        BackgroundShells.Remove(existing);
+        NotifyDerivedChanged();
+        return true;
+    }
+
+    /// <summary>Marks background shells and tasks as stopped once the agent process that ran them is gone.</summary>
+    public void StopBackgroundWork()
+    {
+        var changed = false;
+        for (var i = 0; i < BackgroundShells.Count; i++)
+        {
+            if (BackgroundShells[i].IsRunning || BackgroundShells[i].IsStatusUnknown)
+            {
+                BackgroundShells[i] = BackgroundShells[i] with
+                {
+                    IsRunning = false,
+                    Status = "session_ended",
+                    StatusText = AppLangResources.Get(AppLangResourceKind.AgentGuiBgBashSessionEnded),
+                    Port = null,
+                };
+                changed = true;
+            }
+        }
+
+        for (var i = 0; i < BackgroundActivities.Count; i++)
+        {
+            if (BackgroundActivities[i].IsRunning)
+            {
+                BackgroundActivities[i] = BackgroundActivities[i] with { State = "stopped" };
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            NotifyDerivedChanged();
+        }
+    }
+
     /// <summary>
     /// Transitions any remaining <c>in_progress</c> workflow tasks to <c>paused</c> when the active turn ends,
     /// cancels, fails, disconnects, or finishes replay so idle checklists stop spinning while preserving position (#433).
@@ -626,26 +719,171 @@ public sealed partial class AwActivityTrayState : ObservableObject
 
     public void NotifyDerivedChanged()
     {
-        OnPropertyChanged(nameof(HasAny));
-        OnPropertyChanged(nameof(HasRunning));
-        OnPropertyChanged(nameof(HasFailed));
-        OnPropertyChanged(nameof(HasPaused));
-        OnPropertyChanged(nameof(IsMuted));
-        OnPropertyChanged(nameof(HasBackgroundActivities));
-        OnPropertyChanged(nameof(HasSubagents));
-        OnPropertyChanged(nameof(SelectedSubagent));
-        OnPropertyChanged(nameof(HasWorkflowTasks));
-        OnPropertyChanged(nameof(IsOnlyWorkflowTasks));
-        OnPropertyChanged(nameof(IsAllWorkflowTasksCompleted));
-        OnPropertyChanged(nameof(ActiveWorkflowTaskTitle));
-        OnPropertyChanged(nameof(ShowCollapsedActiveTaskPreview));
-        OnPropertyChanged(nameof(ShowHeaderSummary));
-        OnPropertyChanged(nameof(WorkflowCompletedCount));
-        OnPropertyChanged(nameof(WorkflowTotalCount));
-        OnPropertyChanged(nameof(WorkflowProgressFraction));
-        OnPropertyChanged(nameof(WorkflowProgressBadgeText));
-        OnPropertyChanged(nameof(Title));
-        OnPropertyChanged(nameof(SummaryText));
+        var hasSubagents = HasSubagents;
+        var hasBackgroundShells = HasBackgroundShells;
+        var hasBackgroundActivities = HasBackgroundActivities;
+        var hasCollabSessions = HasCollabSessions;
+        var hasWorkflowTasks = HasWorkflowTasks;
+        var hasAny = hasSubagents || hasBackgroundShells || hasBackgroundActivities || hasCollabSessions || hasWorkflowTasks;
+        var hasRunning = hasAny && HasRunning;
+        var hasFailed = hasAny && HasFailed;
+        var hasPaused = hasWorkflowTasks && HasPaused;
+        var isMuted = hasAny && !hasRunning && !hasFailed;
+        var selectedSubagent = SelectedSubagent;
+        var isOnlyWorkflowTasks = hasWorkflowTasks && !hasSubagents && !hasBackgroundShells && !hasBackgroundActivities && !hasCollabSessions;
+        var workflowTotalCount = WorkflowTasks.Count;
+        var workflowCompletedCount = workflowTotalCount > 0 ? WorkflowCompletedCount : 0;
+        var isAllWorkflowTasksCompleted = hasWorkflowTasks && workflowCompletedCount == workflowTotalCount && !hasFailed;
+        var activeWorkflowTaskTitle = hasWorkflowTasks ? ActiveWorkflowTaskTitle : string.Empty;
+        var showCollapsedActiveTaskPreview = isOnlyWorkflowTasks && !IsExpanded && !string.IsNullOrWhiteSpace(activeWorkflowTaskTitle);
+        var title = hasAny ? Title : string.Empty;
+        var summaryText = hasAny ? SummaryText : string.Empty;
+        var showHeaderSummary = !isOnlyWorkflowTasks && !string.IsNullOrEmpty(summaryText);
+        var workflowProgressFraction = workflowTotalCount > 0
+            ? Math.Clamp((double)workflowCompletedCount / workflowTotalCount, 0.0, 1.0)
+            : 0.0;
+        var workflowProgressBadgeText = workflowTotalCount > 0
+            ? $"{workflowCompletedCount.ToString(CultureInfo.InvariantCulture)}/{workflowTotalCount.ToString(CultureInfo.InvariantCulture)}"
+            : string.Empty;
+
+        if (_lastHasAny != hasAny)
+        {
+            _lastHasAny = hasAny;
+            OnPropertyChanged(nameof(HasAny));
+        }
+
+        if (_lastHasRunning != hasRunning)
+        {
+            _lastHasRunning = hasRunning;
+            OnPropertyChanged(nameof(HasRunning));
+        }
+
+        var hasBackgroundWork = hasAny && HasBackgroundWork;
+        if (_lastHasBackgroundWork != hasBackgroundWork)
+        {
+            _lastHasBackgroundWork = hasBackgroundWork;
+            OnPropertyChanged(nameof(HasBackgroundWork));
+        }
+
+        if (_lastHasFailed != hasFailed)
+        {
+            _lastHasFailed = hasFailed;
+            OnPropertyChanged(nameof(HasFailed));
+        }
+
+        if (_lastHasPaused != hasPaused)
+        {
+            _lastHasPaused = hasPaused;
+            OnPropertyChanged(nameof(HasPaused));
+        }
+
+        if (_lastIsMuted != isMuted)
+        {
+            _lastIsMuted = isMuted;
+            OnPropertyChanged(nameof(IsMuted));
+        }
+
+        if (_lastHasBackgroundActivities != hasBackgroundActivities)
+        {
+            _lastHasBackgroundActivities = hasBackgroundActivities;
+            OnPropertyChanged(nameof(HasBackgroundActivities));
+        }
+
+        if (_lastHasSubagents != hasSubagents)
+        {
+            _lastHasSubagents = hasSubagents;
+            OnPropertyChanged(nameof(HasSubagents));
+        }
+
+        if (_lastHasBackgroundShells != hasBackgroundShells)
+        {
+            _lastHasBackgroundShells = hasBackgroundShells;
+            OnPropertyChanged(nameof(HasBackgroundShells));
+        }
+
+        if (_lastHasCollabSessions != hasCollabSessions)
+        {
+            _lastHasCollabSessions = hasCollabSessions;
+            OnPropertyChanged(nameof(HasCollabSessions));
+        }
+
+        if (!Equals(_lastSelectedSubagent, selectedSubagent))
+        {
+            _lastSelectedSubagent = selectedSubagent;
+            OnPropertyChanged(nameof(SelectedSubagent));
+        }
+
+        if (_lastHasWorkflowTasks != hasWorkflowTasks)
+        {
+            _lastHasWorkflowTasks = hasWorkflowTasks;
+            OnPropertyChanged(nameof(HasWorkflowTasks));
+        }
+
+        if (_lastIsOnlyWorkflowTasks != isOnlyWorkflowTasks)
+        {
+            _lastIsOnlyWorkflowTasks = isOnlyWorkflowTasks;
+            OnPropertyChanged(nameof(IsOnlyWorkflowTasks));
+        }
+
+        if (_lastIsAllWorkflowTasksCompleted != isAllWorkflowTasksCompleted)
+        {
+            _lastIsAllWorkflowTasksCompleted = isAllWorkflowTasksCompleted;
+            OnPropertyChanged(nameof(IsAllWorkflowTasksCompleted));
+        }
+
+        if (!string.Equals(_lastActiveWorkflowTaskTitle, activeWorkflowTaskTitle, StringComparison.Ordinal))
+        {
+            _lastActiveWorkflowTaskTitle = activeWorkflowTaskTitle;
+            OnPropertyChanged(nameof(ActiveWorkflowTaskTitle));
+        }
+
+        if (_lastShowCollapsedActiveTaskPreview != showCollapsedActiveTaskPreview)
+        {
+            _lastShowCollapsedActiveTaskPreview = showCollapsedActiveTaskPreview;
+            OnPropertyChanged(nameof(ShowCollapsedActiveTaskPreview));
+        }
+
+        if (_lastShowHeaderSummary != showHeaderSummary)
+        {
+            _lastShowHeaderSummary = showHeaderSummary;
+            OnPropertyChanged(nameof(ShowHeaderSummary));
+        }
+
+        if (_lastWorkflowCompletedCount != workflowCompletedCount)
+        {
+            _lastWorkflowCompletedCount = workflowCompletedCount;
+            OnPropertyChanged(nameof(WorkflowCompletedCount));
+        }
+
+        if (_lastWorkflowTotalCount != workflowTotalCount)
+        {
+            _lastWorkflowTotalCount = workflowTotalCount;
+            OnPropertyChanged(nameof(WorkflowTotalCount));
+        }
+
+        if (!_lastWorkflowProgressFraction.Equals(workflowProgressFraction))
+        {
+            _lastWorkflowProgressFraction = workflowProgressFraction;
+            OnPropertyChanged(nameof(WorkflowProgressFraction));
+        }
+
+        if (!string.Equals(_lastWorkflowProgressBadgeText, workflowProgressBadgeText, StringComparison.Ordinal))
+        {
+            _lastWorkflowProgressBadgeText = workflowProgressBadgeText;
+            OnPropertyChanged(nameof(WorkflowProgressBadgeText));
+        }
+
+        if (!string.Equals(_lastTitle, title, StringComparison.Ordinal))
+        {
+            _lastTitle = title;
+            OnPropertyChanged(nameof(Title));
+        }
+
+        if (!string.Equals(_lastSummaryText, summaryText, StringComparison.Ordinal))
+        {
+            _lastSummaryText = summaryText;
+            OnPropertyChanged(nameof(SummaryText));
+        }
     }
 }
 
@@ -733,6 +971,14 @@ public sealed partial class AwToolCallStep : ObservableObject
     /// <summary>First diff or location path reported for the tool (fallback display title).</summary>
     [ObservableProperty]
     private string _primaryPath = string.Empty;
+
+    /// <summary>Optional local image file path explicitly returned by the tool (e.g. inline tool image content).</summary>
+    [ObservableProperty]
+    private string? _imagePath;
+
+    /// <summary>True when <see cref="ImagePath"/> was materialized locally from inline image bytes.</summary>
+    [ObservableProperty]
+    private bool _hasInlineImage;
 
     public ObservableCollection<AwDiffLine> DiffLines { get; } = [];
 
@@ -1059,6 +1305,9 @@ public sealed partial class AwApprovalCardState : ObservableObject
 
     public bool HasPlanMarkdown => !string.IsNullOrWhiteSpace(PlanMarkdown);
 
+    // Cached rendered height of the plan MarkdownView across ItemsRepeater mount/unmount cycles.
+    internal double LastMeasuredPlanHeight { get; set; }
+
     public bool HasWarningMessage => !string.IsNullOrWhiteSpace(WarningMessage);
 
     public bool HasForwardedChannelNotice => !string.IsNullOrWhiteSpace(ForwardedChannelNotice);
@@ -1153,17 +1402,21 @@ public static class AwTimelinePathContextHelper
         Action<FilePathReference>? onCopyPath = null,
         Action<FilePathReference>? onRevealPath = null,
         Action<FilePathReference>? onOpenPath = null,
-        Func<string, bool>? pathExists = null)
+        Func<string, bool>? pathExists = null,
+        string? hoveredLinkUrl = null,
+        string? selectedText = null,
+        bool allowTextScan = true)
     {
         var items = new List<ArcMenuItem>(5);
 
-        if (!string.IsNullOrEmpty(messageText))
+        var copyPayload = !string.IsNullOrEmpty(selectedText) ? selectedText : messageText;
+        if (!string.IsNullOrEmpty(copyPayload))
         {
             items.Add(new ArcMenuItem(
                 Id: "copy-message",
                 Label: AppLangResources.Get(AppLangResourceKind.TextMenuCopy),
                 Icon: ArcIcons.Copy,
-                OnClick: () => onCopyText?.Invoke(messageText)));
+                OnClick: () => onCopyText?.Invoke(copyPayload)));
         }
 
         if (!localPathActionsEnabled)
@@ -1171,10 +1424,11 @@ public static class AwTimelinePathContextHelper
             return items;
         }
 
-        var detected = FilePathDetector.FindFirst(
-            messageText,
-            workingDirectory,
-            pathExists ?? (static p => File.Exists(p) || Directory.Exists(p)));
+        var exists = pathExists ?? (static p => File.Exists(p) || Directory.Exists(p));
+        // Prefer the exact link currently under the pointer (works while streaming and across multi-link messages, #409)
+        // before falling back to scanning the message text.
+        var detected = FilePathDetector.ResolveTarget(hoveredLinkUrl, workingDirectory, exists)
+            ?? (allowTextScan ? FilePathDetector.FindFirst(messageText, workingDirectory, exists) : null);
 
         if (detected is null)
         {
@@ -1226,6 +1480,10 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
 
     [ObservableProperty]
     private string _timestampText = string.Empty;
+
+    public DateTimeOffset? TimestampUtc { get; set; }
+
+    public bool HasTimestamp => !string.IsNullOrWhiteSpace(TimestampText);
 
     [ObservableProperty]
     private string _text = string.Empty;
@@ -1287,12 +1545,6 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
     [ObservableProperty]
     private bool _isGuest;
 
-    [ObservableProperty]
-    private bool _isCollabTaskMessage;
-
-    [ObservableProperty]
-    private bool _isCollabSignal;
-
     public DateTimeOffset? WorkGroupStartedAtUtc { get; set; }
 
     public ObservableCollection<AwQuoteChip> SentQuotes { get; } = [];
@@ -1301,7 +1553,68 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
 
     public ObservableCollection<AwToolCallStep> ToolCalls { get; } = [];
 
-    public bool HasSentQuotes => SentQuotes.Count > 0;
+    public bool HasSentQuotes => SentQuotes.Count > 0 || GetParsedQuotedPrompt().HasQuotes;
+
+    public IReadOnlyList<AwQuoteChip> EffectiveSentQuotes =>
+        SentQuotes.Count > 0 ? SentQuotes : GetParsedQuotedPrompt().Quotes;
+
+    private string? _cachedParsedSource;
+    private AwTimelineItemKind _cachedParsedKind;
+    private bool _cachedParsedIsCollab;
+    private AwParsedQuotePrompt? _cachedParsedPrompt;
+
+    private string? _collabSource;
+    private CollabEnvelope? _collab;
+
+    /// <summary>
+    /// The collaboration envelope of a turn another session injected, or null when the user typed it. Such a turn has the
+    /// user role on the wire, but renders as its own card and cannot be edited, reused or forked as a user prompt.
+    /// </summary>
+    public CollabEnvelope? Collab
+    {
+        get
+        {
+            if (Kind != AwTimelineItemKind.User)
+            {
+                return null;
+            }
+
+            if (!ReferenceEquals(_collabSource, Text))
+            {
+                _collab = CollabEnvelope.TryParse(VisibleUserText);
+                _collabSource = Text;
+            }
+
+            return _collab;
+        }
+    }
+
+    public bool IsCollabMessage => Collab is not null;
+
+    private AwParsedQuotePrompt GetParsedQuotedPrompt()
+    {
+        var isCollab = IsCollabMessage;
+        if (Kind != AwTimelineItemKind.User || isCollab)
+        {
+            return AwParsedQuotePrompt.Empty;
+        }
+
+        var source = VisibleUserText;
+        if (_cachedParsedPrompt is not null
+            && string.Equals(_cachedParsedSource, source, StringComparison.Ordinal)
+            && _cachedParsedKind == Kind
+            && _cachedParsedIsCollab == isCollab)
+        {
+            return _cachedParsedPrompt;
+        }
+
+        var parsed = AwComposerState.SplitQuotedPrompt(source);
+        _cachedParsedSource = source;
+        _cachedParsedKind = Kind;
+        _cachedParsedIsCollab = isCollab;
+        _cachedParsedPrompt = parsed;
+        return parsed;
+    }
 
     public bool HasLiveNotice => !string.IsNullOrWhiteSpace(LiveNoticeText);
 
@@ -1318,6 +1631,32 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
     public string WorkGroupWaitingText => HasWaitingWorkSteps
         ? AppLangResources.Get(AppLangResourceKind.AgentGuiWorkWaiting)
         : string.Empty;
+
+    partial void OnLiveNoticeTextChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasLiveNotice));
+    }
+
+    public void SetLiveNotice(string? text)
+    {
+        var normalized = string.IsNullOrWhiteSpace(text) ? string.Empty : text.Trim();
+        if (string.Equals(LiveNoticeText, normalized, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        LiveNoticeText = normalized;
+    }
+
+    public void ClearLiveNotice()
+    {
+        if (string.IsNullOrEmpty(LiveNoticeText))
+        {
+            return;
+        }
+
+        LiveNoticeText = string.Empty;
+    }
 
     partial void OnWorkGroupDurationTextChanged(string value)
     {
@@ -1498,6 +1837,7 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
             && cluster.StepCount > 0
             && ReferenceEquals(cluster.Steps[^1], thought))
         {
+            ClearLiveNotice();
             thought.AppendThought(delta);
             _isWritingReply = false;
             return thought;
@@ -1508,6 +1848,7 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
             return null;
         }
 
+        ClearLiveNotice();
         SealActiveMarkdown();
         _activeThoughtStep?.FinishThought();
         var tail = EnsureTailWorkCluster();
@@ -1529,6 +1870,7 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
             return null;
         }
 
+        ClearLiveNotice();
         _activeThoughtStep?.FinishThought();
         _activeThoughtStep = null;
         SealActiveMarkdown();
@@ -1549,6 +1891,7 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
             return;
         }
 
+        ClearLiveNotice();
         _isWritingReply = false;
         SyncLiveTicker();
     }
@@ -1605,6 +1948,7 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
             isNew = true;
         }
 
+        ClearLiveNotice();
         var changed = isNew;
         if (!HasAnyRunningTool() && !_isWritingReply)
         {
@@ -1691,6 +2035,7 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
         _activeMarkdownSegment = null;
         _activeCluster = null;
         _isWritingReply = false;
+        ClearLiveNotice();
         BumpSegments();
     }
 
@@ -2025,7 +2370,7 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
                 return false;
             }
 
-            var visible = VisibleUserText;
+            var visible = UserBodyText;
             if (visible.Length > 420)
             {
                 return true;
@@ -2050,6 +2395,34 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
     /// </summary>
     public string VisibleUserText => StripInternalPromptWrappers(Text);
 
+    /// <summary>
+    /// User-authored body text with leading quoted blocks extracted into <see cref="EffectiveSentQuotes"/>,
+    /// so sent quote blocks render in their own quote component rather than raw blockquote text.
+    /// </summary>
+    public string UserBodyText
+    {
+        get
+        {
+            if (Kind != AwTimelineItemKind.User)
+            {
+                return VisibleUserText;
+            }
+
+            if (Collab is { } collab)
+            {
+                return collab.DisplayText;
+            }
+
+            var parsed = GetParsedQuotedPrompt();
+            return parsed.HasQuotes ? parsed.Body : VisibleUserText;
+        }
+    }
+
+    public bool HasUserBodyText => !string.IsNullOrEmpty(UserBodyText);
+
+    /// <summary>Built-in skills the user attached to this message.</summary>
+    public IReadOnlyList<string> SentSkills => Kind == AwTimelineItemKind.User ? AwBuiltinSkills.Read(Text) : [];
+
     public string EffectiveSearchableText =>
         !string.IsNullOrEmpty(Text) ? VisibleUserText : MarkdownText;
 
@@ -2064,8 +2437,11 @@ public sealed partial class AwTimelineMessageItem : ObservableObject
         text = StripTagBlock(text, "<octopus-edited-context>", "</octopus-edited-context>");
         text = StripTagBlock(text, "<session_handoff>", "</session_handoff>");
         text = StripTagBlock(text, "<octopus-mentions>", "</octopus-mentions>");
-        text = text.Trim();
-        return string.IsNullOrEmpty(text) ? raw.Trim() : text;
+        var written = AwBuiltinSkills.Strip(text);
+        // A skill sent with nothing but attachments has no text of its own; do not show the reminder instead.
+        var hadSkill = written.Length != text.Length;
+        text = written.Trim();
+        return string.IsNullOrEmpty(text) && !hadSkill ? raw.Trim() : text;
     }
 
     public static string BuildCollapsedUserPreview(string visible)
@@ -2131,7 +2507,7 @@ public sealed record AwAttachmentChip(
     public bool HasThumbnail =>
         IsImage
         && !string.IsNullOrWhiteSpace(FullPath)
-        && AwAgentGuiStyles.TryLoadAttachmentImage(FullPath) is not null;
+        && (AwPastedImages.FindSave(FullPath) is not null || AwAgentGuiStyles.TryLoadAttachmentImage(FullPath) is not null);
 
     public bool ShowPlainChip => !HasThumbnail;
 
@@ -2194,6 +2570,11 @@ public enum AwMentionCategory
     Commands,
 }
 
+public sealed record AwPluginContextMentionReference(
+    string ProviderId,
+    string ItemId,
+    string DisplayLabel);
+
 public sealed record AwMentionRow(
     string Id,
     string Title,
@@ -2205,7 +2586,11 @@ public sealed record AwMentionRow(
     string? FileIconKey = null,
     bool IsCategoryEntry = false,
     bool IsRunning = false,
-    string? PluginSlashCommandId = null);
+    string? PluginSlashCommandId = null,
+    bool IsBuiltIn = false,
+    string? SkillName = null,
+    string? PluginContextProviderId = null,
+    string? PluginContextItemId = null);
 
 public enum AwMentionDisplayRowKind
 {
@@ -2611,9 +2996,11 @@ public sealed partial class AwMentionPickerState : ObservableObject
             var q = Query.Trim();
             if (Mode == AwMentionPickerMode.SlashCommand)
             {
-                return AllItems
-                    .Where(r => r.Category == AwMentionCategory.Commands && MatchesQuery(r, q))
+                var slashRows = GetBuiltInSlashCommandRows()
+                    .Where(r => MatchesQuery(r, q))
                     .ToList();
+                slashRows.AddRange(AllItems.Where(r => r.Category == AwMentionCategory.Commands && MatchesQuery(r, q)));
+                return slashRows;
             }
 
             var buckets = BucketMentionItems(q);
@@ -2736,7 +3123,18 @@ public sealed partial class AwMentionPickerState : ObservableObject
         return 0;
     }
 
+    private IReadOnlyList<AwMentionRow> _pluginContextItems = [];
+
     public Func<IReadOnlyList<AwMentionRow>>? PluginSlashCommandsProvider { get; set; }
+
+    public void SetPluginContextItems(IReadOnlyList<AwMentionRow> items)
+    {
+        _pluginContextItems = items ?? [];
+        if (Mode == AwMentionPickerMode.Mention)
+        {
+            NotifyDerivedProperties();
+        }
+    }
 
     public void NotifySlashCommandsChanged()
     {
@@ -2746,9 +3144,55 @@ public sealed partial class AwMentionPickerState : ObservableObject
         }
     }
 
+    /// <summary>Off where the agent runs on another computer.</summary>
+    public bool OffersSkills { get; set; } = true;
+
+    private IEnumerable<AwMentionRow> GetBuiltInSlashCommandRows()
+    {
+        yield return new AwMentionRow(
+            Id: "builtin-sessions",
+            Title: "/sessions",
+            InsertText: "/sessions",
+            Category: AwMentionCategory.Commands,
+            Subtitle: AppLangResources.Get(AppLangResourceKind.AgentGuiSlashSessionsDescription),
+            IsBuiltIn: true);
+        if (OffersSkills)
+        {
+            foreach (var skill in AwBuiltinSkills.All)
+            {
+                yield return new AwMentionRow(
+                    Id: "skill-" + skill,
+                    Title: "/" + skill,
+                    InsertText: "/" + skill,
+                    Category: AwMentionCategory.Commands,
+                    Subtitle: AwBuiltinSkills.Describe(skill),
+                    IsBuiltIn: true,
+                    SkillName: skill);
+            }
+        }
+    }
+
     private List<AwMentionDisplayRow> BuildSlashCommandDisplayRows(string query)
     {
         var rows = new List<AwMentionDisplayRow>();
+        foreach (var item in GetBuiltInSlashCommandRows())
+        {
+            if (!MatchesQuery(item, query))
+            {
+                continue;
+            }
+
+            rows.Add(new AwMentionDisplayRow(
+                Key: "builtin:" + item.Id,
+                Kind: AwMentionDisplayRowKind.Suggestion,
+                Category: AwMentionCategory.Commands,
+                Title: item.Title,
+                Subtitle: item.Subtitle,
+                BadgeText: item.BadgeText,
+                Source: item,
+                IsSlashCommand: true));
+        }
+
         foreach (var item in AllItems)
         {
             if (item.Category != AwMentionCategory.Commands || !MatchesQuery(item, query))
@@ -2814,6 +3258,14 @@ public sealed partial class AwMentionPickerState : ObservableObject
             if (buckets.TryGetValue(item.Category, out var list))
             {
                 list.Add(item);
+            }
+        }
+
+        if (_pluginContextItems.Count > 0 && buckets.TryGetValue(AwMentionCategory.Plugins, out var pluginBucket))
+        {
+            for (var i = 0; i < _pluginContextItems.Count; i++)
+            {
+                pluginBucket.Add(_pluginContextItems[i]);
             }
         }
 
@@ -3300,7 +3752,39 @@ public sealed record AwPermissionStop(
     string Id,
     string Label,
     string Description,
-    bool IsDanger = false);
+    bool IsDanger = false)
+{
+    /// <summary>
+    /// The stops for the unified permission modes in <paramref name="modes"/> (all of them when null), in slider order.
+    /// </summary>
+    public static IReadOnlyList<AwPermissionStop> For(IReadOnlyCollection<string>? modes)
+    {
+        AwPermissionStop[] all =
+        [
+            new("default", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermDefault),
+                AppLangResources.Get(AppLangResourceKind.PermissionDefaultDesc)),
+            new("acceptEdits", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermAcceptEdits),
+                AppLangResources.Get(AppLangResourceKind.PermissionAcceptEditsDesc)),
+            new("plan", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermPlan),
+                AppLangResources.Get(AppLangResourceKind.PermissionPlanDesc)),
+            new("auto", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermAuto),
+                AppLangResources.Get(AppLangResourceKind.PermissionAutoDesc)),
+            new("dontAsk", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermDontAsk),
+                AppLangResources.Get(AppLangResourceKind.PermissionDontAskDesc)),
+            new("bypassPermissions", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermFull),
+                AppLangResources.Get(AppLangResourceKind.PermissionFullDesc), IsDanger: true),
+        ];
+
+        if (modes is null)
+        {
+            return all;
+        }
+
+        AwPermissionStop[] offered =
+            [.. all.Where(stop => modes.Contains(stop.Id == "bypassPermissions" ? PermissionModes.Full : stop.Id))];
+        return offered.Length > 0 ? offered : all;
+    }
+}
 
 public sealed record AwEngineTabItem(
     string Id,
@@ -3324,6 +3808,15 @@ public sealed record AwEngineModelItem(
     string? ModelIconKey = null,
     bool IsPinned = false,
     bool IsSelected = false);
+
+/// <summary>One section of the engine picker model list: pinned favorites or models of one agent/provider.</summary>
+public sealed record AwEngineModelGroup(
+    string Key,
+    string EngineId,
+    string Title,
+    string? Subtitle,
+    bool IsPinnedGroup,
+    IReadOnlyList<AwEngineModelItem> Models);
 
 public sealed partial class AwEnginePickerState : ObservableObject
 {
@@ -3401,7 +3894,15 @@ public sealed partial class AwEnginePickerState : ObservableObject
 
     public ObservableCollection<string> EffortLabels { get; } = ["Low", "Medium", "High", "Max"];
 
-    public IReadOnlyList<AwEngineModelItem> FilteredModels
+    /// <summary>Models in display order: pinned favorites first, then grouped by agent and provider.</summary>
+    public IReadOnlyList<AwEngineModelItem> FilteredModels => FilteredModelGroups.SelectMany(static g => g.Models).ToList();
+
+    /// <summary>
+    /// Models split into visible sections. Pinned favorites form the first section when present; the remaining models
+    /// are grouped by agent and, when the rows come from different providers (for example OpenCode with several
+    /// configured providers), by provider so a long search result list stays readable.
+    /// </summary>
+    public IReadOnlyList<AwEngineModelGroup> FilteredModelGroups
     {
         get
         {
@@ -3422,27 +3923,121 @@ public sealed partial class AwEnginePickerState : ObservableObject
                 items = items.Where(m =>
                     m.Label.Contains(q, StringComparison.OrdinalIgnoreCase)
                     || m.Id.Contains(q, StringComparison.OrdinalIgnoreCase)
-                    || (m.Description?.Contains(q, StringComparison.OrdinalIgnoreCase) == true));
+                    || (m.Description?.Contains(q, StringComparison.OrdinalIgnoreCase) == true)
+                    || (m.Meta?.Contains(q, StringComparison.OrdinalIgnoreCase) == true)
+                    || EngineNameOf(m.EngineId).Contains(q, StringComparison.OrdinalIgnoreCase));
             }
 
-            return items.OrderByDescending(static m => m.IsPinned).ToList();
+            var visible = items.ToList();
+            if (visible.Count == 0)
+            {
+                return [];
+            }
+
+            var groups = new List<AwEngineModelGroup>();
+            var pinned = visible.Where(static m => m.IsPinned).ToList();
+            if (pinned.Count > 0)
+            {
+                groups.Add(new AwEngineModelGroup("pinned", string.Empty, string.Empty, null, IsPinnedGroup: true, pinned));
+            }
+
+            var bucketOrder = new List<string>();
+            var buckets = new Dictionary<string, (string EngineId, string Provider, List<AwEngineModelItem> Models)>(StringComparer.Ordinal);
+            foreach (var model in visible)
+            {
+                if (model.IsPinned)
+                {
+                    continue;
+                }
+
+                var provider = ResolveModelProviderTag(model);
+                var key = $"{model.EngineId.Trim().ToLowerInvariant()}\u001f{provider.ToLowerInvariant()}";
+                if (!buckets.TryGetValue(key, out var bucket))
+                {
+                    bucket = (model.EngineId, provider, []);
+                    buckets[key] = bucket;
+                    bucketOrder.Add(key);
+                }
+
+                bucket.Models.Add(model);
+            }
+
+            foreach (var key in bucketOrder)
+            {
+                var bucket = buckets[key];
+                var engineName = EngineNameOf(bucket.EngineId);
+                var title = bucket.Provider.Length > 0 ? bucket.Provider : engineName;
+                var subtitle = bucket.Provider.Length > 0
+                    && !string.Equals(bucket.Provider, engineName, StringComparison.OrdinalIgnoreCase)
+                        ? engineName
+                        : null;
+                groups.Add(new AwEngineModelGroup(key, bucket.EngineId, title, subtitle, IsPinnedGroup: false, bucket.Models));
+            }
+
+            return groups;
         }
+    }
+
+    private string EngineNameOf(string engineId)
+    {
+        foreach (var engine in Engines)
+        {
+            if (string.Equals(engine.Id, engineId, StringComparison.OrdinalIgnoreCase))
+            {
+                return string.IsNullOrWhiteSpace(engine.Name) ? engine.Id : engine.Name;
+            }
+        }
+
+        return engineId;
+    }
+
+    /// <summary>
+    /// Provider/source label used to group rows. Native catalogs often prefix display names as
+    /// <c>provider / model</c>; OpenCode-style ids also start with <c>provider/</c>. Managed provider models use the
+    /// provider name kept in <see cref="AwEngineModelItem.Meta"/>.
+    /// </summary>
+    private static string ResolveModelProviderTag(AwEngineModelItem model)
+    {
+        var label = model.Label ?? string.Empty;
+        var labelSlash = label.IndexOf(" / ", StringComparison.Ordinal);
+        if (labelSlash > 0)
+        {
+            return label[..labelSlash].Trim();
+        }
+
+        var id = model.Id ?? string.Empty;
+        var idSlash = id.IndexOf('/');
+        if (idSlash > 0)
+        {
+            return id[..idSlash].Trim();
+        }
+
+        return string.IsNullOrWhiteSpace(model.Meta) ? string.Empty : model.Meta.Trim();
+    }
+
+    private void NotifyModelListChanged()
+    {
+        OnPropertyChanged(nameof(FilteredModelGroups));
+        OnPropertyChanged(nameof(FilteredModels));
     }
 
     public void ToggleFavorites()
     {
         IsFavoritesMode = !IsFavoritesMode;
-        OnPropertyChanged(nameof(FilteredModels));
+        NotifyModelListChanged();
     }
 
-    public bool TogglePin(string modelId)
+    /// <summary>Pins or unpins one model of <paramref name="engineId"/>; the same id under another agent is untouched.</summary>
+    public bool TogglePin(string engineId, string modelId)
     {
         for (var i = 0; i < Models.Count; i++)
         {
-            if (string.Equals(Models[i].Id, modelId, StringComparison.Ordinal))
+            if (string.Equals(Models[i].Id, modelId, StringComparison.Ordinal)
+                && (string.IsNullOrWhiteSpace(engineId)
+                    || string.Equals(Models[i].EngineId, engineId, StringComparison.OrdinalIgnoreCase)))
             {
                 Models[i] = Models[i] with { IsPinned = !Models[i].IsPinned };
-                OnPropertyChanged(nameof(FilteredModels));
+                NotifyModelListChanged();
                 return Models[i].IsPinned;
             }
         }
@@ -3450,19 +4045,44 @@ public sealed partial class AwEnginePickerState : ObservableObject
         return false;
     }
 
-    public void SelectModel(string modelId)
+    /// <summary>Synchronizes the pinned flag of one model without toggling, e.g. across sibling tabs.</summary>
+    public bool SetPin(string engineId, string modelId, bool isPinned)
+    {
+        for (var i = 0; i < Models.Count; i++)
+        {
+            if (string.Equals(Models[i].Id, modelId, StringComparison.Ordinal)
+                && (string.IsNullOrWhiteSpace(engineId)
+                    || string.Equals(Models[i].EngineId, engineId, StringComparison.OrdinalIgnoreCase)))
+            {
+                if (Models[i].IsPinned != isPinned)
+                {
+                    Models[i] = Models[i] with { IsPinned = isPinned };
+                    NotifyModelListChanged();
+                    return true;
+                }
+
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    public void SelectModel(string modelId, string? engineId = null)
     {
         SelectedModelId = modelId;
         for (var i = 0; i < Models.Count; i++)
         {
-            var isSel = string.Equals(Models[i].Id, modelId, StringComparison.Ordinal);
+            var isSel = string.Equals(Models[i].Id, modelId, StringComparison.Ordinal)
+                && (string.IsNullOrWhiteSpace(engineId)
+                    || string.Equals(Models[i].EngineId, engineId, StringComparison.OrdinalIgnoreCase));
             if (Models[i].IsSelected != isSel)
             {
                 Models[i] = Models[i] with { IsSelected = isSel };
             }
         }
 
-        OnPropertyChanged(nameof(FilteredModels));
+        NotifyModelListChanged();
     }
 }
 
@@ -3481,11 +4101,29 @@ public sealed record AwQueuedPromptItem(
 
 public sealed partial class AwQueuedPromptsState : ObservableObject
 {
+    private bool _isHostVisible = true;
+
     [ObservableProperty]
     private bool _isQueuePaused;
 
     [ObservableProperty]
     private bool _isQueueExpanded = true;
+
+    public bool IsHostVisible => _isHostVisible;
+
+    public event EventHandler<bool>? HostVisibilityChanged;
+
+    internal void SetHostVisible(bool visible)
+    {
+        if (_isHostVisible == visible)
+        {
+            return;
+        }
+
+        _isHostVisible = visible;
+        OnPropertyChanged(nameof(IsHostVisible));
+        HostVisibilityChanged?.Invoke(this, visible);
+    }
 
     public ObservableCollection<AwQueuedPromptItem> QueuedPrompts { get; } = [];
 
@@ -3497,11 +4135,20 @@ public sealed partial class AwQueuedPromptsState : ObservableObject
     public string FirstQueuedPreview =>
         QueuedPrompts.Count > 0 ? QueuedPrompts[0].PreviewText : string.Empty;
 
-    public AwQueuedPromptItem Enqueue(AwComposerSendPayload payload)
+    public AwQueuedPromptItem Enqueue(AwComposerSendPayload payload) => Insert(QueuedPrompts.Count, payload);
+
+    /// <summary>Puts a prompt that could not be sent back in front of the ones still waiting.</summary>
+    public AwQueuedPromptItem EnqueueFirst(AwComposerSendPayload payload) => Insert(0, payload);
+
+    private AwQueuedPromptItem Insert(int index, AwComposerSendPayload payload)
     {
         ArgumentNullException.ThrowIfNull(payload);
         var raw = payload.Text ?? string.Empty;
-        var preview = AwAgentGuiTabState.BuildSingleLinePreview(raw, 120);
+        var parsed = AwComposerState.SplitQuotedPrompt(AwBuiltinSkills.Strip(raw));
+        var summarySource = !string.IsNullOrWhiteSpace(payload.RawText)
+            ? payload.RawText
+            : (parsed.HasBody ? parsed.Body : (parsed.HasQuotes ? parsed.Quotes[0].Text : raw));
+        var preview = AwAgentGuiTabState.BuildSingleLinePreview(summarySource, 120);
         if (string.IsNullOrWhiteSpace(preview) && payload.Attachments.Count > 0)
         {
             preview = string.Join(", ", payload.Attachments.Select(static a => a.Label));
@@ -3510,12 +4157,12 @@ public sealed partial class AwQueuedPromptsState : ObservableObject
         var item = new AwQueuedPromptItem(
             Id: "queued-" + Guid.NewGuid().ToString("N")[..8],
             PreviewText: preview,
-            FullTooltip: raw,
-            QuoteCount: payload.Quotes?.Count ?? 0,
+            FullTooltip: AwBuiltinSkills.Strip(raw),
+            QuoteCount: payload.Quotes?.Count ?? parsed.Quotes.Count,
             AttachmentCount: payload.Attachments.Count,
             Payload: payload);
 
-        QueuedPrompts.Add(item);
+        QueuedPrompts.Insert(index, item);
         NotifyChanged();
         return item;
     }
@@ -3671,6 +4318,8 @@ public sealed partial class AwScriptPreviewState : ObservableObject
 
 public sealed partial class AwComposerState : ObservableObject
 {
+    private bool _isHostVisible = true;
+
     public AwComposerState()
     {
         ModeChoices.CollectionChanged += (_, _) =>
@@ -3685,14 +4334,61 @@ public sealed partial class AwComposerState : ObservableObject
         };
     }
 
+    public bool IsHostVisible => _isHostVisible;
+
+    public event EventHandler<bool>? HostVisibilityChanged;
+
+    internal void SetHostVisible(bool visible)
+    {
+        if (_isHostVisible == visible)
+        {
+            return;
+        }
+
+        _isHostVisible = visible;
+        OnPropertyChanged(nameof(IsHostVisible));
+        HostVisibilityChanged?.Invoke(this, visible);
+    }
+
     [ObservableProperty]
     private string _agentId = "claude";
 
     [ObservableProperty]
     private string _agentName = "Claude";
 
+    /// <summary>
+    /// True while <see cref="SetSelectedModel"/> is updating the composer display for a cross-agent or cross-backend
+    /// switch so <see cref="Live.AwAcpSessionController"/> does not forward the new model to the outgoing transport.
+    /// </summary>
+    public bool IsSuppressingModelTransportSync { get; private set; }
+
+    public void SetSelectedModel(string modelId, string label, string iconKey, bool suppressTransportSync = false)
+    {
+        var previous = IsSuppressingModelTransportSync;
+        IsSuppressingModelTransportSync = suppressTransportSync;
+        try
+        {
+            SelectedModelId = modelId;
+            SelectedModelLabel = label;
+            SelectedModelIconKey = iconKey;
+            if (string.IsNullOrWhiteSpace(EnginePicker.SelectedEngineId)
+                || string.Equals(EnginePicker.SelectedEngineId, AgentId, StringComparison.OrdinalIgnoreCase))
+            {
+                EnginePicker.PreviewEffortModelLabel = string.IsNullOrWhiteSpace(label) ? modelId : label;
+                EnginePicker.PreviewEffortModelIconKey = !string.IsNullOrWhiteSpace(iconKey) ? iconKey : AgentId;
+            }
+        }
+        finally
+        {
+            IsSuppressingModelTransportSync = previous;
+        }
+    }
+
     [ObservableProperty]
     private string _runningBackendLabel = string.Empty;
+
+    [ObservableProperty]
+    private string _runningBackendRef = string.Empty;
 
     [ObservableProperty]
     private string _accountBadgeLabel = string.Empty;
@@ -3767,6 +4463,12 @@ public sealed partial class AwComposerState : ObservableObject
     private string? _selectedCustomAgentId;
 
     [ObservableProperty]
+    private string? _selectedUnifiedModeId;
+
+    [ObservableProperty]
+    private bool _showUnifiedModes;
+
+    [ObservableProperty]
     private string _selectedPermissionId = "default";
 
     [ObservableProperty]
@@ -3812,6 +4514,13 @@ public sealed partial class AwComposerState : ObservableObject
     public const int MaxComposerRows = 12;
     public const int DefaultComposerRows = 2;
 
+    // Row height and vertical padding the composer textarea is sized with. The scroll cap uses the same numbers so that
+    // "12 rows" means the same thing for the minimum height and for the point where the scrollbar appears.
+    public const int ComposerRowHeightPx = 22;
+    public const int ComposerVerticalPaddingPx = 20;
+
+    public static int ComposerHeightForRows(int rows) => (Math.Max(1, rows) * ComposerRowHeightPx) + ComposerVerticalPaddingPx;
+
     private int _composerRows = DefaultComposerRows;
 
     [ObservableProperty]
@@ -3837,6 +4546,18 @@ public sealed partial class AwComposerState : ObservableObject
 
     [ObservableProperty]
     private string? _promptSuggestionsStatusHint;
+
+    [ObservableProperty]
+    private bool _isEnhancingPrompt;
+
+    [ObservableProperty]
+    private string? _promptBeforeEnhance;
+
+    [ObservableProperty]
+    private string? _enhancePromptError;
+
+    [ObservableProperty]
+    private string? _pendingEnhancedPrompt;
 
     [ObservableProperty]
     private string _telemetryStatusText = string.Empty;
@@ -3906,6 +4627,89 @@ public sealed partial class AwComposerState : ObservableObject
 
     public bool IsStoppingFromComposerButton => ShowComposerLoading && IsCancelling;
 
+    public bool CanEnhancePrompt => IsInputEnabled && !string.IsNullOrWhiteSpace(InputText);
+
+    public bool CanUndoEnhancePrompt => PromptBeforeEnhance is not null;
+
+    public bool HasEnhancePromptError => !string.IsNullOrWhiteSpace(EnhancePromptError);
+
+    public bool HasPendingEnhancedPrompt => PendingEnhancedPrompt is not null;
+
+    /// <summary>
+    /// Takes the result of an enhancement of <paramref name="originalDraft"/>. A draft that was edited in
+    /// the meantime is left alone: the result waits for the user to accept or discard it.
+    /// </summary>
+    public void CompleteEnhancePrompt(string originalDraft, string enhancedPrompt)
+    {
+        ArgumentNullException.ThrowIfNull(originalDraft);
+        ArgumentNullException.ThrowIfNull(enhancedPrompt);
+        if (string.Equals(InputText, originalDraft, StringComparison.Ordinal))
+        {
+            ApplyEnhancedPrompt(originalDraft, enhancedPrompt);
+            return;
+        }
+
+        IsEnhancingPrompt = false;
+        PendingEnhancedPrompt = enhancedPrompt;
+    }
+
+    public bool AcceptPendingEnhancedPrompt()
+    {
+        if (PendingEnhancedPrompt is not { } enhanced)
+        {
+            return false;
+        }
+
+        // Undo has to bring back what is being replaced now, not the draft that was enhanced.
+        ApplyEnhancedPrompt(InputText, enhanced);
+        return true;
+    }
+
+    public void DiscardPendingEnhancedPrompt() => PendingEnhancedPrompt = null;
+
+    public void ApplyEnhancedPrompt(string originalDraft, string enhancedPrompt)
+    {
+        ArgumentNullException.ThrowIfNull(originalDraft);
+        ArgumentNullException.ThrowIfNull(enhancedPrompt);
+        PromptBeforeEnhance = originalDraft;
+        PendingEnhancedPrompt = null;
+        EnhancePromptError = null;
+        IsEnhancingPrompt = false;
+        InputText = enhancedPrompt;
+    }
+
+    public bool RestorePromptBeforeEnhance()
+    {
+        if (PromptBeforeEnhance is null)
+        {
+            return false;
+        }
+
+        var original = PromptBeforeEnhance;
+        PromptBeforeEnhance = null;
+        PendingEnhancedPrompt = null;
+        EnhancePromptError = null;
+        IsEnhancingPrompt = false;
+        InputText = original;
+        return true;
+    }
+
+    public void ClearEnhancePromptState()
+    {
+        IsEnhancingPrompt = false;
+        PromptBeforeEnhance = null;
+        PendingEnhancedPrompt = null;
+        EnhancePromptError = null;
+    }
+
+    public void DismissEnhancePromptError()
+    {
+        if (EnhancePromptError is not null)
+        {
+            EnhancePromptError = null;
+        }
+    }
+
     public bool AcceptPromptSuggestion()
     {
         if (!HasPromptSuggestion)
@@ -3938,14 +4742,45 @@ public sealed partial class AwComposerState : ObservableObject
 
     public ObservableCollection<AwChoiceItem> CustomAgentChoices { get; } = [];
 
-    public ObservableCollection<AwPermissionStop> PermissionStops { get; } =
-    [
-        new("default", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermDefault), AppLangResources.Get(AppLangResourceKind.AgentGuiPermissionLabel)),
-        new("acceptEdits", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermAcceptEdits), AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermAcceptEdits)),
-        new("plan", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermPlan), AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermPlan)),
-        new("auto", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermAuto), AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermAuto)),
-        new("bypassPermissions", AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermFull), AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsPermFull), IsDanger: true),
-    ];
+    /// <summary>The permission levels the running agent offers; see <see cref="SetSupportedPermissions"/>.</summary>
+    public IReadOnlyList<AwPermissionStop> PermissionStops { get; private set; } = AwPermissionStop.For(null);
+
+    /// <summary>Looks up the unified permission modes of an agent id; null where no agent catalog is at hand.</summary>
+    public Func<string, IReadOnlyList<string>?>? PermissionModesOf { get; set; }
+
+    /// <summary>
+    /// The levels of an agent that the engine picker previews and the next send switches to; null for the running
+    /// agent, which <see cref="PermissionStops"/> describes.
+    /// </summary>
+    public IReadOnlyList<AwPermissionStop>? PreviewPermissionStops(string engineId) =>
+        !string.IsNullOrWhiteSpace(engineId)
+        && !string.Equals(engineId, AgentId, StringComparison.OrdinalIgnoreCase)
+        && PermissionModesOf?.Invoke(engineId) is { } modes
+            ? AwPermissionStop.For(modes)
+            : null;
+
+    /// <summary>
+    /// Limits the slider to <paramref name="modes"/> (unified ids; null offers every level). A selection the agent
+    /// does not offer falls back to the first level, so that what is shown is what gets enforced.
+    /// </summary>
+    public void SetSupportedPermissions(IReadOnlyCollection<string>? modes)
+    {
+        var stops = AwPermissionStop.For(modes);
+        if (stops.SequenceEqual(PermissionStops))
+        {
+            return;
+        }
+
+        PermissionStops = stops;
+        if (!stops.Any(s => string.Equals(s.Id, SelectedPermissionId, StringComparison.Ordinal)))
+        {
+            SelectedPermissionId = stops[0].Id;
+        }
+
+        OnPropertyChanged(nameof(PermissionStops));
+        OnPropertyChanged(nameof(SelectedPermissionStop));
+        OnPropertyChanged(nameof(IsPermissionDanger));
+    }
 
     public ObservableCollection<string> EffortLabels { get; } = ["Low", "Medium", "High", "Max"];
 
@@ -3956,6 +4791,8 @@ public sealed partial class AwComposerState : ObservableObject
     public AwMentionPickerState MentionPicker { get; } = new();
 
     public AwEnginePickerState EnginePicker { get; } = new();
+
+    public AwComposerDevicePickerState DevicePicker { get; } = new();
 
     public bool HasAttachments => Attachments.Count > 0;
 
@@ -3970,9 +4807,7 @@ public sealed partial class AwComposerState : ObservableObject
 
     public bool HasMultipleModes => ModeChoices.Count > 1;
 
-    public bool ShowAgentPicker => (ShowModeSelector && ModeChoices.Count > 1) || HasCustomAgents;
-
-    public bool ShowCustomOptionsButton => CustomConfigOptions.Count > 0;
+    public bool ShowAgentPicker => (ShowModeSelector && ModeChoices.Count > 1) || HasCustomAgents || ShowUnifiedModes;
 
     public bool HasAccountBadge => !string.IsNullOrWhiteSpace(AccountBadgeLabel);
 
@@ -3985,6 +4820,8 @@ public sealed partial class AwComposerState : ObservableObject
 
     public AwPermissionStop SelectedPermissionStop =>
         PermissionStops.FirstOrDefault(p => string.Equals(p.Id, SelectedPermissionId, StringComparison.Ordinal))
+        ?? PreviewPermissionStops(EnginePicker.SelectedEngineId)
+            ?.FirstOrDefault(p => string.Equals(p.Id, SelectedPermissionId, StringComparison.Ordinal))
         ?? PermissionStops[0];
 
     public bool IsPermissionDanger => SelectedPermissionStop.IsDanger;
@@ -4020,6 +4857,9 @@ public sealed partial class AwComposerState : ObservableObject
         }
     }
 
+    /// <summary>The keys that send when Enter alone makes a new line, as this platform writes them.</summary>
+    public static string ModEnterKeyLabel => OperatingSystem.IsMacOS() ? "⌘Enter" : "Ctrl+Enter";
+
     public string ComposerPlaceholder
     {
         get
@@ -4033,7 +4873,7 @@ public sealed partial class AwComposerState : ObservableObject
             if (string.Equals(ComposerSendShortcuts.Normalize(SendShortcut), ComposerSendShortcuts.ModEnter, StringComparison.Ordinal))
             {
                 var modTemplate = AppLangResources.Get(AppLangResourceKind.AgentGuiComposerPlaceholderModEnter);
-                var keyLabel = OperatingSystem.IsMacOS() ? "⌘Enter" : "Ctrl+Enter";
+                var keyLabel = ModEnterKeyLabel;
                 return string.Format(CultureInfo.CurrentCulture, modTemplate, name, keyLabel);
             }
 
@@ -4056,7 +4896,7 @@ public sealed partial class AwComposerState : ObservableObject
             if (string.Equals(ComposerSendShortcuts.Normalize(SendShortcut), ComposerSendShortcuts.ModEnter, StringComparison.Ordinal))
             {
                 var modTemplate = AppLangResources.Get(AppLangResourceKind.AgentGuiComposerHintModEnter);
-                var keyLabel = OperatingSystem.IsMacOS() ? "⌘Enter" : "Ctrl+Enter";
+                var keyLabel = ModEnterKeyLabel;
                 return string.Format(CultureInfo.CurrentCulture, modTemplate, keyLabel);
             }
 
@@ -4134,7 +4974,18 @@ public sealed partial class AwComposerState : ObservableObject
 
     partial void OnInputTextChanged(string value)
     {
+        if (string.IsNullOrEmpty(value) && PromptBeforeEnhance is not null && !IsEnhancingPrompt)
+        {
+            PromptBeforeEnhance = null;
+        }
+
+        if (string.IsNullOrEmpty(value))
+        {
+            PendingEnhancedPrompt = null;
+        }
+
         OnPropertyChanged(nameof(CanSend));
+        OnPropertyChanged(nameof(CanEnhancePrompt));
         OnPropertyChanged(nameof(ShowComposerLoading));
         OnPropertyChanged(nameof(CanStopFromComposerButton));
         OnPropertyChanged(nameof(IsStoppingFromComposerButton));
@@ -4179,9 +5030,25 @@ public sealed partial class AwComposerState : ObservableObject
     partial void OnIsInputEnabledChanged(bool value)
     {
         OnPropertyChanged(nameof(CanSend));
+        OnPropertyChanged(nameof(CanEnhancePrompt));
         OnPropertyChanged(nameof(ShowComposerLoading));
         OnPropertyChanged(nameof(CanStopFromComposerButton));
         OnPropertyChanged(nameof(IsStoppingFromComposerButton));
+    }
+
+    partial void OnPromptBeforeEnhanceChanged(string? value)
+    {
+        OnPropertyChanged(nameof(CanUndoEnhancePrompt));
+    }
+
+    partial void OnPendingEnhancedPromptChanged(string? value)
+    {
+        OnPropertyChanged(nameof(HasPendingEnhancedPrompt));
+    }
+
+    partial void OnEnhancePromptErrorChanged(string? value)
+    {
+        OnPropertyChanged(nameof(HasEnhancePromptError));
     }
 
     public void NotifyMentionPickerStateChanged()
@@ -4203,6 +5070,11 @@ public sealed partial class AwComposerState : ObservableObject
     }
 
     partial void OnShowModeSelectorChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ShowAgentPicker));
+    }
+
+    partial void OnShowUnifiedModesChanged(bool value)
     {
         OnPropertyChanged(nameof(ShowAgentPicker));
     }
@@ -4279,6 +5151,7 @@ public sealed partial class AwComposerState : ObservableObject
     public void SelectMode(string id)
     {
         SelectedCustomAgentId = null;
+        SelectedUnifiedModeId = null;
         SelectedModeId = id;
         for (var i = 0; i < ModeChoices.Count; i++)
         {
@@ -4303,8 +5176,21 @@ public sealed partial class AwComposerState : ObservableObject
         }
     }
 
+    public void ClearCustomAgentSelection()
+    {
+        SelectedCustomAgentId = null;
+        for (var i = 0; i < CustomAgentChoices.Count; i++)
+        {
+            if (CustomAgentChoices[i].IsSelected)
+            {
+                CustomAgentChoices[i] = CustomAgentChoices[i] with { IsSelected = false };
+            }
+        }
+    }
+
     public void SelectCustomAgent(string id)
     {
+        SelectedUnifiedModeId = null;
         SelectedCustomAgentId = id;
         for (var i = 0; i < CustomAgentChoices.Count; i++)
         {
@@ -4331,7 +5217,12 @@ public sealed partial class AwComposerState : ObservableObject
 
     public void SelectPermission(string id)
     {
-        SelectedPermissionId = id;
+        bool Offers(IReadOnlyList<AwPermissionStop>? stops) =>
+            stops?.Any(s => string.Equals(s.Id, id, StringComparison.Ordinal)) == true;
+
+        SelectedPermissionId = Offers(PermissionStops) || Offers(PreviewPermissionStops(EnginePicker.SelectedEngineId))
+            ? id
+            : PermissionStops[0].Id;
         OnPropertyChanged(nameof(SelectedPermissionStop));
         OnPropertyChanged(nameof(IsPermissionDanger));
     }
@@ -4407,6 +5298,26 @@ public sealed partial class AwComposerState : ObservableObject
         return chip;
     }
 
+    /// <summary>Built-in skills attached to the next message.</summary>
+    public IReadOnlyList<string> Skills { get; private set; } = [];
+
+    /// <summary>False where the agent runs on another computer: the files of a skill are on this one.</summary>
+    public bool CanUseSkills
+    {
+        get => MentionPicker.OffersSkills;
+        set => MentionPicker.OffersSkills = value;
+    }
+
+    public void SetSkills(IEnumerable<string>? skills)
+    {
+        Skills = CanUseSkills ? [.. (skills ?? []).Where(AwBuiltinSkills.All.Contains).Distinct(StringComparer.Ordinal)] : [];
+        OnPropertyChanged(nameof(Skills));
+    }
+
+    public void AddSkill(string skill) => SetSkills([.. Skills, skill]);
+
+    public void RemoveSkill(string skill) => SetSkills(Skills.Where(s => s != skill));
+
     public bool RemoveQuote(string id)
     {
         if (string.IsNullOrWhiteSpace(id))
@@ -4436,6 +5347,87 @@ public sealed partial class AwComposerState : ObservableObject
 
         Quotes.Clear();
         NotifyQuotesChanged();
+    }
+
+    private readonly List<CollabMentionReference> _restoredMentions = [];
+
+    /// <summary>Mentions carried by a draft restored after a failed send so re-sending keeps their target metadata.</summary>
+    public IReadOnlyList<CollabMentionReference> RestoredMentions => _restoredMentions;
+
+    public void ClearRestoredMentions() => _restoredMentions.Clear();
+
+    /// <summary>
+    /// Restores a submitted payload back into the composer so unsent user input is never lost.
+    /// If the user already typed a new draft, prepends the restored text and merges attachments, quotes, skills,
+    /// and mentions without losing either draft.
+    /// </summary>
+    public void RestoreDraft(AwComposerSendPayload payload)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+
+        var restoredText = payload.RawText ?? payload.Text ?? string.Empty;
+        if (string.IsNullOrEmpty(InputText))
+        {
+            InputText = restoredText;
+        }
+        else if (!string.IsNullOrEmpty(restoredText)
+            && !string.Equals(InputText, restoredText, StringComparison.Ordinal))
+        {
+            InputText = $"{restoredText}\n\n{InputText}";
+        }
+
+        if (payload.Attachments.Count > 0)
+        {
+            foreach (var chip in payload.Attachments)
+            {
+                if (chip is null)
+                {
+                    continue;
+                }
+
+                var duplicate = Attachments.Any(existing =>
+                    string.Equals(existing.Id, chip.Id, StringComparison.Ordinal)
+                    || (!string.IsNullOrWhiteSpace(chip.FullPath)
+                        && string.Equals(existing.FullPath, chip.FullPath, StringComparison.Ordinal)));
+                if (!duplicate)
+                {
+                    AddAttachment(chip.CanRemove ? chip : chip with { CanRemove = true });
+                }
+            }
+        }
+
+        if (payload.Quotes is { Count: > 0 } quotes
+            && (payload.RawText is not null || !HasFormattedQuotePrefix(payload.Text)))
+        {
+            foreach (var quote in quotes)
+            {
+                AddQuote(quote.SourceRole, quote.Text, quote.MessageId);
+            }
+        }
+
+        if (payload.Skills is { Count: > 0 } skills)
+        {
+            SetSkills(Skills.Count > 0 ? Skills.Concat(skills) : skills);
+        }
+
+        if (payload.Mentions is { Count: > 0 } mentions)
+        {
+            foreach (var mention in mentions)
+            {
+                if (!_restoredMentions.Any(m =>
+                    string.Equals(m.Kind, mention.Kind, StringComparison.Ordinal)
+                    && string.Equals(m.TargetId, mention.TargetId, StringComparison.Ordinal)
+                    && string.Equals(m.DisplayLabel, mention.DisplayLabel, StringComparison.Ordinal)))
+                {
+                    _restoredMentions.Add(mention);
+                }
+
+                if (string.Equals(mention.Kind, CollabMentionKinds.Session, StringComparison.Ordinal))
+                {
+                    HasSessionMention = true;
+                }
+            }
+        }
     }
 
     public string FormatQuotedPrompt(string prompt) =>
@@ -4498,6 +5490,133 @@ public sealed partial class AwComposerState : ObservableObject
         !string.IsNullOrEmpty(text)
         && text.AsSpan().TrimStart().StartsWith("> [Quoted ", StringComparison.Ordinal);
 
+    /// <summary>
+    /// Splits leading Markdown quote blocks (both AwAUI <c>&gt; [Quoted role]</c> blocks and plain <c>&gt; </c>
+    /// blocks from Avalonia/Mobile history) out of a composed prompt into structured quotes and the remaining body.
+    /// Non-leading quote lines stay untouched in <see cref="AwParsedQuotePrompt.Body"/>.
+    /// </summary>
+    public static AwParsedQuotePrompt SplitQuotedPrompt(string? prompt)
+    {
+        if (string.IsNullOrEmpty(prompt))
+        {
+            return new AwParsedQuotePrompt([], prompt ?? string.Empty);
+        }
+
+        var normalized = prompt.Replace("\r\n", "\n").Replace('\r', '\n');
+        var lines = normalized.Split('\n');
+        var i = 0;
+
+        while (i < lines.Length && string.IsNullOrWhiteSpace(lines[i]))
+        {
+            i++;
+        }
+
+        if (i >= lines.Length || !IsQuoteLine(lines[i]))
+        {
+            return new AwParsedQuotePrompt([], prompt);
+        }
+
+        var quotes = new List<AwQuoteChip>();
+        var current = new List<string>();
+        var bodyStart = lines.Length;
+
+        while (i < lines.Length)
+        {
+            if (IsQuoteLine(lines[i]))
+            {
+                current.Add(StripQuotePrefix(lines[i]));
+                i++;
+                continue;
+            }
+
+            if (current.Count > 0)
+            {
+                TryAddParsedQuote(quotes, current);
+                current.Clear();
+            }
+
+            while (i < lines.Length && string.IsNullOrWhiteSpace(lines[i]))
+            {
+                i++;
+            }
+
+            if (i < lines.Length && IsQuoteLine(lines[i]))
+            {
+                continue;
+            }
+
+            bodyStart = i < lines.Length ? i : lines.Length;
+            break;
+        }
+
+        if (current.Count > 0)
+        {
+            TryAddParsedQuote(quotes, current);
+        }
+
+        if (quotes.Count == 0)
+        {
+            return new AwParsedQuotePrompt([], prompt);
+        }
+
+        var body = bodyStart >= lines.Length
+            ? string.Empty
+            : string.Join('\n', lines, bodyStart, lines.Length - bodyStart);
+        return new AwParsedQuotePrompt(quotes, body);
+    }
+
+    private static bool IsQuoteLine(string line) => line.Length > 0 && line[0] == '>';
+
+    private static string StripQuotePrefix(string line)
+    {
+        if (line.Length <= 1)
+        {
+            return string.Empty;
+        }
+
+        return line[1] == ' ' ? line[2..] : line[1..];
+    }
+
+    private static void TryAddParsedQuote(List<AwQuoteChip> quotes, List<string> blockLines)
+    {
+        const string headerPrefix = "[Quoted ";
+        var sourceRole = "selection";
+        var startIndex = 0;
+
+        if (blockLines.Count >= 2)
+        {
+            var firstLine = blockLines[0].Trim();
+            if (firstLine.StartsWith(headerPrefix, StringComparison.Ordinal)
+                && firstLine.EndsWith(']')
+                && firstLine.Length > headerPrefix.Length + 1)
+            {
+                var candidateRole = firstLine[headerPrefix.Length..^1].Trim();
+                if (!string.IsNullOrEmpty(candidateRole))
+                {
+                    var candidateBody = AwQuoteChip.NormalizeText(string.Join('\n', blockLines.Skip(1)));
+                    if (candidateBody.Length > 0)
+                    {
+                        sourceRole = candidateRole;
+                        startIndex = 1;
+                    }
+                }
+            }
+        }
+
+        var quoteText = startIndex == 0
+            ? AwQuoteChip.NormalizeText(string.Join('\n', blockLines))
+            : AwQuoteChip.NormalizeText(string.Join('\n', blockLines.Skip(startIndex)));
+        if (quoteText.Length == 0)
+        {
+            return;
+        }
+
+        quotes.Add(new AwQuoteChip(
+            Id: $"sent-quote-{quotes.Count}",
+            SourceRole: sourceRole,
+            Text: quoteText));
+    }
+
     private void NotifyQuotesChanged()
     {
         OnPropertyChanged(nameof(HasQuotes));
@@ -4521,6 +5640,16 @@ public sealed partial class AwComposerState : ObservableObject
     }
 }
 
+/// <summary>Structured result of splitting a composed prompt into leading sent quotes and follow-up body.</summary>
+public sealed record AwParsedQuotePrompt(IReadOnlyList<AwQuoteChip> Quotes, string Body)
+{
+    public static AwParsedQuotePrompt Empty { get; } = new([], string.Empty);
+
+    public bool HasQuotes => Quotes.Count > 0;
+
+    public bool HasBody => !string.IsNullOrWhiteSpace(Body);
+}
+
 /// <summary>One quoted message excerpt staged above the composer to include as structured context on submit.</summary>
 public sealed record AwQuoteChip(
     string Id,
@@ -4539,6 +5668,18 @@ public sealed record AwQuoteChip(
 
     public bool CanExpand => Text.Contains('\n', StringComparison.Ordinal) || Text.Length > 120;
 
+    public int LineCount => CountLines(Text);
+
+    public bool HasMultipleLines => LineCount > 1;
+
+    public bool CanExpandSent => LineCount > 3 || Text.Length > 200;
+
+    public string CollapsedSentText => BuildExcerpt(Text, maxLines: 3, maxChars: 240);
+
+    public string LineCountLabel => LineCount > 1
+        ? AppLangResources.Format(AppLangResourceKind.AgentGuiQuoteLineCount, LineCount)
+        : string.Empty;
+
     public string MetaText => string.IsNullOrWhiteSpace(MessageId) ? string.Empty : $"#{MessageId[..Math.Min(6, MessageId.Length)]}";
 
     public string PreviewText => AwAgentGuiTabState.BuildSingleLinePreview(Text, 120);
@@ -4551,6 +5692,90 @@ public sealed record AwQuoteChip(
         { Length: > 0 } other => other,
         _ => AppLangResources.Get(AppLangResourceKind.AgentGuiQuoteLabel),
     };
+
+    public static int CountLines(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return 0;
+        }
+
+        var count = 1;
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\n')
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    public static string BuildExcerpt(string? text, int maxLines = 3, int maxChars = 240)
+    {
+        var normalized = NormalizeText(text);
+        if (normalized.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var lines = normalized.Split('\n');
+        var sb = new StringBuilder(Math.Min(normalized.Length, maxChars + 1));
+        var emittedLines = 0;
+        var cut = false;
+
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i].Trim();
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            if (emittedLines >= maxLines)
+            {
+                cut = true;
+                break;
+            }
+
+            if (emittedLines > 0)
+            {
+                if (sb.Length + 1 >= maxChars)
+                {
+                    cut = true;
+                    break;
+                }
+
+                sb.Append('\n');
+            }
+
+            var remaining = maxChars - sb.Length;
+            if (line.Length > remaining)
+            {
+                var sliceLen = remaining;
+                if (sliceLen > 0 && char.IsHighSurrogate(line[sliceLen - 1]))
+                {
+                    sliceLen--;
+                }
+
+                sb.Append(line, 0, Math.Max(0, sliceLen));
+                cut = true;
+                break;
+            }
+
+            sb.Append(line);
+            emittedLines++;
+        }
+
+        if (cut)
+        {
+            var result = sb.ToString().TrimEnd();
+            return result.EndsWith('…') ? result : result + "…";
+        }
+
+        return sb.ToString();
+    }
 
     public static string NormalizeText(string? text, int maxChars = MaxQuoteChars)
     {
@@ -4625,7 +5850,12 @@ public sealed record AwComposerSendPayload(
     bool ThinkingEnabled,
     IReadOnlyList<CollabMentionReference>? Mentions = null,
     IReadOnlyList<AwQuoteChip>? Quotes = null,
-    string? RawText = null);
+    string? RawText = null,
+    // Set when the prompt did not come from the composer, so sending it leaves the unsent draft alone.
+    bool KeepsDraft = false,
+    // Already part of Text; kept apart to put the tags back when the prompt returns to the composer.
+    IReadOnlyList<string>? Skills = null,
+    IReadOnlyList<AwPluginContextMentionReference>? PluginContextMentions = null);
 
 /// <summary>
 /// Root state model for <see cref="AwAgentGuiTabView"/>.
@@ -4641,13 +5871,15 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
     private string? _draftBeforeEdit;
     private List<AwAttachmentChip>? _attachmentsBeforeEdit;
     private List<AwQuoteChip>? _quotesBeforeEdit;
+    private IReadOnlyList<string>? _skillsBeforeEdit;
     private int _messageBatchDepth;
     private bool _isHostVisible = true;
 
     public AwAgentGuiTabState()
     {
-        Messages.CollectionChanged += (_, _) =>
+        Messages.CollectionChanged += (_, e) =>
         {
+            SyncPromptToc(e);
             if (_messageBatchDepth > 0)
             {
                 return;
@@ -4667,7 +5899,10 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
         };
         ActivityTray.Subagents.CollectionChanged += (_, _) =>
         {
-            OnPropertyChanged(nameof(SelectedSubagent));
+            if (!string.IsNullOrWhiteSpace(ActivityTray.SelectedSubagentId))
+            {
+                OnPropertyChanged(nameof(SelectedSubagent));
+            }
         };
         BubbledApprovals.CollectionChanged += (_, _) =>
         {
@@ -4714,6 +5949,7 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
         {
             OnPropertyChanged(nameof(IsEmpty));
             OnPropertyChanged(nameof(ShowLoadingPlaceholder));
+            RefreshOpenPromptToc();
             MessagesBatchCommitted?.Invoke(this, EventArgs.Empty);
         }
     }
@@ -4724,6 +5960,9 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
         _isHostVisible = visible;
         if (changed)
         {
+            ActivityTray.SetHostVisible(visible);
+            QueuedPrompts.SetHostVisible(visible);
+            Composer.SetHostVisible(visible);
             OnPropertyChanged(nameof(IsHostVisible));
             HostVisibilityChanged?.Invoke(this, visible);
         }
@@ -4882,6 +6121,9 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
     private string _expandedPlanMarkdown = string.Empty;
 
     [ObservableProperty]
+    private AwApprovalCardState? _expandedPlanApproval;
+
+    [ObservableProperty]
     private string _exportFormat = "markdown";
 
     [ObservableProperty]
@@ -4898,16 +6140,26 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
 
     public const int DefaultVisibleTailCount = 256;
 
-    public void OpenPlanPreview(string title, string markdown)
+    public void OpenPlanPreview(string title, string markdown, AwApprovalCardState? approval = null)
     {
         ExpandedPlanTitle = title ?? string.Empty;
         ExpandedPlanMarkdown = markdown ?? string.Empty;
+        ExpandedPlanApproval = approval;
         IsPlanPreviewModalOpen = true;
     }
 
     public void ClosePlanPreview()
     {
         IsPlanPreviewModalOpen = false;
+        ExpandedPlanApproval = null;
+    }
+
+    public void ClosePlanPreviewForApproval(AwApprovalCardState? approval)
+    {
+        if (approval is not null && IsPlanPreviewModalOpen && ReferenceEquals(ExpandedPlanApproval, approval))
+        {
+            ClosePlanPreview();
+        }
     }
 
     public AwScriptPreviewState ScriptPreview { get; } = new();
@@ -4966,6 +6218,9 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
     private bool _hasMcpIssues;
 
     [ObservableProperty]
+    private bool _hasPendingSessionMcpChanges;
+
+    [ObservableProperty]
     private long _contextUsedTokens;
 
     [ObservableProperty]
@@ -5005,7 +6260,7 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
     private string? _sessionHistoryError;
 
     [ObservableProperty]
-    private string _historyScope = "all";
+    private string _historyScope = "workspace";
 
     [ObservableProperty]
     private string _historySort = "updated";
@@ -5123,9 +6378,15 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
             : (targetItem is { Attachments.Count: > 0 } ? targetItem.Attachments.ToList() : null);
         var resolvedQuotes = quotes is not null
             ? quotes.ToList()
-            : (targetItem is { SentQuotes.Count: > 0 } ? targetItem.SentQuotes.ToList() : null);
+            : (targetItem is { HasSentQuotes: true } ? targetItem.EffectiveSentQuotes.ToList() : null);
 
         var text = originalText ?? string.Empty;
+        if (quotes is null
+            && targetItem is { HasSentQuotes: true }
+            && string.Equals(text, targetItem.VisibleUserText, StringComparison.Ordinal))
+        {
+            text = targetItem.UserBodyText;
+        }
         var hasAttachments = resolvedAttachments is { Count: > 0 };
         var hasQuotes = resolvedQuotes is { Count: > 0 };
         if (string.IsNullOrWhiteSpace(text) && !hasAttachments && !hasQuotes)
@@ -5142,6 +6403,7 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
             _quotesBeforeEdit = Composer.Quotes.Count > 0
                 ? Composer.Quotes.ToList()
                 : null;
+            _skillsBeforeEdit = Composer.Skills;
         }
         else if (!string.Equals(EditingTurnId, messageId, StringComparison.Ordinal))
         {
@@ -5172,6 +6434,7 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
             }
         }
 
+        Composer.SetSkills(targetItem?.SentSkills);
         Composer.ClearQuotes();
         if (hasQuotes)
         {
@@ -5195,10 +6458,12 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
         var savedDraft = _draftBeforeEdit;
         var savedAttachments = _attachmentsBeforeEdit;
         var savedQuotes = _quotesBeforeEdit;
+        var savedSkills = _skillsBeforeEdit;
 
         _draftBeforeEdit = null;
         _attachmentsBeforeEdit = null;
         _quotesBeforeEdit = null;
+        _skillsBeforeEdit = null;
 
         if (!string.IsNullOrWhiteSpace(previousId))
         {
@@ -5225,6 +6490,7 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
                 }
             }
 
+            Composer.SetSkills(savedSkills);
             Composer.ClearQuotes();
             if (savedQuotes is { Count: > 0 })
             {
@@ -5239,7 +6505,7 @@ public sealed partial class AwAgentGuiTabState : ObservableObject
     /// <summary>Records a sent user prompt into the capped history ring (max 50 entries).</summary>
     public void RecordSentPrompt(string? text)
     {
-        var trimmed = text?.Trim();
+        var trimmed = text is null ? null : AwBuiltinSkills.Strip(text).Trim();
         if (string.IsNullOrEmpty(trimmed))
         {
             ResetPromptHistoryNavigation();
@@ -5616,6 +6882,7 @@ public sealed partial class AwRemoteAgentGuiTabState : ObservableObject
     public AwRemoteAgentGuiTabState()
     {
         Session.LocalPathActionsEnabled = false;
+        Session.Composer.CanUseSkills = false;
     }
 
     public AwAgentGuiTabState Session { get; } = new();
@@ -5658,6 +6925,9 @@ public sealed partial class AwRemoteAgentGuiTabState : ObservableObject
 
     [ObservableProperty]
     private string _workspaceSyncStatus = string.Empty;
+
+    /// <summary>A fetch of this session's work is running; a second click must not start another.</summary>
+    internal bool IsFetchingBack { get; set; }
 
     [ObservableProperty]
     private string? _errorBanner;
@@ -5702,11 +6972,11 @@ public sealed partial class AwRemoteAgentGuiTabState : ObservableObject
             {
                 AwRemoteLifecycleState.Connecting => AppLangResources.Format(
                     AppLangResourceKind.RemoteHostSettingsConnectingTitle,
-                    (object)hostDisplay),
+                    hostDisplay),
                 AwRemoteLifecycleState.Hibernated => AppLangResources.Get(AppLangResourceKind.RemoteHostSettingsCloudHibernatedBody),
                 AwRemoteLifecycleState.Offline => AppLangResources.Format(
                     AppLangResourceKind.RemoteHostSettingsOfflineTitle,
-                    (object)hostDisplay),
+                    hostDisplay),
                 _ => AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsStateConnected),
             };
         }

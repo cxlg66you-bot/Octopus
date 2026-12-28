@@ -3,26 +3,27 @@ using System.Text.Json.Nodes;
 using AwA.Arc;
 using AwA.Arc.QrCode;
 using AwAUI;
-using AwAUI.Charts;
 using AwAUI.UI;
 using Octopus.App.Localization;
 using Octopus.Plugins.Themes;
 using static Octopus.App.Plugins.AwPluginUiProps;
+using ArcBarChart = AwA.Arc.BarChart;
 using ArcButton = AwA.Arc.Button;
 using ArcInput = AwA.Arc.Input;
-using ChartsBarChart = AwAUI.Charts.BarChart;
-using ChartsLineChart = AwAUI.Charts.LineChart;
+using ArcLineChart = AwA.Arc.LineChart;
+using ArcSparkline = AwA.Arc.Sparkline;
 using Component = AwAUI.UI.Component;
 
 namespace Octopus.App.Plugins;
 
 /// <summary>
 /// Zero-reflection declarative plugin UI renderer turning Octopus plugin JSON trees
-/// (<c>{ "t", "k", "p", "c" }</c>) into native <c>AwA.Arc</c> and <c>AwAUI.Charts</c> controls.
+/// (<c>{ "t", "k", "p", "c" }</c>) into native <c>AwA.Arc</c> controls (including <c>AwA.Arc.Charts</c>).
 /// </summary>
 public sealed class AwPluginUiRenderer
 {
     public const int MaxNodes = 20_000;
+    private static int s_chartsRegistered;
 
     private readonly IAwPluginUiEventSink _sink;
     private int _renderedNodeCount;
@@ -70,20 +71,29 @@ public sealed class AwPluginUiRenderer
 
         try
         {
-            var rendered = RenderByType(type, props, childrenArray);
+            var rendered = ApplyLeafLayout(type, props, RenderByType(type, props, childrenArray));
+            if (Str(props, "tooltip") is { Length: > 0 } tip && type != "Tooltip")
+            {
+                return new Div
+                {
+                    Key = key,
+                    Class = "octopus-plugin-tooltip-host",
+                    Attributes = { ["data-plugin-tooltip-for"] = type },
+                    Style = BuildTooltipHostStyle(props, type),
+                    Children =
+                    {
+                        new Tooltip
+                        {
+                            Content = tip,
+                            Children = new NodeList { rendered },
+                        },
+                    },
+                };
+            }
+
             if (!string.IsNullOrEmpty(key))
             {
                 rendered.Key = key;
-            }
-
-            if (Str(props, "tooltip") is { Length: > 0 } tip && type != "Tooltip")
-            {
-                return new Tooltip
-                {
-                    Key = key,
-                    Content = tip,
-                    Children = new NodeList { rendered },
-                };
             }
 
             return rendered;
@@ -92,6 +102,49 @@ public sealed class AwPluginUiRenderer
         {
             return Placeholder($"{type}: {e.Message}");
         }
+    }
+
+    /// <summary>
+    /// Arc's controls take no style of their own, so a leaf that asks for <c>grow</c>, a width or a margin gets a box
+    /// around it that has them; the control fills that box. Without any of these the control is returned as it is.
+    /// </summary>
+    private static Node ApplyLeafLayout(string type, JsonObject p, Node rendered)
+    {
+        if (type is not ("Button" or "IconButton" or "Icon" or "Avatar" or "Badge" or "Kbd" or "Link" or "Stat" or "Meter"
+            or "Alert" or "Input" or "Textarea" or "Password" or "Search" or "NumberField" or "Select" or "Combobox"
+            or "Checkbox" or "Switch" or "RadioGroup" or "Segmented" or "Slider" or "DatePicker" or "TagInput" or "PathPicker"))
+        {
+            return rendered;
+        }
+
+        var layout = BuildCommonStyle(p, includeBoxStyle: false, skipHeight: true);
+        return layout.Length == 0
+            ? rendered
+            : new Div
+            {
+                Attributes = { ["data-plugin-layout-for"] = type },
+                Style = "display: flex; flex-direction: column; align-items: stretch;" + layout,
+                Children = { rendered },
+            };
+    }
+
+    private static bool IsClickable(JsonObject p) => Handler(p, "onClick") is not null || Str(p, "command") is not null;
+
+    /// <summary>Runs a container's own click handler, unless the click was on a control inside it that handles clicks itself.</summary>
+    private void FireContainerClick(JsonObject p, PointerEvent e)
+    {
+        for (var element = e.Target; element is not null && !ReferenceEquals(element, e.CurrentTarget); element = element.Parent)
+        {
+            if (element.GetAttribute("data-plugin-clickable") is not null
+                || element.GetAttribute("data-plugin-type") is "Button" or "IconButton" or "Link" or "Input" or "Textarea" or "Password"
+                    or "Search" or "NumberField" or "Select" or "Checkbox" or "Switch" or "RadioGroup" or "Segmented" or "Slider"
+                    or "DatePicker" or "TagInput" or "PathPicker")
+            {
+                return;
+            }
+        }
+
+        FireEvent(p, "onClick");
     }
 
     private Node RenderByType(string type, JsonObject p, JsonArray? childrenArray) => type switch
@@ -129,8 +182,8 @@ public sealed class AwPluginUiRenderer
         "RelativeTime" => RenderRelativeTime(p),
         "Stat" => RenderStat(p),
         "BarChart" => RenderBarChart(p),
-        "LineChart" => RenderLineChart(p, sparkline: false),
-        "Sparkline" => RenderLineChart(p, sparkline: true),
+        "LineChart" => RenderLineChart(p),
+        "Sparkline" => RenderSparkline(p),
         "JsonView" => RenderJsonView(p),
         "Canvas" => RenderCanvas(p),
         "Button" => RenderButton(p, isIcon: false),
@@ -179,7 +232,7 @@ public sealed class AwPluginUiRenderer
     private Node RenderFlex(JsonObject p, JsonArray? childrenArray, bool vertical, double defaultGap)
     {
         var gapPx = SpacePx(Num(p, "gap") ?? defaultGap);
-        var align = MapAlign(Str(p, "align"));
+        var align = MapAlign(Str(p, "align") ?? (vertical ? "stretch" : "center"));
         var justify = MapJustify(Str(p, "justify"));
         var wrap = Bool(p, "wrap") == true ? "wrap" : "nowrap";
         var dir = vertical ? "column" : "row";
@@ -188,12 +241,20 @@ public sealed class AwPluginUiRenderer
             $"display: flex; flex-direction: {dir}; gap: {gapPx}px; align-items: {align}; justify-content: {justify}; flex-wrap: {wrap};")
             + BuildCommonStyle(p, includeBoxStyle: true);
 
-        return new Div
+        var flex = new Div
         {
             Attributes = { ["data-plugin-type"] = vertical ? "Column" : "Row" },
             Style = style,
             Children = RenderChildren(childrenArray),
         };
+        if (IsClickable(p))
+        {
+            flex.Attributes["data-plugin-clickable"] = "true";
+            flex.Style = style + " cursor: pointer;";
+            flex.OnClick = e => FireContainerClick(p, e);
+        }
+
+        return flex;
     }
 
     private Node RenderGrid(JsonObject p, JsonArray? childrenArray)
@@ -243,7 +304,7 @@ public sealed class AwPluginUiRenderer
     {
         var padCss = SpacingCss(p, "padding") ?? string.Create(CultureInfo.InvariantCulture, $"{SpacePx(3)}px");
         var title = Str(p, "title");
-        var hasClick = Handler(p, "onClick") is not null || Str(p, "command") is not null;
+        var hasClick = IsClickable(p);
 
         var innerChildren = new NodeList();
         if (!string.IsNullOrWhiteSpace(title))
@@ -271,7 +332,7 @@ public sealed class AwPluginUiRenderer
                 {
                     Elevated = Bool(p, "elevated") ?? false,
                     Interactive = hasClick,
-                    OnClick = hasClick ? _ => FireEvent(p, "onClick") : null,
+                    OnClick = hasClick ? e => FireContainerClick(p, e) : null,
                     Children = new NodeList
                     {
                         new Div
@@ -373,9 +434,14 @@ public sealed class AwPluginUiRenderer
             ? requestedActive
             : tabSpecs.FirstOrDefault().Id;
 
-        var list = new TabsList
+        // Render a wrapped tablist directly instead of Arc's single-row TabsList so multi-row tab strips
+        // (such as the agent-usage popover with 6+ agents) paint each active pill on its own button rather
+        // than stretching a single-row sliding indicator across every wrapped row.
+        var list = new Div
         {
-            Rest = new AttributeDictionary { ["style"] = "flex-wrap: wrap; width: 100%; height: auto; gap: 2px;" },
+            Role = Role.TabList,
+            Class = "octopus-plugin-tabs-list",
+            Attributes = { ["data-slot"] = "plugin-tabs-list" },
             Children = new NodeList(),
         };
         var contents = new NodeList();
@@ -389,8 +455,10 @@ public sealed class AwPluginUiRenderer
             var (id, label, icon) = tabSpecs[i];
             var trigger = new TabsTrigger
             {
+                Key = $"tab-trigger:{id}",
                 Value = id,
                 Icon = !string.IsNullOrWhiteSpace(icon) ? AwPluginIconCatalog.Resolve(icon) : null,
+                Class = "octopus-plugin-tabs-trigger",
                 Children = new NodeList { new Text(label) },
             };
             list.Children.Add(trigger);
@@ -422,7 +490,7 @@ public sealed class AwPluginUiRenderer
         {
             Value = active,
             ValueChanged = v => FireEvent(p, eventName, JsonValue.Create(v)),
-            Class = "w-full",
+            Class = "w-full octopus-plugin-tabs",
             Rest = new AttributeDictionary { ["data-plugin-type"] = "Tabs" },
             Children = tabChildren,
         };
@@ -508,7 +576,10 @@ public sealed class AwPluginUiRenderer
             _ => defaultWeight,
         };
 
-        var color = MapColorCss(Str(p, "color") ?? Str(p, "tone"));
+        var explicitColor = Str(p, "color") ?? Str(p, "tone");
+        var color = explicitColor is not null
+            ? MapColorCss(explicitColor)
+            : (string.Equals(variant, "caption", StringComparison.Ordinal) ? "var(--arc-text-secondary)" : "var(--arc-foreground)");
         var font = (Bool(p, "mono") == true || string.Equals(variant, "mono", StringComparison.Ordinal))
             ? "font-family: var(--arc-font-mono);"
             : string.Empty;
@@ -556,12 +627,22 @@ public sealed class AwPluginUiRenderer
 
     private static Node RenderIcon(JsonObject p)
     {
-        var size = Math.Clamp((int)(Num(p, "size") ?? 16), 8, 96);
-        return new Icon
+        var size = Num(p, "size") is { } px
+            ? Math.Clamp((int)px, 8, 96)
+            : Str(p, "size") switch { "xs" => 11, "sm" => 14, "lg" => 22, _ => 16 };
+        var icon = new Icon
         {
             Document = AwPluginIconCatalog.Resolve(Str(p, "icon") ?? Str(p, "name")),
             Size = string.Create(CultureInfo.InvariantCulture, $"{size}px"),
         };
+        return Str(p, "color") is { Length: > 0 } color
+            ? new Span
+            {
+                Attributes = { ["data-plugin-type"] = "Icon" },
+                Style = $"display: inline-flex; flex-shrink: 0; color: {MapColorCss(color)};",
+                Children = { icon },
+            }
+            : icon;
     }
 
     private static Node RenderAvatar(JsonObject p) => new Avatar
@@ -719,14 +800,27 @@ public sealed class AwPluginUiRenderer
         };
     }
 
-    private Node RenderLink(JsonObject p) => new ArcButton
+    private Node RenderLink(JsonObject p)
     {
-        Variant = ButtonVariant.Text,
-        Size = ControlSize.Small,
-        OnClick = _ => FireEvent(p, "onClick", JsonValue.Create(Str(p, "href") ?? string.Empty)),
-        Rest = new AttributeDictionary { ["data-plugin-type"] = "Link" },
-        Children = new NodeList { new Text(Str(p, "label") ?? Str(p, "text") ?? Str(p, "href") ?? string.Empty) },
-    };
+        var label = Str(p, "label") ?? Str(p, "text") ?? Str(p, "href") ?? string.Empty;
+        return new ArcButton
+        {
+            Variant = ButtonVariant.Text,
+            Size = ControlSize.Small,
+            Class = "octopus-plugin-link",
+            OnClick = _ => FireEvent(p, "onClick", JsonValue.Create(Str(p, "href") ?? string.Empty)),
+            Rest = new AttributeDictionary { ["data-plugin-type"] = "Link" },
+            Children = new NodeList
+            {
+                new Span
+                {
+                    Class = "octopus-plugin-link-label",
+                    Style = "display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                    Children = { new Text(label) },
+                },
+            },
+        };
+    }
 
     private Node RenderTooltip(JsonObject p, JsonArray? childrenArray) => new Tooltip
     {
@@ -842,10 +936,21 @@ public sealed class AwPluginUiRenderer
         };
     }
 
+    private static void EnsureArcChartsRegistered()
+    {
+        if (Interlocked.Exchange(ref s_chartsRegistered, 1) == 0)
+        {
+            ArcChartsControls.Register();
+        }
+    }
+
     private static Node RenderBarChart(JsonObject p)
     {
+        EnsureArcChartsRegistered();
+
         var categories = new List<string>();
-        var seriesList = new List<ChartSeries>();
+        var seriesList = new List<BarSeries>();
+        List<ChartDatum>? singleData = null;
 
         if (Arr(p, "categories") is { Count: > 0 } rawCategories)
         {
@@ -857,86 +962,126 @@ public sealed class AwPluginUiRenderer
 
         if (Arr(p, "series") is { Count: > 0 } rawSeries)
         {
-            for (var s = 0; s < rawSeries.Count; s++)
+            if (rawSeries.Count == 1
+                && rawSeries[0] is JsonObject onlySeries
+                && Arr(onlySeries, "colors") is { Count: > 0 } perBarColors)
             {
-                if (rawSeries[s] is not JsonObject sObj)
+                var rawValues = Arr(onlySeries, "values") ?? Arr(onlySeries, "points") ?? Arr(onlySeries, "data");
+                var values = ReadChartValues(rawValues, categories.Count == 0 ? categories : null);
+                var count = Math.Max(categories.Count, values.Count);
+                singleData = new List<ChartDatum>(count);
+                for (var i = 0; i < count; i++)
                 {
-                    continue;
+                    var cat = i < categories.Count ? categories[i] : i.ToString(CultureInfo.InvariantCulture);
+                    var val = i < values.Count ? values[i] : 0d;
+                    var colorSpec = i < perBarColors.Count ? perBarColors[i]?.ToString() : null;
+                    singleData.Add(new ChartDatum(cat, val, TryParseChartColor(colorSpec)));
                 }
-
-                var rawValues = Arr(sObj, "values") ?? Arr(sObj, "points") ?? Arr(sObj, "data");
-                var pts = ReadChartPoints(rawValues, categories.Count == 0 && s == 0 ? categories : null);
-                seriesList.Add(new ChartSeries
+            }
+            else
+            {
+                for (var s = 0; s < rawSeries.Count; s++)
                 {
-                    Name = Str(sObj, "name") ?? $"Series {s + 1}",
-                    Color = TryParseChartColor(Str(sObj, "color")),
-                    Points = pts,
-                });
+                    if (rawSeries[s] is not JsonObject sObj)
+                    {
+                        continue;
+                    }
+
+                    var rawValues = Arr(sObj, "values") ?? Arr(sObj, "points") ?? Arr(sObj, "data");
+                    var values = ReadChartValues(rawValues, categories.Count == 0 && s == 0 ? categories : null);
+                    var name = Str(sObj, "name") ?? $"Series {s + 1}";
+                    var key = Str(sObj, "key") ?? $"{s}:{name}";
+                    seriesList.Add(new BarSeries(key, name, values, TryParseChartColor(Str(sObj, "color"))));
+                }
             }
         }
         else if ((Arr(p, "data") ?? Arr(p, "bars")) is { Count: > 0 } data)
         {
-            var points = new List<ChartPoint>();
+            singleData = new List<ChartDatum>(data.Count);
             for (var i = 0; i < data.Count; i++)
             {
                 if (data[i] is JsonObject entry)
                 {
                     var label = Str(entry, "label") ?? Str(entry, "x") ?? i.ToString(CultureInfo.InvariantCulture);
-                    var value = Num(entry, "value") ?? Num(entry, "y") ?? 0;
+                    var value = Num(entry, "value") ?? Num(entry, "y") ?? 0d;
                     categories.Add(label);
-                    points.Add(new ChartPoint(i, value, label));
+                    singleData.Add(new ChartDatum(label, value, TryParseChartColor(Str(entry, "color"))));
                 }
             }
-
-            seriesList.Add(new ChartSeries
-            {
-                Name = Str(p, "seriesName") ?? Str(p, "label") ?? Str(p, "title") ?? "Value",
-                Points = points,
-            });
         }
         else if (Arr(p, "values") is { Count: > 0 } singleValues)
         {
-            var pts = ReadChartPoints(singleValues, categories.Count == 0 ? categories : null);
-            seriesList.Add(new ChartSeries
+            var values = ReadChartValues(singleValues, categories.Count == 0 ? categories : null);
+            singleData = new List<ChartDatum>(values.Count);
+            for (var i = 0; i < values.Count; i++)
             {
-                Name = Str(p, "label") ?? Str(p, "title") ?? "Value",
-                Points = pts,
-            });
+                var cat = i < categories.Count ? categories[i] : i.ToString(CultureInfo.InvariantCulture);
+                singleData.Add(new ChartDatum(cat, values[i]));
+            }
         }
 
         var mode = string.Equals(Str(p, "mode"), "grouped", StringComparison.OrdinalIgnoreCase)
-            ? AwAUI.Charts.BarChartMode.Grouped
-            : AwAUI.Charts.BarChartMode.Stacked;
+            || Bool(p, "stacked") == false
+            ? BarChartMode.Grouped
+            : BarChartMode.Stacked;
         var explicitWidth = Num(p, "width");
-        var height = (float)Math.Clamp(Num(p, "plotHeight") ?? Num(p, "height") ?? 200, 60, 800);
+        var plotHeight = (float)Math.Clamp(Num(p, "plotHeight") ?? Num(p, "height") ?? 224, 60, 1200);
+        var unit = Str(p, "unit") ?? string.Empty;
+        var compact = Bool(p, "compact") ?? true;
+        var showAverage = Bool(p, "showAverage") ?? false;
+        var period = Str(p, "period");
+        var showHeadline = Bool(p, "showHeadline")
+            ?? (showAverage || !string.IsNullOrWhiteSpace(period) || !string.IsNullOrWhiteSpace(Str(p, "averageLabel")));
+        var showAxes = Bool(p, "showAxes");
+        var displayUnit = IsFormattedUnit(unit) ? string.Empty : unit;
+
+        var chart = new ArcBarChart
+        {
+            Title = Str(p, "title"),
+            Description = Str(p, "description"),
+            Label = Str(p, "label"),
+            Period = period,
+            Unit = displayUnit,
+            AverageLabel = Str(p, "averageLabel") ?? "Daily average",
+            ValueLabel = Str(p, "valueLabel") ?? "Total",
+            Data = singleData ?? [],
+            Series = seriesList.Count > 0 ? seriesList : null,
+            Labels = categories.Count > 0 ? categories : null,
+            Mode = mode,
+            Width = explicitWidth is { } w ? (float)Math.Clamp(w, 120, 1600) : 0f,
+            PlotHeight = plotHeight,
+            YMaximum = Num(p, "yMax"),
+            ShowGrid = Bool(p, "showGrid") ?? true,
+            DashedGrid = true,
+            ShowXAxis = Bool(p, "showXAxis") ?? showAxes ?? true,
+            ShowYAxis = Bool(p, "showYAxis") ?? showAxes ?? true,
+            ShowHeadline = showHeadline,
+            ShowAverage = showAverage,
+            ShowValueLabels = Bool(p, "showValueLabels") ?? false,
+            ShowLegend = Bool(p, "showLegend") ?? seriesList.Count > 1,
+            ShowTooltip = Bool(p, "interactive") ?? true,
+            ShowFrame = false,
+            TickFormatter = v => FormatChartTick(v, unit),
+            FormatValue = v => FormatChartMetric(v, unit, compact, exactUsd: true),
+        };
+
+        var containerStyle = explicitWidth is null
+            ? (showAverage ? "width: 100%; padding-right: 36px; box-sizing: border-box;" : "width: 100%;")
+            : (showAverage ? "padding-right: 36px; box-sizing: border-box;" : string.Empty);
 
         return new Div
         {
             Attributes = { ["data-plugin-type"] = "BarChart" },
-            Style = explicitWidth is null ? "width: 100%;" : string.Empty,
-            Children =
-            {
-                new ChartsBarChart
-                {
-                    Title = Str(p, "title"),
-                    Categories = categories,
-                    Series = seriesList,
-                    Mode = mode,
-                    Width = explicitWidth is { } w ? (float)Math.Clamp(w, 120, 1600) : 520f,
-                    Height = height,
-                    Responsive = explicitWidth is null,
-                    ShowGridLines = Bool(p, "showGrid") ?? true,
-                    ShowAxes = Bool(p, "showAxes") ?? true,
-                    ShowLegend = Bool(p, "showLegend") ?? seriesList.Count > 1,
-                    ShowTooltip = Bool(p, "interactive") ?? true,
-                },
-            },
+            Style = containerStyle,
+            Children = { chart },
         };
     }
 
-    private static Node RenderLineChart(JsonObject p, bool sparkline)
+    private static Node RenderLineChart(JsonObject p)
     {
-        var seriesList = new List<ChartSeries>();
+        EnsureArcChartsRegistered();
+
+        var seriesList = new List<LineSeries>();
         var xLabels = new List<string>();
 
         if ((Arr(p, "categories") ?? Arr(p, "labels")) is { Count: > 0 } rawLabels)
@@ -947,7 +1092,7 @@ public sealed class AwPluginUiRenderer
             }
         }
 
-        var defaultArea = Bool(p, "area") ?? sparkline;
+        var defaultArea = Bool(p, "area") ?? false;
         var topColor = TryParseChartColor(Str(p, "color") ?? Str(p, "level"));
 
         if (Arr(p, "series") is { Count: > 0 } rawSeries)
@@ -960,52 +1105,153 @@ public sealed class AwPluginUiRenderer
                 }
 
                 var rawPts = Arr(sObj, "values") ?? Arr(sObj, "points") ?? Arr(sObj, "data");
-                var pts = ReadChartPoints(rawPts, xLabels.Count == 0 && s == 0 ? xLabels : null);
-                seriesList.Add(new ChartSeries
+                var values = ReadChartValues(rawPts, xLabels.Count == 0 && s == 0 ? xLabels : null);
+                var name = Str(sObj, "name") ?? $"Series {s + 1}";
+                var key = Str(sObj, "key") ?? $"{s}:{name}";
+                seriesList.Add(new LineSeries(name, values, TryParseChartColor(Str(sObj, "color")) ?? topColor)
                 {
-                    Name = Str(sObj, "name") ?? $"Series {s + 1}",
-                    Color = TryParseChartColor(Str(sObj, "color")) ?? topColor,
-                    Points = pts,
-                    ShowArea = Bool(sObj, "area") ?? defaultArea,
+                    Key = key,
+                    IsDashed = Bool(sObj, "dashed") ?? false,
+                    HasArea = Bool(sObj, "area") ?? (defaultArea && rawSeries.Count <= 3),
                 });
             }
         }
         else
         {
-            var pts = ReadChartPoints(Arr(p, "values") ?? Arr(p, "points") ?? Arr(p, "data"), xLabels.Count == 0 ? xLabels : null);
-            seriesList.Add(new ChartSeries
+            var values = ReadChartValues(Arr(p, "values") ?? Arr(p, "points") ?? Arr(p, "data"), xLabels.Count == 0 ? xLabels : null);
+            var name = Str(p, "label") ?? Str(p, "title") ?? "Series";
+            seriesList.Add(new LineSeries(name, values, topColor)
             {
-                Name = Str(p, "label") ?? Str(p, "title") ?? "Series",
-                Color = topColor,
-                Points = pts,
-                ShowArea = defaultArea,
+                Key = name,
+                HasArea = defaultArea,
             });
         }
 
         var explicitWidth = Num(p, "width");
-        var height = (float)Math.Clamp(Num(p, "plotHeight") ?? Num(p, "height") ?? (sparkline ? 36 : 200), 20, 800);
+        var plotHeight = (float)Math.Clamp(Num(p, "plotHeight") ?? Num(p, "height") ?? 200, 60, 1200);
+        var unit = Str(p, "unit") ?? string.Empty;
+        var compact = Bool(p, "compact") ?? true;
+        var showAxes = Bool(p, "showAxes");
+        var curve = string.Equals(Str(p, "curve"), "linear", StringComparison.OrdinalIgnoreCase)
+            || Bool(p, "smooth") == false
+            ? ChartCurve.Linear
+            : ChartCurve.Smooth;
+        var displayUnit = IsFormattedUnit(unit) ? string.Empty : unit;
+
+        var chart = new ArcLineChart
+        {
+            Title = Str(p, "title"),
+            Description = Str(p, "description"),
+            Label = Str(p, "label"),
+            Unit = displayUnit,
+            Series = seriesList,
+            Labels = xLabels.Count > 0 ? xLabels : null,
+            Width = explicitWidth is { } w ? (float)Math.Clamp(w, 120, 1600) : 0f,
+            PlotHeight = plotHeight,
+            Curve = curve,
+            ShowArea = defaultArea && seriesList.Count <= 3,
+            ShowDots = Bool(p, "showDots") ?? false,
+            ShowGrid = Bool(p, "showGrid") ?? true,
+            ShowXAxis = Bool(p, "showXAxis") ?? showAxes ?? true,
+            ShowYAxis = Bool(p, "showYAxis") ?? showAxes ?? true,
+            ShowLegend = Bool(p, "showLegend") ?? seriesList.Count > 1,
+            ShowTooltip = Bool(p, "interactive") ?? true,
+            YMinimum = Num(p, "yMin"),
+            YMaximum = Num(p, "yMax"),
+            ShowFrame = false,
+            TickFormatter = v => FormatChartTick(v, unit),
+            FormatValue = v => FormatChartMetric(v, unit, compact, exactUsd: true),
+        };
 
         return new Div
         {
-            Attributes = { ["data-plugin-type"] = sparkline ? "Sparkline" : "LineChart" },
+            Attributes = { ["data-plugin-type"] = "LineChart" },
             Style = explicitWidth is null ? "width: 100%;" : string.Empty,
-            Children =
+            Children = { chart },
+        };
+    }
+
+    private static Node RenderSparkline(JsonObject p)
+    {
+        EnsureArcChartsRegistered();
+
+        var labels = new List<string>();
+        if ((Arr(p, "labels") ?? Arr(p, "categories")) is { Count: > 0 } rawLabels)
+        {
+            foreach (var lbl in rawLabels)
             {
-                new ChartsLineChart
-                {
-                    Title = sparkline ? null : Str(p, "title"),
-                    Series = seriesList,
-                    XLabels = xLabels.Count > 0 ? xLabels : null,
-                    Smooth = Bool(p, "smooth") ?? true,
-                    ShowAxes = !sparkline && (Bool(p, "showAxes") ?? true),
-                    ShowGridLines = !sparkline && (Bool(p, "showGrid") ?? true),
-                    ShowLegend = !sparkline && (Bool(p, "showLegend") ?? seriesList.Count > 1),
-                    ShowTooltip = Bool(p, "interactive") ?? !sparkline,
-                    Width = explicitWidth is { } w ? (float)Math.Clamp(w, 60, 1600) : (sparkline ? 180f : 520f),
-                    Height = height,
-                    Responsive = explicitWidth is null,
-                },
-            },
+                labels.Add(lbl?.ToString() ?? string.Empty);
+            }
+        }
+
+        var values = ReadChartValues(
+            Arr(p, "values") ?? Arr(p, "points") ?? Arr(p, "data"),
+            labels.Count == 0 ? labels : null);
+
+        var explicitWidth = Num(p, "width");
+        var height = (float)Math.Clamp(Num(p, "height") ?? Num(p, "plotHeight") ?? 36, 16, 240);
+        var unit = Str(p, "unit") ?? string.Empty;
+        var interactive = Bool(p, "interactive") ?? true;
+        var curve = string.Equals(Str(p, "curve"), "linear", StringComparison.OrdinalIgnoreCase)
+            || Bool(p, "smooth") == false
+            ? ChartCurve.Linear
+            : ChartCurve.Smooth;
+
+        var colorSpec = Str(p, "color");
+        var levelSpec = Str(p, "level");
+        var strokeColor = TryParseChartColor(colorSpec);
+        var tone = ChartTone.Accent;
+        if (strokeColor is null && !string.IsNullOrWhiteSpace(levelSpec))
+        {
+            switch (levelSpec.Trim().ToLowerInvariant())
+            {
+                case "success":
+                    tone = ChartTone.Success;
+                    break;
+                case "warning":
+                    tone = ChartTone.Warning;
+                    break;
+                case "danger" or "error":
+                    tone = ChartTone.Danger;
+                    break;
+                case "accent" or "info":
+                    tone = ChartTone.Accent;
+                    break;
+                default:
+                    strokeColor = TryParseChartColor(levelSpec);
+                    break;
+            }
+        }
+
+        var sparkline = new ArcSparkline
+        {
+            Values = values,
+            Width = explicitWidth is { } w ? (float)Math.Clamp(w, 40, 1600) : 0f,
+            Height = height,
+            StrokeColor = strokeColor,
+            Tone = tone,
+            Curve = curve,
+            StrokeWidth = 2f,
+            ShowArea = Bool(p, "area") ?? true,
+            ShowEndDot = true,
+            ShowBaseline = true,
+            ReferenceValue = Num(p, "threshold"),
+            ReferenceLabel = Str(p, "thresholdLabel"),
+            ReferenceColor = TryParseChartColor(Str(p, "thresholdColor")),
+            YMinimum = Num(p, "min") ?? Num(p, "yMin"),
+            YMaximum = Num(p, "max") ?? Num(p, "yMax"),
+            PointLabels = labels.Count > 0 ? labels : null,
+            IsInteractive = interactive,
+            ShowTooltip = interactive,
+            AnimateOnMount = false,
+            FormatValue = v => FormatChartMetric(v, unit, compact: true, exactUsd: true),
+        };
+
+        return new Div
+        {
+            Attributes = { ["data-plugin-type"] = "Sparkline" },
+            Style = explicitWidth is null ? "width: 100%;" : string.Empty,
+            Children = { sparkline },
         };
     }
 
@@ -1057,6 +1303,7 @@ public sealed class AwPluginUiRenderer
             Size = MapSize(Str(p, "size") ?? (isIcon ? "sm" : null)),
             Disabled = Bool(p, "disabled") ?? false,
             IsLoading = Bool(p, "loading") ?? false,
+            Class = isIcon ? "octopus-plugin-icon-btn" : null,
             OnClick = _ => FireEvent(p, "onClick"),
             Rest = new AttributeDictionary { ["data-plugin-type"] = isIcon ? "IconButton" : "Button" },
             Children = children,
@@ -1602,32 +1849,159 @@ public sealed class AwPluginUiRenderer
         }
     }
 
-    private static List<ChartPoint> ReadChartPoints(JsonArray? rawPoints, List<string>? xLabels)
+    private static List<double> ReadChartValues(JsonArray? rawPoints, List<string>? xLabels)
     {
-        var pts = new List<ChartPoint>();
+        var values = new List<double>();
         if (rawPoints is null)
         {
-            return pts;
+            return values;
         }
 
         for (var i = 0; i < rawPoints.Count; i++)
         {
             if (rawPoints[i] is JsonValue numVal && numVal.TryGetValue<double>(out var yNum) && double.IsFinite(yNum))
             {
-                pts.Add(new ChartPoint(i, yNum));
+                values.Add(yNum);
                 xLabels?.Add(i.ToString(CultureInfo.InvariantCulture));
             }
             else if (rawPoints[i] is JsonObject ptObj)
             {
-                var x = Num(ptObj, "x") ?? i;
-                var y = Num(ptObj, "y") ?? Num(ptObj, "value") ?? 0;
+                var y = Num(ptObj, "y") ?? Num(ptObj, "value") ?? 0d;
                 var label = Str(ptObj, "label") ?? Str(ptObj, "x") ?? i.ToString(CultureInfo.InvariantCulture);
-                pts.Add(new ChartPoint(x, y, label));
+                values.Add(y);
                 xLabels?.Add(label);
+            }
+            else
+            {
+                values.Add(0d);
+                xLabels?.Add(i.ToString(CultureInfo.InvariantCulture));
             }
         }
 
-        return pts;
+        return values;
+    }
+
+    private static bool IsUsdUnit(string? unit) =>
+        string.Equals(unit?.Trim(), "USD", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPercentUnit(string? unit) =>
+        string.Equals(unit?.Trim(), "%", StringComparison.Ordinal)
+        || string.Equals(unit?.Trim(), "percent", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsByteRateUnit(string? unit) =>
+        string.Equals(unit?.Trim(), "bytes/s", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(unit?.Trim(), "B/s", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsBytesUnit(string? unit) =>
+        string.Equals(unit?.Trim(), "bytes", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(unit?.Trim(), "B", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsFormattedUnit(string? unit) =>
+        IsUsdUnit(unit) || IsPercentUnit(unit) || IsByteRateUnit(unit) || IsBytesUnit(unit);
+
+    private static string FormatChartCompact(double value) => Math.Abs(value) switch
+    {
+        >= 1e12 => string.Create(CultureInfo.InvariantCulture, $"{value / 1e12:0.##}T"),
+        >= 1e9 => string.Create(CultureInfo.InvariantCulture, $"{value / 1e9:0.##}B"),
+        >= 1e6 => string.Create(CultureInfo.InvariantCulture, $"{value / 1e6:0.##}M"),
+        >= 1e3 => string.Create(CultureInfo.InvariantCulture, $"{value / 1e3:0.##}K"),
+        _ => value.ToString("0.##", CultureInfo.InvariantCulture),
+    };
+
+    private static string FormatChartBytes(double bytes, bool shortUnit)
+    {
+        if (!double.IsFinite(bytes) || bytes <= 0)
+        {
+            return shortUnit ? "0" : "0 B";
+        }
+
+        if (bytes < 1024)
+        {
+            return shortUnit
+                ? string.Create(CultureInfo.InvariantCulture, $"{Math.Round(bytes):0}B")
+                : string.Create(CultureInfo.InvariantCulture, $"{Math.Round(bytes):0} B");
+        }
+
+        ReadOnlySpan<string> units = shortUnit ? ["K", "M", "G", "T", "P"] : ["KB", "MB", "GB", "TB", "PB"];
+        var val = bytes / 1024.0;
+        var idx = 0;
+        while (val >= 1024.0 && idx < units.Length - 1)
+        {
+            val /= 1024.0;
+            idx++;
+        }
+
+        var num = val >= 100
+            ? val.ToString("0", CultureInfo.InvariantCulture)
+            : val >= 10
+                ? val.ToString("0.0", CultureInfo.InvariantCulture)
+                : val.ToString("0.##", CultureInfo.InvariantCulture);
+        return shortUnit ? $"{num}{units[idx]}" : $"{num} {units[idx]}";
+    }
+
+    private static string FormatChartTick(double value, string? unit)
+    {
+        if (!double.IsFinite(value))
+        {
+            return string.Empty;
+        }
+
+        if (IsUsdUnit(unit))
+        {
+            return Math.Abs(value) < 1e-9 ? "$0" : "$" + FormatChartCompact(value);
+        }
+
+        if (IsPercentUnit(unit))
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{Math.Round(value):0}%");
+        }
+
+        if (IsByteRateUnit(unit))
+        {
+            return value <= 0 ? "0" : FormatChartBytes(value, shortUnit: true) + "/s";
+        }
+
+        if (IsBytesUnit(unit))
+        {
+            return value <= 0 ? "0" : FormatChartBytes(value, shortUnit: true);
+        }
+
+        return FormatChartCompact(value);
+    }
+
+    private static string FormatChartMetric(double value, string? unit, bool compact, bool exactUsd)
+    {
+        if (!double.IsFinite(value))
+        {
+            return "—";
+        }
+
+        if (IsUsdUnit(unit))
+        {
+            return exactUsd || Math.Abs(value) < 1000
+                ? string.Create(CultureInfo.InvariantCulture, $"${value:N2}")
+                : "$" + FormatChartCompact(value);
+        }
+
+        if (IsPercentUnit(unit))
+        {
+            return exactUsd
+                ? string.Create(CultureInfo.InvariantCulture, $"{value:0.0}%")
+                : string.Create(CultureInfo.InvariantCulture, $"{Math.Round(value):0}%");
+        }
+
+        if (IsByteRateUnit(unit))
+        {
+            return FormatChartBytes(value, shortUnit: false) + "/s";
+        }
+
+        if (IsBytesUnit(unit))
+        {
+            return FormatChartBytes(value, shortUnit: false);
+        }
+
+        var formatted = compact ? FormatChartCompact(value) : value.ToString("0.##", CultureInfo.InvariantCulture);
+        return string.IsNullOrWhiteSpace(unit) ? formatted : $"{formatted} {unit}";
     }
 
     private static Color? TryParseChartColor(string? spec)
@@ -1643,13 +2017,15 @@ public sealed class AwPluginUiRenderer
             return Color.FromRgb(tc.R, tc.G, tc.B);
         }
 
+        var tokens = ArcThemeManager.PeekTokens();
         return trimmed.ToLowerInvariant() switch
         {
-            "accent" or "info" => Color.FromRgb(0x3B, 0x82, 0xF6),
-            "success" => Color.FromRgb(0x10, 0xB9, 0x81),
-            "warning" => Color.FromRgb(0xF5, 0x9E, 0x0B),
-            "danger" or "error" => Color.FromRgb(0xEF, 0x44, 0x44),
-            "muted" or "secondary" => Color.FromRgb(0x94, 0xA3, 0xB8),
+            "accent" or "info" => tokens.Accent,
+            "success" => tokens.Success,
+            "warning" => tokens.Warning,
+            "danger" or "error" => tokens.Danger,
+            "muted" or "secondary" => tokens.TextMuted,
+            "default" or "foreground" => tokens.Foreground,
             _ => null,
         };
     }
@@ -1913,6 +2289,49 @@ public sealed class AwPluginUiRenderer
             {
                 style += string.Create(CultureInfo.InvariantCulture, $" border-radius: {Math.Clamp(radius, 0, 64):0}px;");
             }
+        }
+
+        return style;
+    }
+
+    private static string BuildTooltipHostStyle(JsonObject p, string type)
+    {
+        var style = string.Empty;
+        if (Num(p, "grow") is { } grow && grow > 0)
+        {
+            style += string.Create(CultureInfo.InvariantCulture, $"flex-grow: {grow:0.##}; flex-shrink: 1; min-width: 0;");
+        }
+        else if (Num(p, "shrink") is { } shrink)
+        {
+            style += string.Create(CultureInfo.InvariantCulture, $"flex-shrink: {Math.Max(0, shrink):0.##};");
+        }
+        else if (Num(p, "width") is not null || type is "Button" or "IconButton" or "Icon" or "Badge" or "Kbd" or "Avatar" or "Spinner" or "Ring")
+        {
+            style += "flex-shrink: 0;";
+        }
+
+        if (Num(p, "width") is { } w)
+        {
+            style += string.Create(CultureInfo.InvariantCulture, $" width: {Math.Clamp(w, 0, 4000):0}px; max-width: 100%;");
+        }
+        else if (string.Equals(Str(p, "width"), "fill", StringComparison.Ordinal))
+        {
+            style += " width: 100%;";
+        }
+
+        if (Num(p, "minWidth") is { } minW)
+        {
+            style += string.Create(CultureInfo.InvariantCulture, $" min-width: {Math.Clamp(minW, 0, 4000):0}px;");
+        }
+
+        if (Num(p, "maxWidth") is { } maxW)
+        {
+            style += string.Create(CultureInfo.InvariantCulture, $" max-width: {Math.Clamp(maxW, 0, 4000):0}px;");
+        }
+
+        if (string.Equals(Str(p, "height"), "fill", StringComparison.Ordinal))
+        {
+            style += " height: 100%;";
         }
 
         return style;

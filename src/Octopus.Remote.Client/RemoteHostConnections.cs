@@ -41,6 +41,8 @@ public partial class RemoteHostConnections : IDisposable
     private bool _retriesPaused;
     private bool _disposed;
     private bool _followPairedHosts;
+    /// <summary>Hosts the user disconnected; nothing dials them again until a connection is asked for.</summary>
+    private readonly HashSet<string> _heldOff = new(StringComparer.Ordinal);
 
     private sealed class Link
     {
@@ -48,6 +50,7 @@ public partial class RemoteHostConnections : IDisposable
         public Task<RemoteHostClient>? Connecting;
         public CancellationTokenSource? ConnectingCts;
         public string? Error;
+        public RelayFailure? RelayFailure;
         public IReadOnlyList<AgentMessage> Agents = [];
         public bool AgentsLoading;
         public bool AgentsRescanning;
@@ -62,7 +65,7 @@ public partial class RemoteHostConnections : IDisposable
         public Uri? ActiveEndpoint;
         public int? LanPort;
         public bool UsingLearnedLan;
-        public WifiLink? ProbingWifi;
+        public LanLink? ProbingLan;
         /// <summary>The person disconnected: a connection still being made is closed when it arrives rather than kept.</summary>
         public bool Closed;
         /// <summary>True when this connection is an ephemeral team cloud host (never stored in PairedPeerStore, never auto-retried).</summary>
@@ -94,21 +97,28 @@ public partial class RemoteHostConnections : IDisposable
     /// <summary>Optional controller-side reverse LLM API proxy handler attached automatically to every connected host.</summary>
     public RemoteLlmProxyHandler? LlmProxy { get; set; }
 
-    private async Task<IMessageTransport> DialAsync(Uri address, CancellationToken cancellationToken)
+    private Task<IMessageTransport> DialAsync(Uri address, CancellationToken cancellationToken) =>
+        DialAsync(address, false, cancellationToken);
+
+    private async Task<IMessageTransport> DialAsync(Uri address, bool desktop, CancellationToken cancellationToken)
     {
         if (address.Scheme != RelayScheme) return await Transports.ConnectAsync(address, cancellationToken).ConfigureAwait(false);
         if (_relay is null) throw new IOException("No relay is set up on this computer.");
         var relay = await _relay.GetAsync(false, cancellationToken).ConfigureAwait(false) ?? throw new IOException("This computer is not signed in to a relay.");
         try
         {
-            return await RelayDialer.ConnectAsync(relay, address.Host, progress => CloudHostWaking?.Invoke(address.Host, progress), cancellationToken).ConfigureAwait(false);
+            return await ConnectAsync(relay).ConfigureAwait(false);
         }
         catch (RelayException e) when (e.Failure == RelayFailure.Unauthorized)
         {
             // The token may only have run out a moment ago: once more with one made anew. Refused again, this computer is signed out.
             relay = await _relay.GetAsync(true, relay.Token, cancellationToken).ConfigureAwait(false) ?? throw new IOException("This computer was signed out of the relay. Sign in again in the settings.", e);
-            return await RelayDialer.ConnectAsync(relay, address.Host, progress => CloudHostWaking?.Invoke(address.Host, progress), cancellationToken).ConfigureAwait(false);
+            return await ConnectAsync(relay).ConfigureAwait(false);
         }
+
+        Task<IMessageTransport> ConnectAsync(RelayEndpoint endpoint) => desktop
+            ? RelayDialer.ConnectDesktopAsync(endpoint, address.Host, cancellationToken)
+            : RelayDialer.ConnectAsync(endpoint, address.Host, progress => CloudHostWaking?.Invoke(address.Host, progress), cancellationToken);
     }
 
     /// <summary>The address of a host through the relay this computer uses.</summary>
@@ -170,6 +180,12 @@ public partial class RemoteHostConnections : IDisposable
     public string? ErrorOf(string hostId)
     {
         lock (_gate) return _links.GetValueOrDefault(hostId)?.Error;
+    }
+
+    /// <summary>What the relay (or the way to it) had against the last attempt; null when it worked or failed otherwise.</summary>
+    public RelayFailure? RelayFailureOf(string hostId)
+    {
+        lock (_gate) return _links.GetValueOrDefault(hostId)?.RelayFailure;
     }
 
     /// <summary>The live connection to a host, or null.</summary>
@@ -366,7 +382,19 @@ public partial class RemoteHostConnections : IDisposable
             if (_disposed || _followPairedHosts) return;
             _followPairedHosts = true;
         }
-        foreach (var peer in Hosts.Peers) _ = StartFollowingAsync(peer.Id);
+        foreach (var peer in Hosts.Peers)
+        {
+            if (ShouldFollow(peer.Id) && !IsHeldOff(peer.Id)) _ = StartFollowingAsync(peer.Id);
+        }
+    }
+
+    /// <summary>False for a host whose connection is started by something else.</summary>
+    protected virtual bool ShouldFollow(string hostId) => true;
+
+    /// <summary>True after <see cref="DisconnectAsync"/>, until the host is connected to again.</summary>
+    public bool IsHeldOff(string hostId)
+    {
+        lock (_gate) return _heldOff.Contains(hostId);
     }
 
     private async Task StartFollowingAsync(string hostId)
@@ -388,6 +416,7 @@ public partial class RemoteHostConnections : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            _heldOff.Remove(hostId);
             if (!_links.TryGetValue(hostId, out var link)) _links[hostId] = link = new Link();
             link.Wanted = true;
             if (link.Client is { } client) return Task.FromResult(client);
@@ -723,6 +752,7 @@ public partial class RemoteHostConnections : IDisposable
                     link.ConnectingCts = null;
                 }
                 link.Error = e.Message;
+                link.RelayFailure = (e as RelayException)?.Failure;
                 retry = link.Wanted && !link.Retrying && !link.Closed && !_disposed && _links.ContainsKey(hostId);
                 if (retry) link.Retrying = true;
             }
@@ -791,6 +821,7 @@ public partial class RemoteHostConnections : IDisposable
         RemoteHostClient? client;
         lock (_gate)
         {
+            _heldOff.Add(hostId);
             if (!_links.Remove(hostId, out var link)) return;
             link.Wanted = false;
             link.Retrying = false;
@@ -903,8 +934,13 @@ public partial class RemoteHostConnections : IDisposable
         await PreferLanAsync(hostId, client).ConfigureAwait(false);
     }
 
+    protected virtual void OnDisposing()
+    {
+    }
+
     public void Dispose()
     {
+        OnDisposing();
         List<RemoteHostClient> clients;
         List<CancellationTokenSource> connectingCts;
         CancellationTokenSource wake;
@@ -931,6 +967,7 @@ public partial class RemoteHostConnections : IDisposable
     {
         // Off the caller's thread: the first await may be the keystore.
         await Task.Yield();
+        RelayFailure? relayFailure = null;
         using var all = new CancellationTokenSource();
         lock (_gate)
         {
@@ -956,8 +993,20 @@ public partial class RemoteHostConnections : IDisposable
             var ways = host.Addresses.ToList().Select(text => (Text: (string?)text, Address: ParseAddress(text)))
                 .Where(way => way.Address is { Scheme: not RelayScheme }).ToList();
             if (_relay is not null && await _relay.IsUsableAsync().ConfigureAwait(false)) ways.Add((null, RelayAddress(hostId)));
-            var cachedWifi = _wifi;
-            var cachedLan = ways.Count > 0 ? CachedLanRoute(host, cachedWifi) : null;
+            var network = _lan;
+            // A saved VPN or relay endpoint may have been used most recently. Give one configured
+            // on-link address a head start even when the usual route is down and cannot advertise it.
+            if (network is not null && Description.Kind == DeviceKind.Desktop && LanPreference(host) == true)
+            {
+                var index = ways.FindIndex(way => IsStandardEndpoint(way.Address) && network.IsLocalEndpoint(way.Address));
+                if (index > 0)
+                {
+                    var local = ways[index];
+                    ways.RemoveAt(index);
+                    ways.Insert(0, local);
+                }
+            }
+            var cachedLan = ways.Count > 0 ? CachedLanRoute(host, network) : null;
             if (cachedLan is not null && ways.Any(way => way.Address == cachedLan)) cachedLan = null;
             if (cachedLan is not null) ways.Insert(0, (null, cachedLan));
             var attempts = ways.Select((way, index) => AttemptAsync(way.Address!, way.Text, index)).ToList();
@@ -969,11 +1018,13 @@ public partial class RemoteHostConnections : IDisposable
                 if (!done.IsCompletedSuccessfully)
                 {
                     last = done.IsCanceled ? new OperationCanceledException() : done.Exception!.InnerException;
+                    // Kept apart from the last error: a dead local address may fail after the relay did.
+                    if (last is RelayException refused) relayFailure = refused.Failure;
                     continue;
                 }
                 var (client, text, address) = done.Result;
                 var learned = ReferenceEquals(address, cachedLan);
-                if (learned && (!ReferenceEquals(cachedWifi, _wifi) || GetLanPreference(hostId) != true))
+                if (learned && (!ReferenceEquals(network, _lan) || GetLanPreference(hostId) != true))
                 {
                     await client.DisposeAsync().ConfigureAwait(false);
                     continue;
@@ -989,7 +1040,7 @@ public partial class RemoteHostConnections : IDisposable
                     }, TaskScheduler.Default);
                 }
                 Hosts.Touch(hostId, client.HostDescription.Name, text);
-                Adopt(hostId, link, client, address.Scheme == RelayScheme, address, wifi: learned ? cachedWifi : null);
+                Adopt(hostId, link, client, address.Scheme == RelayScheme, address, lan: learned ? network : null);
                 return client;
             }
             throw new IOException(last switch
@@ -1012,14 +1063,37 @@ public partial class RemoteHostConnections : IDisposable
                     }
                     using var limit = CancellationTokenSource.CreateLinkedTokenSource(all.Token);
                     var learned = ReferenceEquals(address, cachedLan);
-                    if (learned && (cachedWifi is null || !await cachedWifi.CanUseAsync().WaitAsync(all.Token).ConfigureAwait(false)
-                        || !ReferenceEquals(cachedWifi, _wifi) || GetLanPreference(hostId) != true))
+                    if (learned && (network is null || !await network.CanUseAsync().WaitAsync(all.Token).ConfigureAwait(false)
+                        || !ReferenceEquals(network, _lan) || GetLanPreference(hostId) != true))
                     {
                         throw new IOException("Local network access is unavailable.");
                     }
                     limit.CancelAfter(learned ? LanDialLimit : address.Scheme == RelayScheme ? relayLimit : ConnectLimit);
-                    var transport = await Dial(address, limit.Token).ConfigureAwait(false);
-                    var client = await RemoteHostClient.ConnectAsync(transport, identity, Description, PeerExpectation.Paired(key), _hello, null, limit.Token).ConfigureAwait(false);
+                    IMessageTransport transport;
+                    try
+                    {
+                        transport = await Dial(address, limit.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException oce) when (!all.Token.IsCancellationRequested)
+                    {
+                        throw new IOException(
+                            address.Scheme == RelayScheme
+                                ? "Timed out opening the relay tunnel."
+                                : "Timed out connecting to the host.",
+                            oce);
+                    }
+
+                    RemoteHostClient client;
+                    try
+                    {
+                        client = await RemoteHostClient.ConnectAsync(transport, identity, Description, PeerExpectation.Paired(key), _hello, null, limit.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException oce) when (!all.Token.IsCancellationRequested)
+                    {
+                        await transport.DisposeAsync().ConfigureAwait(false);
+                        throw new IOException("The host did not finish the handshake in time.", oce);
+                    }
+
                     return (client, text, address);
                 }
                 catch (Exception e) when (e is HandshakeException or RemoteException or System.Net.WebSockets.WebSocketException or System.Net.Sockets.SocketException)
@@ -1040,6 +1114,7 @@ public partial class RemoteHostConnections : IDisposable
                     link.ConnectingCts = null;
                 }
                 link.Error = e.Message;
+                link.RelayFailure = relayFailure;
                 retry = link.Wanted && !link.Retrying && !link.Closed && !_disposed && _links.ContainsKey(hostId);
                 if (retry) link.Retrying = true;
             }
@@ -1058,8 +1133,23 @@ public partial class RemoteHostConnections : IDisposable
 
     // A live client for a host: remembered, listened to, and replaced when it ends.
     private bool Adopt(string hostId, Link link, RemoteHostClient client, bool throughRelay = false, Uri? endpoint = null,
-        RemoteHostClient? replacing = null, WifiLink? wifi = null)
+        RemoteHostClient? replacing = null, LanLink? lan = null)
     {
+        // Cloud hosts may identify themselves as desktops on the wire. Account pairing also identifies them.
+        if (throughRelay && !link.IsEphemeralTeam && client.TeamAuth is null
+            && (client.HostDescription.Kind == DeviceKind.Cloud || Hosts.Find(hostId)?.Via == PairedVia.Account))
+        {
+            client.DesktopDialer = async ct =>
+            {
+                var identity = await _identity().ConfigureAwait(false);
+                var address = RelayAddress(hostId);
+                var transport = await (Dial == DialAsync ? DialAsync(address, true, ct) : Dial(address, ct)).ConfigureAwait(false);
+                var lane = await RemoteHostClient.ConnectAsync(transport, identity, Description, PeerExpectation.Paired(client.Host),
+                    _hello, cancellationToken: ct).ConfigureAwait(false);
+                return (lane, lane);
+            };
+        }
+
         long initialGeneration;
         var initialTcs = new TaskCompletionSource<IReadOnlyList<AgentMessage>>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate)
@@ -1067,7 +1157,7 @@ public partial class RemoteHostConnections : IDisposable
             // The person disconnected while it was being made: it is closed rather than kept.
             if (link.Closed || !_links.TryGetValue(hostId, out var current) || !ReferenceEquals(current, link)
                 || (replacing is not null && (_retriesPaused || GetLanPreference(hostId) != true
-                    || !ReferenceEquals(link.Client, replacing) || !ReferenceEquals(wifi, _wifi)
+                    || !ReferenceEquals(link.Client, replacing) || !ReferenceEquals(lan, _lan)
                     || !replacing.CanChangeRoute || client.Completion.IsCompleted)))
             {
                 _ = client.DisposeAsync().AsTask();
@@ -1076,16 +1166,18 @@ public partial class RemoteHostConnections : IDisposable
             link.Client = client;
             link.ActiveEndpoint = endpoint;
             link.LanPort = null;
-            link.UsingLearnedLan = wifi is not null;
-            link.ProbingWifi = null;
+            link.UsingLearnedLan = lan is not null;
+            link.ProbingLan = null;
             link.Agents = [];
             if (!link.IsEphemeralTeam)
             {
-                link.Wanted |= _followPairedHosts;
+                link.Wanted |= _followPairedHosts && ShouldFollow(hostId);
+                _heldOff.Remove(hostId);
             }
             link.ThroughRelay = throughRelay;
             link.Connecting = null;
             link.Error = null;
+            link.RelayFailure = null;
             link.Retrying = false;
             initialGeneration = ++link.AgentsRefreshGeneration;
             link.AgentsLoading = true;

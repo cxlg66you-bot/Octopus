@@ -7,14 +7,16 @@ using Microsoft.Extensions.DependencyInjection;
 using Octopus.App.Account;
 using Octopus.App.Composition;
 using Octopus.App.Dialogs;
+using Octopus.App.Localization;
 using Octopus.App.Prompts;
 using Octopus.App.Remote;
 using Octopus.App.Updates;
-using Octopus.App.Localization;
+using Octopus.Core.Projects;
 using Octopus.Platform;
 using Octopus.Remote.Host;
 using Octopus.Remote.Protocol;
 using Octopus.Remote.Security;
+using Octopus.Ssh;
 using Octopus.Storage;
 using Xunit;
 
@@ -493,6 +495,128 @@ public sealed class DialogsAccountTests
     }
 
     [Fact]
+    public void AccountQrPairingView_auto_opens_localizes_and_fits_within_viewport_with_many_devices()
+    {
+        using var session = AwTestApp.Fresh();
+        var prevLang = AppLangResources.CurrentLanguage;
+        AppLangResources.SetLanguage("zh-CN");
+        try
+        {
+            var remoteDir = Path.Combine(session.Paths.DataDirectory, "remote-qr-layout-test");
+            Directory.CreateDirectory(remoteDir);
+            using var identity = DeviceIdentity.Create();
+            var peers = new PairedPeerStore(Path.Combine(remoteDir, "peers.json"));
+            for (var i = 0; i < 8; i++)
+            {
+                using var peerId = DeviceIdentity.Create();
+                peers.Add(
+                    peerId.PublicKey,
+                    new DeviceDescription($"Xiaomi Device {i + 1}", i % 2 == 0 ? DeviceKind.Phone : DeviceKind.Desktop),
+                    addresses: []);
+            }
+
+            var hello = new HelloMessage
+            {
+                Protocol = RemoteProtocol.Version,
+                MinProtocol = RemoteProtocol.Version,
+                MaxProtocol = RemoteProtocol.LatestVersion,
+                AppVersion = "2.0.0-test",
+                Capabilities = [RemoteMethods.CapabilityWorkspace],
+            };
+            var hostService = new RemoteHostService(
+                identity,
+                () => new DeviceDescription("Layout-Test-Mac", DeviceKind.Desktop),
+                peers,
+                new StubHostWorkspace(),
+                hello);
+
+            using var hostBridge = new AwRemoteHostBridge(hostService, "Layout-Test-Mac", dispatcher: session.PlatformServices.Dispatcher);
+            using var pairingBridge = new AwDevicePairingBridge(hostBridge, session.PlatformServices.Dispatcher);
+
+            // Bridge starts expired with no open pairing window; mounting the modal must auto-open it.
+            Assert.Equal(QrCodeStatus.Expired, pairingBridge.QrStatus);
+
+            string? copiedPassword = null;
+            var closed = false;
+            var view = new AwAccountQrPairingView
+            {
+                Bridge = pairingBridge,
+                RemoteHost = hostBridge,
+                OnCopyPassword = pw => copiedPassword = pw,
+                OnClose = () => closed = true,
+            };
+
+            var shell = new Div
+            {
+                Style = "position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;",
+                Children =
+                [
+                    new Div
+                    {
+                        Class = "octo-account-qr-modal-shell",
+                        Children = [view],
+                    },
+                ],
+            };
+
+            using var handle = session.MountNode(shell, new Size(1280, 720));
+
+            // Wait synchronously without await Task.Delay to respect headless dispatcher thread affinity.
+            var deadline = Environment.TickCount64 + 3000;
+            while (view.CurrentQrStatus != QrCodeStatus.Active && Environment.TickCount64 < deadline)
+            {
+                session.PumpFrames(1);
+                Thread.Sleep(10);
+            }
+
+            session.PumpFrames(2);
+            Assert.Equal(QrCodeStatus.Active, view.CurrentQrStatus);
+            Assert.False(string.IsNullOrWhiteSpace(view.CurrentPairingPayload));
+            Assert.Equal(pairingBridge.PairingUri, view.CurrentPairingPayload);
+
+            // Status badge must be localized in Chinese ("有效"), never raw enum "Active".
+            var badge = FindBySlot(handle.Root.RootElement, "pairing-status-badge");
+            Assert.NotNull(badge);
+            var badgeText = CollectText(badge!);
+            Assert.Contains("有效", badgeText, StringComparison.Ordinal);
+            Assert.DoesNotContain("Active", badgeText, StringComparison.Ordinal);
+
+            // Close button is rendered and copy-password works.
+            Assert.NotNull(FindBySlot(handle.Root.RootElement, "pairing-close-button"));
+            view.CopyAccessPassword();
+            session.PumpFrames(1);
+            Assert.True(view.IsPasswordCopied);
+            Assert.Equal(view.CurrentAccessPassword, copiedPassword);
+
+            // Escape closes the modal via OnClose.
+            SendKey(handle, "account-qr-pairing-view", PhysicalKey.Escape);
+            Assert.True(closed);
+
+            // With 8 paired devices inside a 720px viewport, the modal panel must stay completely inside [0, 720].
+            var panel = FindBySlot(handle.Root.RootElement, "account-qr-pairing-view");
+            Assert.NotNull(panel);
+            var bounds = panel!.GetBoundingRect();
+            Assert.True(bounds.Y >= 0, $"Modal top clipped off-screen: Y={bounds.Y}");
+            Assert.True(bounds.Y + bounds.Height <= 720.5, $"Modal bottom clipped off-screen: Bottom={bounds.Y + bounds.Height}");
+            Assert.True(bounds.Height <= 720 * 0.90, $"Modal height exceeded bounded max-height: H={bounds.Height}");
+
+            // Closing the pairing session switches to localized Chinese expired state ("已过期" / "二维码已过期").
+            pairingBridge.ClosePairingSession();
+            session.PumpFrames(2);
+            Assert.Equal(QrCodeStatus.Expired, view.CurrentQrStatus);
+            var expiredOverlay = FindBySlot(handle.Root.RootElement, "pairing-qr-expired");
+            Assert.NotNull(expiredOverlay);
+            var expiredText = CollectText(expiredOverlay!);
+            Assert.Contains("二维码已过期", expiredText, StringComparison.Ordinal);
+            Assert.DoesNotContain("QR code expired", expiredText, StringComparison.Ordinal);
+        }
+        finally
+        {
+            AppLangResources.SetLanguage(prevLang);
+        }
+    }
+
+    [Fact]
     public void Prompts_and_UpdateCards_render_and_handle_actions_and_dismissal_cleanly()
     {
         using var session = AwTestApp.Fresh();
@@ -847,7 +971,7 @@ public sealed class DialogsAccountTests
         dialog.SetNewFolderPath(duplicateDir);
         session.PumpFrames(2);
         Assert.Equal(
-            AppLangResources.Format(AppLangResourceKind.RelocateProjectErrorDuplicate, (object)"OtherApp"),
+            AppLangResources.Format(AppLangResourceKind.RelocateProjectErrorDuplicate, "OtherApp"),
             dialog.ValidationError);
         Assert.False(dialog.TrySubmit());
 
@@ -922,148 +1046,110 @@ public sealed class DialogsAccountTests
     public void TunnelFormDialog_validates_ports_and_supports_new_and_edit_modes()
     {
         using var session = AwTestApp.Fresh();
-        AwTunnelFormResult? submitted = null;
+        TunnelSpec? submitted = null;
         var cancelled = false;
 
-        // 1. New tunnel mode with port & host validation.
+        // 1. New tunnel mode with port mirroring, free-port picker, and field validation.
         var newDialog = new AwTunnelFormDialogView
         {
-            Request = new AwTunnelFormRequest(IsEdit: false, HostAlias: "prod-web"),
+            Request = new AwTunnelFormRequest(IsEdit: false, HostAlias: "prod-web", PickPort: () => 18080),
             OnSubmit = r => submitted = r,
             OnCancel = () => cancelled = true,
         };
 
-        using (var h = session.MountNode(newDialog, new Size(520, 540)))
+        using (var h = session.MountNode(newDialog, new Size(520, 620)))
         {
             var root = h.Root.RootElement;
             Assert.Equal("new", FindBySlot(root, "tunnel-form-dialog-body")?.GetAttribute("data-mode"));
-            Assert.Equal("127.0.0.1", newDialog.CurrentRemoteHost);
+            Assert.Equal("local", FindBySlot(root, "tunnel-form-dialog-body")?.GetAttribute("data-kind"));
+            Assert.Equal("localhost", newDialog.Spec.TargetHost);
 
-            // Out-of-range local port fails validation.
-            newDialog.SetFields("Dev Server", "70000", "127.0.0.1", "5173", autoStart: true);
+            // Target port mirrors to listen port until listen port is typed explicitly.
+            newDialog.SetTargetPort("5173");
+            Assert.Equal(5173, newDialog.Spec.ListenPort);
+
+            // Out-of-range listen port fails validation on ListenPort.
+            newDialog.SetName("Dev Server");
+            newDialog.SetTargetHost("127.0.0.1");
+            newDialog.SetListenPort("70000");
+            newDialog.SetAutoStart(true);
             Assert.False(newDialog.TrySubmit());
             session.PumpFrames(2);
-            Assert.Equal(AppLangResources.Get(AppLangResourceKind.SettingsSshProblemPort), newDialog.ValidationError);
-            Assert.NotNull(FindBySlot(h.Root.RootElement, "dialog-error"));
+            Assert.Contains(newDialog.Issues, i => i.Field == TunnelField.ListenPort && i.Problem == TunnelProblem.Port);
 
-            // Invalid host with spaces fails validation.
-            newDialog.SetFields("Dev Server", "5173", "bad host", "5173", autoStart: true);
+            // Invalid host with spaces fails validation on TargetHost.
+            newDialog.SetListenPort("5173");
+            newDialog.SetTargetHost("bad host");
             Assert.False(newDialog.TrySubmit());
             session.PumpFrames(2);
-            Assert.Equal(AppLangResources.Get(AppLangResourceKind.TunnelProblemAddress), newDialog.ValidationError);
+            Assert.Contains(newDialog.Issues, i => i.Field == TunnelField.TargetHost && i.Problem == TunnelProblem.Address);
 
-            // Zero remote port fails validation.
-            newDialog.SetFields("Dev Server", "5173", "127.0.0.1", "0", autoStart: true);
+            // Zero target port fails validation on TargetPort.
+            newDialog.SetTargetHost("127.0.0.1");
+            newDialog.SetTargetPort("0");
             Assert.False(newDialog.TrySubmit());
             session.PumpFrames(2);
-            Assert.Equal(AppLangResources.Get(AppLangResourceKind.SettingsSshProblemPort), newDialog.ValidationError);
+            Assert.Contains(newDialog.Issues, i => i.Field == TunnelField.TargetPort && i.Problem == TunnelProblem.Port);
 
-            // Valid fields emit AwTunnelFormResult.
-            newDialog.SetFields("Dev Server", "8080", "127.0.0.1", "5173", autoStart: true);
+            // PickFreePort populates listen port and valid fields emit TunnelSpec.
+            newDialog.SetTargetPort("5173");
+            newDialog.PickFreePort();
+            Assert.Equal(18080, newDialog.Spec.ListenPort);
+            newDialog.SetListenPort("8080");
             session.PumpFrames(2);
             SendKey(h, "tunnel-form-dialog-body", PhysicalKey.Enter);
             Assert.NotNull(submitted);
             Assert.Equal("Dev Server", submitted!.Name);
-            Assert.Equal(8080, submitted.LocalPort);
-            Assert.Equal("127.0.0.1", submitted.RemoteHost);
-            Assert.Equal(5173, submitted.RemotePort);
+            Assert.Equal(TunnelKind.Local, submitted.Kind);
+            Assert.Equal(8080, submitted.ListenPort);
+            Assert.Equal("127.0.0.1", submitted.TargetHost);
+            Assert.Equal(5173, submitted.TargetPort);
+            Assert.Equal("127.0.0.1", submitted.BindAddress);
             Assert.True(submitted.AutoStart);
+            Assert.True(submitted.AutoReconnect);
 
             SendKey(h, "tunnel-form-dialog-body", PhysicalKey.Escape);
             Assert.True(cancelled);
         }
 
-        // 2. Edit tunnel mode prefills fields and renders edit title.
-        AwTunnelFormResult? edited = null;
+        // 2. Edit tunnel mode prefills fields (including remote direction and reconnect) and renders edit title.
+        TunnelSpec? edited = null;
+        var initial = new TunnelSpec
+        {
+            Id = "tun-pg",
+            Name = "Postgres",
+            Kind = TunnelKind.Remote,
+            ListenPort = 15432,
+            TargetHost = "localhost",
+            TargetPort = 5432,
+            BindAddress = "0.0.0.0",
+            AutoStart = false,
+            AutoReconnect = false,
+        };
         var editDialog = new AwTunnelFormDialogView
         {
-            Request = new AwTunnelFormRequest(
-                IsEdit: true,
-                HostAlias: "prod-web",
-                InitialName: "Postgres",
-                InitialLocalPort: 15432,
-                InitialRemoteHost: "localhost",
-                InitialRemotePort: 5432,
-                InitialAutoStart: false),
+            Request = new AwTunnelFormRequest(IsEdit: true, HostAlias: "prod-web", Initial: initial),
             OnSubmit = r => edited = r,
         };
 
-        using (var h = session.MountNode(editDialog, new Size(520, 540)))
+        using (var h = session.MountNode(editDialog, new Size(520, 620)))
         {
             var root = h.Root.RootElement;
             Assert.Equal("edit", FindBySlot(root, "tunnel-form-dialog-body")?.GetAttribute("data-mode"));
+            Assert.Equal("remote", FindBySlot(root, "tunnel-form-dialog-body")?.GetAttribute("data-kind"));
             Assert.Contains(AppLangResources.Get(AppLangResourceKind.TunnelFormTitleEdit), CollectText(root), StringComparison.Ordinal);
             Assert.True(editDialog.TrySubmit());
             Assert.NotNull(edited);
-            Assert.Equal("Postgres", edited!.Name);
-            Assert.Equal(15432, edited.LocalPort);
-            Assert.Equal("localhost", edited.RemoteHost);
-            Assert.Equal(5432, edited.RemotePort);
+            Assert.Equal("tun-pg", edited!.Id);
+            Assert.Equal("Postgres", edited.Name);
+            Assert.Equal(TunnelKind.Remote, edited.Kind);
+            Assert.Equal(15432, edited.ListenPort);
+            Assert.Equal("localhost", edited.TargetHost);
+            Assert.Equal(5432, edited.TargetPort);
+            Assert.Equal("0.0.0.0", edited.BindAddress);
             Assert.False(edited.AutoStart);
+            Assert.False(edited.AutoReconnect);
         }
-    }
-
-    [Fact]
-    public async Task InspectWorkspacesDialog_lists_filters_refreshes_and_invokes_row_actions()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        using var session = AwTestApp.Fresh();
-
-        var initialItems = new List<AwInspectWorkspaceItem>
-        {
-            new("ws-clean", "Octopus", "feat/clean", "/repo/.worktrees/clean", AwWorkspaceInspectStatus.Clean, "42 MB", "2h ago"),
-            new("ws-dirty", "Octopus", "feat/dirty", "/repo/.worktrees/dirty", AwWorkspaceInspectStatus.Dirty, "68 MB", "1d ago", IsPinned: true),
-            new("ws-orphan", "Server", "exp/old", "/repo/.worktrees/orphan", AwWorkspaceInspectStatus.Orphaned, "12 MB", "9d ago"),
-            new("ws-missing", "Server", "exp/gone", "/repo/.worktrees/gone", AwWorkspaceInspectStatus.Missing, null, "14d ago"),
-        };
-
-        AwInspectWorkspaceItem? opened = null;
-        AwInspectWorkspaceItem? removed = null;
-        var closed = false;
-
-        var dialog = new AwInspectWorkspacesDialogView
-        {
-            Request = new AwInspectWorkspacesRequest(initialItems),
-            OnOpenFolder = item => opened = item,
-            OnRemoveWorkspace = item => removed = item,
-            OnRefreshAsync = _ => Task.FromResult<IReadOnlyList<AwInspectWorkspaceItem>>([initialItems[0]]),
-            OnClose = () => closed = true,
-        };
-
-        using var h = session.MountNode(dialog, new Size(640, 580));
-        var root = h.Root.RootElement;
-        Assert.NotNull(FindBySlot(root, "inspect-workspaces-dialog-body"));
-        Assert.NotNull(FindBySlot(root, "inspect-workspaces-list"));
-        Assert.NotNull(FindByAttr(root, "data-dialog-workspace", "ws-clean"));
-        Assert.NotNull(FindByAttr(root, "data-dialog-workspace", "ws-dirty"));
-        Assert.NotNull(FindByAttr(root, "data-dialog-workspace", "ws-orphan"));
-        Assert.NotNull(FindByAttr(root, "data-dialog-workspace", "ws-missing"));
-
-        // Filter to dirty only.
-        dialog.SetFilter("dirty");
-        session.PumpFrames(2);
-        Assert.Null(FindByAttr(h.Root.RootElement, "data-dialog-workspace", "ws-clean"));
-        Assert.NotNull(FindByAttr(h.Root.RootElement, "data-dialog-workspace", "ws-dirty"));
-
-        // Open folder works for existing worktree, blocked for Missing worktree.
-        Assert.True(dialog.OpenFolder("ws-clean"));
-        Assert.Equal("ws-clean", opened?.WorkspaceId);
-        Assert.False(dialog.OpenFolder("ws-missing"));
-
-        // Remove action invokes callback.
-        Assert.True(dialog.RemoveWorkspace("ws-orphan"));
-        Assert.Equal("ws-orphan", removed?.WorkspaceId);
-
-        // Refresh replaces workspace list.
-        dialog.SetFilter("all");
-        await dialog.RefreshAsync(ct);
-        session.PumpFrames(2);
-        var only = Assert.Single(dialog.CurrentWorkspaces);
-        Assert.Equal("ws-clean", only.WorkspaceId);
-
-        // Escape closes dialog.
-        SendKey(h, "inspect-workspaces-dialog-body", PhysicalKey.Escape);
-        Assert.True(closed);
     }
 
     [Fact]
@@ -1103,7 +1189,14 @@ public sealed class DialogsAccountTests
 
         var tunnelTask = coordinator.ShowTunnelFormAsync(new AwTunnelFormRequest(), ct);
         Assert.Equal(AwDialogKind.TunnelForm, coordinator.ActiveKind);
-        var tunnelExpected = new AwTunnelFormResult("web", 5173, "127.0.0.1", 5173, true);
+        var tunnelExpected = new TunnelSpec
+        {
+            Name = "web",
+            ListenPort = 5173,
+            TargetHost = "127.0.0.1",
+            TargetPort = 5173,
+            AutoStart = true,
+        };
         coordinator.Complete(tunnelExpected);
         Assert.Equal(tunnelExpected, await tunnelTask);
 

@@ -12,6 +12,7 @@ using Octopus.App.Settings;
 using Octopus.App.Sidebar;
 using Octopus.App.Workspace;
 using Octopus.Core.Projects;
+using Octopus.Core.Settings;
 using Octopus.Git;
 using Xunit;
 
@@ -340,6 +341,171 @@ public sealed class AgentGuiParityTests
         var permTrigger = FindByAttr(root, "data-slot", "engine-picker-permission-trigger");
         Assert.NotNull(permTrigger);
         Assert.Equal("false", permTrigger!.GetAttribute("data-danger"));
+    }
+
+    [Fact]
+    public void EnginePicker_pin_is_scoped_to_engine_persisted_in_settings_and_groups_by_provider()
+    {
+        var settings = new AgentSettings();
+        Assert.False(settings.IsModelPinned("opencode", "deepseek-v4"));
+        settings.PinnedModels.Add(AgentSettings.PinnedModelKey("OpenCode", "deepseek-v4"));
+        Assert.True(settings.IsModelPinned("opencode", "deepseek-v4"));
+        Assert.False(settings.IsModelPinned("claude", "deepseek-v4"));
+
+        var state = new AwEnginePickerState { SelectedEngineId = "opencode", SelectedModelId = "deepseek-v4.1" };
+        state.Engines.Add(new AwEngineTabItem("claude", "Claude Code", "claude"));
+        state.Engines.Add(new AwEngineTabItem("opencode", "OpenCode", "opencode", IsRunning: true));
+        state.Models.Add(new AwEngineModelItem("deepseek-v4", "opencode", "magpie / DeepSeek V4", IsSelected: false));
+        state.Models.Add(new AwEngineModelItem("deepseek-v4", "claude", "Claude Native DeepSeek", IsPinned: true));
+        state.Models.Add(new AwEngineModelItem("deepseek-v4.1", "opencode", "magpie / DeepSeek V4.1", IsSelected: true));
+        state.Models.Add(new AwEngineModelItem("gpt-5", "opencode", "OpenCode / GPT-5"));
+
+        // Same model id under another engine is untouched by pin/select.
+        Assert.False(state.TogglePin("claude", "deepseek-v4"));
+        Assert.True(state.Models.Single(m => m.EngineId == "claude").IsSelected == false);
+        Assert.True(state.TogglePin("opencode", "deepseek-v4"));
+        Assert.False(state.Models.Single(m => m.EngineId == "claude").IsPinned);
+
+        var groups = state.FilteredModelGroups;
+        Assert.True(groups[0].IsPinnedGroup);
+        Assert.Equal(["deepseek-v4", "deepseek-v4.1", "gpt-5"], state.FilteredModels.Select(static m => m.Id).ToArray());
+        Assert.Equal("magpie", groups[1].Title);
+        Assert.Equal("OpenCode", groups[1].Subtitle);
+        Assert.Equal("OpenCode", groups[2].Title);
+        Assert.Null(groups[2].Subtitle);
+
+        // Selecting the other engine's duplicate id only marks that agent's row.
+        state.SelectModel("deepseek-v4", "claude");
+        Assert.True(state.Models.Single(m => m.EngineId == "claude").IsSelected);
+        Assert.False(state.Models.First(m => m.EngineId == "opencode" && m.Id == "deepseek-v4").IsSelected);
+
+        // Query searches across engines and shows one section per agent/provider.
+        state.SelectedEngineId = "opencode";
+        state.SearchQuery = "deepseek";
+        var searchGroups = state.FilteredModelGroups;
+        Assert.Contains(searchGroups, static g => g.IsPinnedGroup && g.Models.Any(m => m.Id == "deepseek-v4"));
+        Assert.Contains(searchGroups, static g => g.Title == "Claude Code" && g.Models.Any(m => m.EngineId == "claude"));
+        Assert.Contains(searchGroups, static g => g.Title == "magpie");
+
+        // Unpinning removes the favorite section and restores the provider group layout.
+        Assert.False(state.TogglePin("opencode", "deepseek-v4"));
+        Assert.DoesNotContain(state.FilteredModelGroups, static g => g.IsPinnedGroup);
+
+        // SetPin synchronizes sibling tabs idempotently without flipping already-matching rows.
+        Assert.True(state.SetPin("opencode", "deepseek-v4", true));
+        Assert.False(state.SetPin("opencode", "deepseek-v4", true));
+        Assert.True(state.Models.First(m => m.EngineId == "opencode" && m.Id == "deepseek-v4").IsPinned);
+        Assert.False(state.Models.Single(m => m.EngineId == "claude").IsPinned);
+    }
+
+    [Fact]
+    public void TurnBridge_live_model_refresh_restores_persisted_pinned_state_for_dynamic_models()
+    {
+        var settings = new AgentSettings();
+        settings.PinnedModels.Add(AgentSettings.PinnedModelKey("opencode", "magpie/deepseek-v4.1-flash"));
+
+        var tabState = new AwAgentGuiTabState { AgentId = "opencode" };
+        using var bridge = new AwAgentTurnBridge(tabState)
+        {
+            IsModelPinned = settings.IsModelPinned,
+        };
+
+        var start = new AcpSessionStartResult
+        {
+            SessionId = "sess-live",
+            Kind = "new",
+            Models = new AcpSessionModelState
+            {
+                CurrentModelId = "magpie/deepseek-v4.1-flash",
+                AvailableModels =
+                [
+                    new AcpModelInfo { ModelId = "magpie/deepseek-v4.1-flash", Name = "magpie / DeepSeek V4.1 Flash" },
+                    new AcpModelInfo { ModelId = "opencode/gpt-5", Name = "OpenCode / GPT-5" },
+                ],
+            },
+        };
+
+        bridge.ApplySessionStart(start);
+
+        var pinned = Assert.Single(tabState.Composer.EnginePicker.Models, m => m.Id == "magpie/deepseek-v4.1-flash");
+        var unpinned = Assert.Single(tabState.Composer.EnginePicker.Models, m => m.Id == "opencode/gpt-5");
+        Assert.True(pinned.IsPinned);
+        Assert.False(unpinned.IsPinned);
+        Assert.True(tabState.Composer.EnginePicker.FilteredModelGroups[0].IsPinnedGroup);
+    }
+
+    [Fact]
+    public void Composer_SetSelectedModel_updates_effort_preview_label_and_dismissing_picker_reverts_uncommitted_backend_preview()
+    {
+        var composer = new AwComposerState
+        {
+            AgentId = "codex",
+            RunningBackendRef = "provider:cowork-openai-responses",
+        };
+        composer.EnginePicker.SelectedEngineId = "codex";
+        composer.EnginePicker.SelectedBackendRef = "provider:cowork-openai-responses";
+        composer.EnginePicker.PreviewEffortModelLabel = "GPT-5.4 Mini";
+
+        composer.SetSelectedModel("gpt-5.6-sol", "5.6 Sol", "openai");
+        Assert.Equal("5.6 Sol", composer.EnginePicker.PreviewEffortModelLabel);
+        Assert.Equal("openai", composer.EnginePicker.PreviewEffortModelIconKey);
+
+        using var session = AwTestApp.Fresh();
+        var backendCalls = new List<(string EngineId, string BackendRef)>();
+        var switched = new List<(string EngineId, string? ModelId)>();
+        var view = new AwAgentComposerView
+        {
+            State = composer,
+            OnBackendSelected = (engineId, backendRef) =>
+            {
+                backendCalls.Add((engineId, backendRef));
+                composer.EnginePicker.SelectedBackendRef = backendRef;
+            },
+            OnSwitchAgent = (engineId, modelId) => switched.Add((engineId, modelId)),
+        };
+
+        using var mounted = session.MountNode(view, new Size(920, 320));
+        var openMethod = typeof(AwAgentComposerView).GetMethod(
+            "HandleEnginePickerOpenChanged",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var backendMethod = typeof(AwAgentComposerView).GetMethod(
+            "HandleBackendSelected",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(openMethod);
+        Assert.NotNull(backendMethod);
+
+        // Open picker, preview custom proxy backend, then dismiss without clicking a model -> must revert to running backend.
+        openMethod.Invoke(view, [true]);
+        backendMethod.Invoke(view, ["codex", "provider:hd2y-sub2api"]);
+        Assert.Equal("provider:hd2y-sub2api", composer.EnginePicker.SelectedBackendRef);
+
+        openMethod.Invoke(view, [false]);
+        Assert.Empty(switched);
+        Assert.Equal("provider:cowork-openai-responses", composer.EnginePicker.SelectedBackendRef);
+        Assert.Equal(("codex", "provider:cowork-openai-responses"), backendCalls[^1]);
+    }
+
+    [Fact]
+    public void EnginePicker_renders_pinned_and_provider_group_headers_when_search_spans_engines()
+    {
+        using var session = AwTestApp.Fresh();
+        var state = new AwEnginePickerState { SelectedEngineId = "opencode", SearchQuery = "deepseek" };
+        state.Engines.Add(new AwEngineTabItem("claude", "Claude Code", "claude"));
+        state.Engines.Add(new AwEngineTabItem("opencode", "OpenCode", "opencode", IsRunning: true));
+        state.Models.Add(new AwEngineModelItem("deepseek-v4", "opencode", "magpie / DeepSeek V4", IsPinned: true));
+        state.Models.Add(new AwEngineModelItem("deepseek-v4.1", "opencode", "magpie / DeepSeek V4.1", IsSelected: true));
+        state.Models.Add(new AwEngineModelItem("deepseek-r1", "claude", "Claude Code / DeepSeek R1"));
+
+        var view = new AwEnginePickerView { State = state };
+        using var mounted = session.MountNode(view, new Size(440, 560));
+        var root = mounted.Root.RootElement;
+
+        var headers = FindAllByAttr(root, "data-slot", "engine-picker-model-group");
+        Assert.Equal(3, headers.Count);
+        Assert.Equal("true", headers[0].GetAttribute("data-pinned-group"));
+        Assert.Contains(headers, static h => h.GetAttribute("data-group-key") == "opencode\u001fmagpie");
+        Assert.Contains(headers, static h => h.GetAttribute("data-group-key") == "claude\u001fclaude code");
+        Assert.Equal(3, FindAllByAttr(root, "data-slot", "engine-picker-model-row").Count);
     }
 
     [Fact]
@@ -1853,8 +2019,18 @@ public sealed class AgentGuiParityTests
             mounted.Window.SendPointer(in move);
             session.PumpFrames(2);
 
-            Thread.Sleep(350);
-            session.PumpFrames(4);
+            // Tooltip delays use wall time; pump the dispatcher until the requested tip is visible.
+            var deadline = Environment.TickCount64 + 3000;
+            while (Environment.TickCount64 < deadline)
+            {
+                Thread.Sleep(16);
+                session.PumpFrames(2);
+                if (FindAllByAttr(root, "data-slot", "arc-tooltip-content").Any(el =>
+                    el.GetAttribute("data-state") == "open" && ExtractText(el) == expectedTip))
+                {
+                    break;
+                }
+            }
 
             var openTooltips = FindAllByAttr(root, "data-slot", "arc-tooltip-content")
                 .Where(el => string.Equals(el.GetAttribute("data-state"), "open", StringComparison.Ordinal))
@@ -1871,6 +2047,124 @@ public sealed class AgentGuiParityTests
         Assert.DoesNotContain(
             FindAllByAttr(root, "data-slot", "arc-tooltip-content"),
             el => string.Equals(el.GetAttribute("data-state"), "open", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AgentTimeline_hovering_message_and_composer_icon_buttons_shows_top_tooltip()
+    {
+        using var session = AwTestApp.Fresh();
+
+        var tabState = new AwAgentGuiTabState
+        {
+            AgentId = "claude",
+            AgentName = "Claude Code",
+            WorkingDirectory = "/tmp/octopus",
+        };
+        tabState.Composer.SupportsImageAttachments = true;
+        tabState.Composer.ShowFanOutDispatch = true;
+        tabState.Messages.Add(new AwTimelineMessageItem
+        {
+            Id = "u-tip",
+            Kind = AwTimelineItemKind.User,
+            Text = "Check this",
+        });
+        tabState.Messages.Add(new AwTimelineMessageItem
+        {
+            Id = "a-tip",
+            Kind = AwTimelineItemKind.Assistant,
+            AgentId = "claude",
+            AuthorName = "Claude Code",
+            MarkdownText = "Done checking.",
+        });
+
+        var forkedCount = 0;
+        var retriedCount = 0;
+        var tabView = new AwAgentGuiTabView
+        {
+            State = tabState,
+            MarkdownServices = AwMarkdownServicesFactory.Shared,
+            OnEditTurn = static _ => { },
+            OnRetryTurn = _ => retriedCount++,
+            OnForkTurn = _ => forkedCount++,
+            OnCopyMessageText = static _ => { },
+            OnPickAttachment = static () => { },
+            OnOpenFanOutDispatch = static () => { },
+        };
+
+        using var mounted = session.MountNode(tabView, new Size(960, 680));
+        session.PumpFrames(4);
+        var root = mounted.Root.RootElement;
+
+        var slots = new[]
+        {
+            "timeline-copy-assistant-message",
+            "timeline-quote-assistant-message",
+            "timeline-copy-markdown-message",
+            "timeline-retry-assistant-message",
+            "timeline-fork-assistant-message",
+            "timeline-quote-user-message",
+            "timeline-edit-user-message",
+            "timeline-reuse-user-message",
+            "timeline-fork-user-message",
+            "timeline-copy-user-message",
+            "composer-attach-btn",
+            "composer-fanout-btn",
+            "composer-send-btn",
+            "composer-settings-btn",
+        };
+
+        var timestampMs = 10;
+        foreach (var slot in slots)
+        {
+            var button = Assert.IsType<Element>(FindByAttr(root, "data-slot", slot));
+            var expectedTip = button.GetAttribute("title");
+            Assert.False(string.IsNullOrWhiteSpace(expectedTip), $"Missing title on {slot}");
+
+            var rect = button.GetBoundingRect();
+            var center = new Point(rect.X + (rect.Width * 0.5f), rect.Y + (rect.Height * 0.5f));
+            var move = new RawPointerEvent(
+                RawPointerEventType.Move,
+                PointerType.Mouse,
+                pointerId: 1,
+                center,
+                PointerButtons.None,
+                PointerButtons.None,
+                KeyModifiers.None,
+                TimeSpan.FromMilliseconds(timestampMs));
+            timestampMs += 20;
+            mounted.Window.SendPointer(in move);
+            session.PumpFrames(2);
+
+            // Tooltip delays use wall time; pump the dispatcher until the requested tip is visible.
+            var deadline = Environment.TickCount64 + 3000;
+            while (Environment.TickCount64 < deadline)
+            {
+                Thread.Sleep(16);
+                session.PumpFrames(2);
+                if (FindAllByAttr(root, "data-slot", "arc-tooltip-content").Any(el =>
+                    el.GetAttribute("data-state") == "open" && ExtractText(el) == expectedTip))
+                {
+                    break;
+                }
+            }
+
+            var openTooltips = FindAllByAttr(root, "data-slot", "arc-tooltip-content")
+                .Where(el => string.Equals(el.GetAttribute("data-state"), "open", StringComparison.Ordinal))
+                .ToList();
+            var tooltip = Assert.Single(openTooltips, el => string.Equals(ExtractText(el), expectedTip, StringComparison.Ordinal));
+            Assert.Equal("top", tooltip.GetAttribute("data-side"));
+        }
+
+        // Clicking Tooltip-wrapped buttons still invokes actions and opens popovers.
+        ClickElement(mounted, Assert.IsType<Element>(FindByAttr(root, "data-slot", "timeline-retry-assistant-message")));
+        ClickElement(mounted, Assert.IsType<Element>(FindByAttr(root, "data-slot", "timeline-fork-assistant-message")));
+        session.PumpFrames(2);
+        Assert.Equal(1, retriedCount);
+        Assert.Equal(1, forkedCount);
+
+        ClickElement(mounted, Assert.IsType<Element>(FindByAttr(root, "data-slot", "composer-settings-btn")));
+        session.PumpFrames(3);
+        Assert.NotNull(FindByAttr(root, "data-slot", "composer-settings-popover"));
     }
 
     [Fact]

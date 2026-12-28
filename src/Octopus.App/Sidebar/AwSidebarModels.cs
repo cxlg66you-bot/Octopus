@@ -69,7 +69,11 @@ public sealed record AwDeviceEntry(
     bool HasCustomAppearance = false,
     bool IsThroughRelay = false,
     string? CloudState = null,
-    string? CloudWakeStage = null)
+    string? CloudWakeStage = null,
+    // The last attempt never got as far as the relay, so nothing newer is known about the device itself.
+    bool IsRelayUnreachable = false,
+    // Null for a device agents cannot be sent to at all (this computer, SSH hosts).
+    bool? IsCollabAllowed = null)
 {
     public string Initial => string.IsNullOrWhiteSpace(Name)
         ? "?"
@@ -93,6 +97,11 @@ public sealed record AwDeviceEntry(
             if (Kind == AwDeviceKind.Local)
             {
                 return AppLangResources.Get(AppLangResourceKind.DeviceStatusLocal);
+            }
+
+            if (Status == AwDeviceConnectionStatus.Connecting && IsRelayUnreachable)
+            {
+                return AppLangResources.Get(AppLangResourceKind.DeviceStatusRelayUnreachable);
             }
 
             if (Kind == AwDeviceKind.Cloud)
@@ -133,7 +142,9 @@ public sealed record AwDeviceEntry(
                 {
                     "provisioning" => AppLangResources.Get(AppLangResourceKind.DeviceCloudProvisioning),
                     "stopping" => AppLangResources.Get(AppLangResourceKind.DeviceCloudStopping),
-                    _ => AppLangResources.Get(AppLangResourceKind.DeviceCloudStarting),
+                    "starting" or "hibernated" => AppLangResources.Get(AppLangResourceKind.DeviceCloudStarting),
+                    // A machine that is up, or of unknown state, is only being connected to: nothing is waking.
+                    _ => AppLangResources.Get(AppLangResourceKind.DeviceStatusConnecting),
                 },
             _ => normalizedState switch
             {
@@ -174,6 +185,8 @@ public sealed record AwSubagentItem(
     int ToolCalls = 0,
     string Elapsed = "0s");
 
+public sealed record AwSubagentActivation(AwSessionRowItem Session, AwSubagentItem Subagent);
+
 public sealed record AwSessionRowItem(
     string Id,
     string ProjectId,
@@ -194,7 +207,19 @@ public sealed record AwSessionRowItem(
     IReadOnlyList<AwSessionRowItem>? SpawnedChildren = null,
     string? DecorationBadge = null,
     string? DecorationColor = null,
-    string? DecorationTooltip = null);
+    string? DecorationTooltip = null,
+    bool CanReorder = true,
+    string? ParentId = null,
+    DateTimeOffset? CompletedAt = null,
+    string? HostBadgeTip = null,
+    string? BranchTip = null,
+    string? OriginTip = null,
+    bool IsOriginLocal = false,
+    AwSyncTone SyncTone = AwSyncTone.Neutral,
+    string? IsolationBadge = null,
+    int PeerThreadCount = 0,
+    bool IsTunnelModel = false,
+    string? TipDetails = null);
 
 public sealed record AwWorkspaceGroupItem(
     string Id,
@@ -209,7 +234,9 @@ public sealed record AwWorkspaceGroupItem(
     string? SandboxBadge = null,
     bool IsExpanded = true,
     IReadOnlyList<AwSessionRowItem>? Items = null,
-    int DirtyCount = 0);
+    int DirtyCount = 0,
+    bool IsDelegated = false,
+    bool IsDeviceMissing = false);
 
 public sealed record AwProjectChipItem(
     string Id,
@@ -248,7 +275,8 @@ public sealed record AwProjectGroupItem(
     string Name,
     string TintHex = "#6366F1",
     bool IsExpanded = false,
-    bool IsMergedWorkspaces = false);
+    bool IsMergedWorkspaces = false,
+    string? RemoteHost = null);
 
 public sealed record AwTeamSpaceOption(
     string? TeamId,
@@ -275,11 +303,17 @@ public sealed partial class AwSidebarState : ObservableObject
     private readonly List<AwBotRailAvatar> _botAvatars = [];
     private readonly Dictionary<string, List<AwWorkspaceGroupItem>> _workspacesByProject = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<AwSessionRowItem>> _sessionsByProject = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _expandedSubagentRows = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, bool> _nestedRowsExpanded = new(StringComparer.Ordinal);
+    private HashSet<string>? _delegatorIds;
     private readonly HashSet<string> _expandedFinishedSubagentRows = new(StringComparer.Ordinal);
     private readonly HashSet<string> _collapsedWorkspaces = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, bool> _projectFolding = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _visitedProjects = new(StringComparer.Ordinal);
+    private bool? _isUngroupedOpen;
     private readonly List<AwTeamSpaceOption> _teamSpaces = [];
     private readonly List<AwTeamCloudMachine> _teamMachines = [];
+    private int _deferNotificationDepth;
+    private bool _deferredNotificationPending;
 
     [ObservableProperty]
     private bool _isSidebarCollapsed;
@@ -289,6 +323,12 @@ public sealed partial class AwSidebarState : ObservableObject
 
     [ObservableProperty]
     private bool _isPluginMarketplaceActive;
+
+    /// <summary>The fleet workbench fills the window.</summary>
+    [ObservableProperty]
+    private bool _isFleetActive;
+
+    private int _fleetNeedsCount;
 
     [ObservableProperty]
     private bool _isPluginMarketplacePinned;
@@ -316,6 +356,17 @@ public sealed partial class AwSidebarState : ObservableObject
 
     [ObservableProperty]
     private string? _activeProjectId;
+
+    // A project that was opened stays open in the inset sidebar, or every switch would move the rows below it.
+    partial void OnActiveProjectIdChanged(string? value)
+    {
+        if (!string.IsNullOrEmpty(value))
+        {
+            _visitedProjects.Add(value);
+        }
+
+        _isUngroupedOpen = null;
+    }
 
     [ObservableProperty]
     private string? _activeSessionId;
@@ -375,6 +426,19 @@ public sealed partial class AwSidebarState : ObservableObject
         }
     }
 
+    /// <summary>Work on any machine that waits for the user; the number on the workbench button.</summary>
+    public int FleetNeedsCount
+    {
+        get => _fleetNeedsCount;
+        set
+        {
+            if (SetProperty(ref _fleetNeedsCount, value))
+            {
+                NotifyChanged();
+            }
+        }
+    }
+
     public IReadOnlyList<AwDeviceEntry> Devices => _devices;
 
     public IReadOnlyList<AwProjectChipItem> Projects => _projects;
@@ -398,7 +462,10 @@ public sealed partial class AwSidebarState : ObservableObject
         ?? _devices.FirstOrDefault();
 
     public AwProjectChipItem? CurrentProject =>
-        _projects.FirstOrDefault(p => string.Equals(p.Id, ActiveProjectId, StringComparison.Ordinal))
+        _projects.FirstOrDefault(p =>
+            string.Equals(p.Id, ActiveProjectId, StringComparison.Ordinal)
+            && (string.IsNullOrWhiteSpace(ActiveDeviceId)
+                || string.Equals(p.DeviceId, ActiveDeviceId, StringComparison.Ordinal)))
         ?? VisibleProjectsForCurrentDevice().FirstOrDefault();
 
     public bool ShowPinnedMarketplace => IsPluginMarketplacePinned || IsPluginMarketplaceActive;
@@ -409,13 +476,28 @@ public sealed partial class AwSidebarState : ObservableObject
 
     public event EventHandler? Changed;
 
+    /// <summary>
+    /// Ref-counted batching scope that suppresses intermediate <see cref="Changed"/> notifications
+    /// and raises <see cref="Changed"/> once when the outermost scope disposes if any mutation occurred.
+    /// </summary>
+    public IDisposable DeferNotifications()
+    {
+        _deferNotificationDepth++;
+        return new NotificationDeferralScope(this);
+    }
+
     public event EventHandler<AwProjectChipItem>? ProjectSelected;
+
+    public event EventHandler<string?>? GroupExpandedChanged;
 
     public event EventHandler<AwDeviceEntry>? DeviceSelected;
 
     public event EventHandler<AwSessionRowItem>? SessionActivated;
 
     public event EventHandler<AwSessionRowItem>? SessionClosed;
+
+    /// <summary>A subagent card was clicked: open its session and show that subagent.</summary>
+    public event EventHandler<AwSubagentActivation>? SubagentActivated;
 
     public event EventHandler<AwSessionRowItem>? SessionPopoutRequested;
 
@@ -449,11 +531,16 @@ public sealed partial class AwSidebarState : ObservableObject
 
     public event EventHandler? PluginMarketplaceRequested;
 
+    /// <summary>The workbench button was pressed; it opens the page or closes it again.</summary>
+    public event EventHandler? FleetRequested;
+
     public event EventHandler? PluginMarketplacePinnedChanged;
 
     public event EventHandler? AccountRequested;
 
     public event EventHandler<AwDeviceEntry>? DeviceCustomizeRequested;
+
+    public event EventHandler<AwDeviceEntry>? DeviceCollabToggleRequested;
 
     // Context menu events: projects
     public event EventHandler<AwProjectChipItem>? ProjectRenameRequested;
@@ -462,9 +549,13 @@ public sealed partial class AwSidebarState : ObservableObject
 
     public event EventHandler<AwProjectChipItem>? ProjectRelocateRequested;
 
+    public event EventHandler<AwProjectChipItem>? ProjectMoveToGroupRequested;
+
     public event EventHandler<(string ProjectId, bool MoveUp)>? ProjectMoveRequested;
 
     public event EventHandler<AwProjectChipItem>? ProjectSandboxRequested;
+
+    public event EventHandler<AwProjectChipItem>? ProjectExportTeamConfigRequested;
 
     public event EventHandler<AwProjectChipItem>? ProjectRevealRequested;
 
@@ -473,6 +564,8 @@ public sealed partial class AwSidebarState : ObservableObject
     public event EventHandler<AwProjectChipItem>? ProjectRemoveRequested;
 
     // Context menu events: project groups
+    public event EventHandler<IReadOnlyList<string>>? GroupCreateRequested;
+
     public event EventHandler<AwProjectGroupItem>? GroupRenameRequested;
 
     public event EventHandler<AwProjectGroupItem>? GroupAppearanceRequested;
@@ -520,6 +613,15 @@ public sealed partial class AwSidebarState : ObservableObject
             ActiveDeviceId = _devices[0].Id;
         }
 
+        if (ActiveProjectId is null
+            || _projects.All(p =>
+                !string.Equals(p.Id, ActiveProjectId, StringComparison.Ordinal)
+                || (!string.IsNullOrWhiteSpace(ActiveDeviceId)
+                    && !string.Equals(p.DeviceId, ActiveDeviceId, StringComparison.Ordinal))))
+        {
+            ActiveProjectId = VisibleProjectsForCurrentDevice().FirstOrDefault()?.Id;
+        }
+
         NotifyChanged();
     }
 
@@ -533,7 +635,11 @@ public sealed partial class AwSidebarState : ObservableObject
             _groups.AddRange(groups);
         }
 
-        if (ActiveProjectId is null || _projects.All(p => !string.Equals(p.Id, ActiveProjectId, StringComparison.Ordinal)))
+        if (ActiveProjectId is null
+            || _projects.All(p =>
+                !string.Equals(p.Id, ActiveProjectId, StringComparison.Ordinal)
+                || (!string.IsNullOrWhiteSpace(ActiveDeviceId)
+                    && !string.Equals(p.DeviceId, ActiveDeviceId, StringComparison.Ordinal))))
         {
             ActiveProjectId = VisibleProjectsForCurrentDevice().FirstOrDefault()?.Id;
         }
@@ -591,6 +697,18 @@ public sealed partial class AwSidebarState : ObservableObject
             ? null
             : _groups.FirstOrDefault(g => string.Equals(g.Id, groupId, StringComparison.Ordinal));
 
+    public IReadOnlyList<AwProjectGroupItem> GetGroupsForProject(AwProjectChipItem project)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        var remoteHost = string.Equals(project.DeviceId, "local", StringComparison.OrdinalIgnoreCase)
+            || project.DeviceId.StartsWith(DeviceKeys.SshPrefix, StringComparison.OrdinalIgnoreCase)
+            ? null
+            : project.DeviceId;
+        return _groups
+            .Where(g => string.Equals(g.RemoteHost, remoteHost, StringComparison.Ordinal))
+            .ToList();
+    }
+
     public void SetProjectWorkspaces(string projectId, IEnumerable<AwWorkspaceGroupItem> workspaces)
     {
         _workspacesByProject[projectId] = workspaces.ToList();
@@ -599,7 +717,8 @@ public sealed partial class AwSidebarState : ObservableObject
 
     public void SetProjectSessions(string projectId, IEnumerable<AwSessionRowItem> sessions)
     {
-        _sessionsByProject[projectId] = sessions.ToList();
+        _sessionsByProject[projectId] = sessions.Where(static s => s.Kind != ProjectItemKind.File).ToList();
+        _delegatorIds = null;
         NotifyChanged();
     }
 
@@ -611,7 +730,8 @@ public sealed partial class AwSidebarState : ObservableObject
         string projectId,
         string sessionId,
         AwSessionActivity sessionActivity,
-        AwSessionActivity projectActivity)
+        AwSessionActivity projectActivity,
+        DateTimeOffset? completedAt = null)
     {
         if (!_sessionsByProject.TryGetValue(projectId, out var sessions))
         {
@@ -631,9 +751,10 @@ public sealed partial class AwSidebarState : ObservableObject
         }
 
         var changed = false;
-        if (sessions[sessionIdx].Activity != sessionActivity)
+        var nextCompletedAt = completedAt ?? sessions[sessionIdx].CompletedAt;
+        if (sessions[sessionIdx].Activity != sessionActivity || sessions[sessionIdx].CompletedAt != nextCompletedAt)
         {
-            sessions[sessionIdx] = sessions[sessionIdx] with { Activity = sessionActivity };
+            sessions[sessionIdx] = sessions[sessionIdx] with { Activity = sessionActivity, CompletedAt = nextCompletedAt };
             changed = true;
         }
 
@@ -651,22 +772,81 @@ public sealed partial class AwSidebarState : ObservableObject
         return true;
     }
 
+    /// <summary>
+    /// Updates a single session row's title in place and notifies once if the title changed.
+    /// </summary>
+    public bool TryUpdateSessionTitle(string projectId, string sessionId, string newTitle)
+    {
+        if (string.IsNullOrWhiteSpace(projectId) || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        if (!_sessionsByProject.TryGetValue(projectId, out var sessions))
+        {
+            return false;
+        }
+
+        var sessionIdx = sessions.FindIndex(s => string.Equals(s.Id, sessionId, StringComparison.Ordinal));
+        if (sessionIdx < 0)
+        {
+            return false;
+        }
+
+        var normalized = newTitle ?? string.Empty;
+        if (!string.Equals(sessions[sessionIdx].Title, normalized, StringComparison.Ordinal))
+        {
+            sessions[sessionIdx] = sessions[sessionIdx] with { Title = normalized };
+            NotifyChanged();
+        }
+
+        return true;
+    }
+
+    /// <summary>Replaces the subagents under one session row; false when the row is not in the sidebar.</summary>
+    public bool TryUpdateSessionSubagents(string projectId, string sessionId, IReadOnlyList<AwSubagentItem>? subagents)
+    {
+        if (!_sessionsByProject.TryGetValue(projectId, out var sessions))
+        {
+            return false;
+        }
+
+        var index = sessions.FindIndex(s => string.Equals(s.Id, sessionId, StringComparison.Ordinal));
+        if (index < 0)
+        {
+            return false;
+        }
+
+        sessions[index] = sessions[index] with { Subagents = subagents };
+        NotifyChanged();
+        return true;
+    }
+
     public void AddSession(AwSessionRowItem session, bool activate = true)
     {
         ArgumentNullException.ThrowIfNull(session);
-        if (!_sessionsByProject.TryGetValue(session.ProjectId, out var list))
+        if (session.Kind == ProjectItemKind.File)
         {
-            list = [];
-            _sessionsByProject[session.ProjectId] = list;
+            return;
         }
 
-        list.Add(session);
-        if (activate)
+        using (DeferNotifications())
         {
-            ActiveSessionId = session.Id;
-        }
+            if (!_sessionsByProject.TryGetValue(session.ProjectId, out var list))
+            {
+                list = [];
+                _sessionsByProject[session.ProjectId] = list;
+            }
 
-        NotifyChanged();
+            list.Add(session);
+            _delegatorIds = null;
+            if (activate)
+            {
+                ActiveSessionId = session.Id;
+            }
+
+            NotifyChanged();
+        }
     }
 
     public void SetTeamSpaces(IEnumerable<AwTeamSpaceOption> options, IEnumerable<AwTeamCloudMachine>? machines = null, string? selectedTeamId = null)
@@ -696,16 +876,93 @@ public sealed partial class AwSidebarState : ObservableObject
     public IReadOnlyList<AwSessionRowItem> GetAllSessions(string projectId) =>
         _sessionsByProject.TryGetValue(projectId, out var list) ? list : [];
 
-    public IReadOnlyList<AwSessionRowItem> GetFilteredSessions(string projectId)
+    public int CountLocalAgentSessions(string agentId)
+    {
+        if (string.IsNullOrWhiteSpace(agentId)) return 0;
+        var localProjects = _projects
+            .Where(static p => string.Equals(p.DeviceId, "local", StringComparison.Ordinal))
+            .Select(static p => p.Id)
+            .ToHashSet(StringComparer.Ordinal);
+        var count = 0;
+        foreach (var (projectId, sessions) in _sessionsByProject)
+        {
+            if (localProjects.Count > 0 && !localProjects.Contains(projectId)) continue;
+            foreach (var session in sessions)
+            {
+                if (string.Equals(session.AgentId, agentId, StringComparison.OrdinalIgnoreCase)) count++;
+            }
+        }
+        return count;
+    }
+
+    /// <summary>The project's top-level sessions with the sessions they delegated to nested under them.</summary>
+    public IReadOnlyList<AwSessionRowItem> GetSessionTree(string projectId)
     {
         var all = GetAllSessions(projectId);
-        if (all.Count == 0)
+        return all.Count == 0 ? [] : AwSessionTree.Build(all, FindDelegatesInOtherProjects(projectId));
+    }
+
+    public AwSessionCounts CountSessions(string projectId) => AwSessionTree.Count(GetSessionTree(projectId));
+
+    /// <summary>
+    /// The rows the sidebar lists for the project: whole session trees. The status filter looks at a tree as one, and a
+    /// text query that only matches a nested session lists that session on its own. "Working" puts trees that wait for the
+    /// user first and "Completed" the latest one, so neither can be reordered by hand.
+    /// </summary>
+    public IReadOnlyList<AwSessionRowItem> GetFilteredSessions(string projectId)
+    {
+        var query = FilterQuery.Trim();
+        var roots = GetSessionTree(projectId).Where(root => MatchesStatus(root, StatusFilter));
+        roots = StatusFilter switch
         {
-            return [];
+            SessionStatusFilter.Working => roots.OrderByDescending(AwSessionTree.IsWaiting),
+            SessionStatusFilter.Completed => roots.OrderByDescending(AwSessionTree.LastCompletedAt),
+            _ => roots,
+        };
+
+        var result = new List<AwSessionRowItem>();
+        foreach (var root in roots)
+        {
+            AwSessionTree.AddMatches(root, s => MatchesQuery(s, query), result);
         }
 
-        var query = FilterQuery.Trim();
-        return all.Where(s => MatchesStatus(s, StatusFilter) && MatchesQuery(s, query)).ToList();
+        return StatusFilter == SessionStatusFilter.All ? result : result.ConvertAll(static s => s with { CanReorder = false });
+    }
+
+    /// <summary>Delegated sessions that live in other projects, labelled with the computer (or project) they run on.</summary>
+    private List<AwSessionRowItem> FindDelegatesInOtherProjects(string projectId)
+    {
+        var result = new List<AwSessionRowItem>();
+        foreach (var (otherId, sessions) in _sessionsByProject)
+        {
+            if (string.Equals(otherId, projectId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            foreach (var session in sessions)
+            {
+                if (session.Kind != ProjectItemKind.Agent || string.IsNullOrEmpty(session.ParentId))
+                {
+                    continue;
+                }
+
+                var project = _projects.FirstOrDefault(p => string.Equals(p.Id, otherId, StringComparison.Ordinal));
+                var device = project is null || string.Equals(project.DeviceId, "local", StringComparison.Ordinal)
+                    ? null
+                    : _devices.FirstOrDefault(d => string.Equals(d.Id, project.DeviceId, StringComparison.Ordinal));
+                var host = session.HostBadge ?? device?.Name ?? project?.Name;
+                result.Add(session with
+                {
+                    HostBadge = host,
+                    HostBadgeTip = session.HostBadgeTip
+                        ?? (host is null ? null : AppLangResources.Format(AppLangResourceKind.SidebarCollabRunsOnHostTip, host)),
+                    IsCloudHost = session.IsCloudHost || device?.Kind == AwDeviceKind.Cloud,
+                });
+            }
+        }
+
+        return result;
     }
 
     public void ToggleSidebarCollapsed()
@@ -722,10 +979,17 @@ public sealed partial class AwSidebarState : ObservableObject
             return;
         }
 
-        ActiveDeviceId = found.Id;
-        IsDeviceSwitcherOpen = false;
-        ActiveProjectId = VisibleProjectsForCurrentDevice().FirstOrDefault()?.Id;
-        NotifyChanged();
+        using (DeferNotifications())
+        {
+            ActiveDeviceId = found.Id;
+            IsDeviceSwitcherOpen = false;
+            ActiveProjectId = VisibleProjectsForCurrentDevice().FirstOrDefault()?.Id;
+            ActiveSessionId = null;
+            FilterQuery = string.Empty;
+            StatusFilter = SessionStatusFilter.All;
+            NotifyChanged();
+        }
+
         DeviceSelected?.Invoke(this, found);
     }
 
@@ -740,6 +1004,8 @@ public sealed partial class AwSidebarState : ObservableObject
         ActiveProjectId = found.Id;
         IsBotMode = false;
         IsPluginMarketplaceActive = false;
+        IsFleetActive = false;
+        SetExpandedGroupCore(found.GroupId);
         NotifyChanged();
         ProjectSelected?.Invoke(this, found);
     }
@@ -752,8 +1018,49 @@ public sealed partial class AwSidebarState : ObservableObject
             return;
         }
 
-        _groups[idx] = _groups[idx] with { IsExpanded = !_groups[idx].IsExpanded };
+        var nextExpandedId = _groups[idx].IsExpanded ? null : groupId;
+        SetExpandedGroupCore(nextExpandedId);
+        _isUngroupedOpen = false;
         NotifyChanged();
+        GroupExpandedChanged?.Invoke(this, nextExpandedId);
+    }
+
+    /// <summary>
+    /// Whether the inset sidebar shows the projects without a group. They fold like one more group, so they are open only
+    /// while no group is, and until the user folds them that is while the current project is one of them.
+    /// </summary>
+    public bool IsUngroupedOpen => !_groups.Any(static g => g.IsExpanded)
+        && (_isUngroupedOpen ?? GetProjectGroup(CurrentProject?.GroupId) is null);
+
+    public void ToggleUngroupedOpen()
+    {
+        var isOpen = !IsUngroupedOpen;
+        var hasClosedGroup = isOpen && SetExpandedGroupCore(null);
+        _isUngroupedOpen = isOpen;
+        NotifyChanged();
+        if (hasClosedGroup)
+        {
+            GroupExpandedChanged?.Invoke(this, null);
+        }
+    }
+
+    private bool SetExpandedGroupCore(string? groupId)
+    {
+        _isUngroupedOpen = null;
+        var normalized = string.IsNullOrWhiteSpace(groupId) ? null : groupId;
+        var changed = false;
+        for (var i = 0; i < _groups.Count; i++)
+        {
+            var shouldExpand = normalized is not null
+                && string.Equals(_groups[i].Id, normalized, StringComparison.Ordinal);
+            if (_groups[i].IsExpanded != shouldExpand)
+            {
+                _groups[i] = _groups[i] with { IsExpanded = shouldExpand };
+                changed = true;
+            }
+        }
+
+        return changed;
     }
 
     public bool ReorderProject(string sourceProjectId, string targetProjectId, bool insertAfter)
@@ -862,6 +1169,7 @@ public sealed partial class AwSidebarState : ObservableObject
         var newGroupId = "group-" + Guid.NewGuid().ToString("N")[..8];
         var resolvedName = string.IsNullOrWhiteSpace(groupName) ? target.Name : groupName.Trim();
         var tint = string.IsNullOrWhiteSpace(target.BackgroundHex) ? "#6366F1" : target.BackgroundHex;
+        SetExpandedGroupCore(null);
         _groups.Add(new AwProjectGroupItem(newGroupId, resolvedName, tint, IsExpanded: true));
 
         _projects[targetIndex] = target with { GroupId = newGroupId, IsHidden = false };
@@ -1028,7 +1336,9 @@ public sealed partial class AwSidebarState : ObservableObject
 
         var source = list[sourceIndex];
         var target = list[targetIndex];
-        if (!string.Equals(source.WorkspaceId ?? string.Empty, target.WorkspaceId ?? string.Empty, StringComparison.Ordinal)
+        if (!source.CanReorder
+            || !target.CanReorder
+            || !string.Equals(source.WorkspaceId ?? string.Empty, target.WorkspaceId ?? string.Empty, StringComparison.Ordinal)
             || source.IsPinned != target.IsPinned)
         {
             return false;
@@ -1053,6 +1363,7 @@ public sealed partial class AwSidebarState : ObservableObject
     {
         IsBotMode = true;
         IsPluginMarketplaceActive = false;
+        IsFleetActive = false;
         NotifyChanged();
     }
 
@@ -1073,10 +1384,24 @@ public sealed partial class AwSidebarState : ObservableObject
         if (IsPluginMarketplaceActive)
         {
             IsBotMode = false;
+            IsFleetActive = false;
         }
 
         NotifyChanged();
         PluginMarketplaceRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    public void RequestFleet()
+    {
+        IsFleetActive = !IsFleetActive;
+        if (IsFleetActive)
+        {
+            IsBotMode = false;
+            IsPluginMarketplaceActive = false;
+        }
+
+        NotifyChanged();
+        FleetRequested?.Invoke(this, EventArgs.Empty);
     }
 
     public void TogglePluginMarketplacePinned()
@@ -1084,6 +1409,13 @@ public sealed partial class AwSidebarState : ObservableObject
         IsPluginMarketplacePinned = !IsPluginMarketplacePinned;
         NotifyChanged();
         PluginMarketplacePinnedChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Allows or stops @-mentions of and delegation to a device; the switcher stays open to show the result.</summary>
+    public void RequestToggleDeviceCollab(AwDeviceEntry device)
+    {
+        ArgumentNullException.ThrowIfNull(device);
+        DeviceCollabToggleRequested?.Invoke(this, device);
     }
 
     public void RequestCustomizeDevice(AwDeviceEntry device)
@@ -1140,6 +1472,9 @@ public sealed partial class AwSidebarState : ObservableObject
         NotifyChanged();
     }
 
+    /// <summary>Whether a search or status filter leaves out sessions.</summary>
+    public bool IsFiltering => StatusFilter != SessionStatusFilter.All || !string.IsNullOrWhiteSpace(FilterQuery);
+
     public void SetStatusFilter(SessionStatusFilter filter)
     {
         StatusFilter = filter;
@@ -1158,6 +1493,41 @@ public sealed partial class AwSidebarState : ObservableObject
         NotifyChanged();
     }
 
+    /// <summary>What the user opened (true) or folded (false) in the inset sidebar, by project id.</summary>
+    public IReadOnlyDictionary<string, bool> ProjectFolding => _projectFolding;
+
+    /// <summary>Raised when the user folds or opens a project in the inset sidebar.</summary>
+    public event EventHandler? FoldingChanged;
+
+    /// <summary>Restores the folding of an earlier run.</summary>
+    public void LoadFolding(IEnumerable<KeyValuePair<string, bool>> projects)
+    {
+        ArgumentNullException.ThrowIfNull(projects);
+        _projectFolding.Clear();
+        foreach (var (id, isOpen) in projects)
+        {
+            _projectFolding[id] = isOpen;
+        }
+
+        NotifyChanged();
+    }
+
+    public bool IsProjectOpen(string projectId) => _projectFolding.TryGetValue(projectId, out var isOpen)
+        ? isOpen
+        : _visitedProjects.Contains(projectId) || string.Equals(CurrentProject?.Id, projectId, StringComparison.Ordinal);
+
+    public void SetProjectOpen(string projectId, bool isOpen)
+    {
+        if (IsProjectOpen(projectId) == isOpen && _projectFolding.ContainsKey(projectId))
+        {
+            return;
+        }
+
+        _projectFolding[projectId] = isOpen;
+        NotifyChanged();
+        FoldingChanged?.Invoke(this, EventArgs.Empty);
+    }
+
     public bool IsWorkspaceExpanded(string workspaceId) => !_collapsedWorkspaces.Contains(workspaceId);
 
     public void ToggleWorkspaceExpanded(string workspaceId)
@@ -1170,17 +1540,43 @@ public sealed partial class AwSidebarState : ObservableObject
         NotifyChanged();
     }
 
-    public bool AreSubagentsExpanded(string sessionId) => _expandedSubagentRows.Contains(sessionId);
+    /// <summary>
+    /// Whether the rows nested under a session (delegated sessions and subagents) are shown. Until the user toggles the
+    /// row, a session that delegated work shows them and one that only has subagents keeps them folded.
+    /// </summary>
+    public bool AreSubagentsExpanded(string sessionId) =>
+        _nestedRowsExpanded.TryGetValue(sessionId, out var expanded) ? expanded : HasDelegatedSessions(sessionId);
+
+    private bool HasDelegatedSessions(string sessionId)
+    {
+        _delegatorIds ??= _sessionsByProject.Values
+            .SelectMany(static sessions => sessions)
+            .Where(static s => !string.IsNullOrEmpty(s.ParentId))
+            .Select(static s => s.ParentId!)
+            .ToHashSet(StringComparer.Ordinal);
+        return _delegatorIds.Contains(sessionId);
+    }
 
     public void ToggleSubagentsExpanded(string sessionId)
     {
-        if (!_expandedSubagentRows.Add(sessionId))
-        {
-            _expandedSubagentRows.Remove(sessionId);
-        }
-
+        _nestedRowsExpanded[sessionId] = !AreSubagentsExpanded(sessionId);
         NotifyChanged();
     }
+
+    /// <summary>Folds the lists the user opened back to how they started, once the subagent panel they led to is closed.</summary>
+    public void CollapseOpenedSubagents()
+    {
+        foreach (var sessionId in _nestedRowsExpanded.Where(static e => e.Value).Select(static e => e.Key).ToList())
+        {
+            _nestedRowsExpanded.Remove(sessionId);
+        }
+
+        _expandedFinishedSubagentRows.Clear();
+        NotifyChanged();
+    }
+
+    public void ActivateSubagent(AwSessionRowItem session, AwSubagentItem subagent) =>
+        SubagentActivated?.Invoke(this, new AwSubagentActivation(session, subagent));
 
     public bool AreFinishedSubagentsExpanded(string sessionId) => _expandedFinishedSubagentRows.Contains(sessionId);
 
@@ -1231,10 +1627,26 @@ public sealed partial class AwSidebarState : ObservableObject
             return;
         }
 
-        ActiveProjectId = session.ProjectId;
-        ActiveSessionId = session.Id;
-        IsBotMode = false;
-        NotifyChanged();
+        using (DeferNotifications())
+        {
+            var projectChanged = !string.Equals(ActiveProjectId, session.ProjectId, StringComparison.Ordinal);
+            ActiveProjectId = session.ProjectId;
+            ActiveSessionId = session.Id;
+            IsBotMode = false;
+            IsPluginMarketplaceActive = false;
+            IsFleetActive = false;
+            if (projectChanged)
+            {
+                var project = _projects.FirstOrDefault(p => string.Equals(p.Id, session.ProjectId, StringComparison.Ordinal));
+                if (project is not null)
+                {
+                    SetExpandedGroupCore(project.GroupId);
+                }
+            }
+
+            NotifyChanged();
+        }
+
         SessionActivated?.Invoke(this, session);
     }
 
@@ -1262,17 +1674,24 @@ public sealed partial class AwSidebarState : ObservableObject
     public void CloseSession(AwSessionRowItem session)
     {
         ArgumentNullException.ThrowIfNull(session);
-        if (_sessionsByProject.TryGetValue(session.ProjectId, out var list))
+        using (DeferNotifications())
         {
-            list.RemoveAll(s => string.Equals(s.Id, session.Id, StringComparison.Ordinal));
+            if (_sessionsByProject.TryGetValue(session.ProjectId, out var list))
+            {
+                list.RemoveAll(s => string.Equals(s.Id, session.Id, StringComparison.Ordinal));
+                _delegatorIds = null;
+            }
+
+            if (string.Equals(ActiveSessionId, session.Id, StringComparison.Ordinal))
+            {
+                // When a runtime/shell handles SessionClosed, let the dock/project pick the real next active tab
+                // instead of flashing the first session in the list.
+                ActiveSessionId = SessionClosed is null ? GetAllSessions(session.ProjectId).FirstOrDefault()?.Id : null;
+            }
+
+            NotifyChanged();
         }
 
-        if (string.Equals(ActiveSessionId, session.Id, StringComparison.Ordinal))
-        {
-            ActiveSessionId = GetAllSessions(session.ProjectId).FirstOrDefault()?.Id;
-        }
-
-        NotifyChanged();
         SessionClosed?.Invoke(this, session);
     }
 
@@ -1312,6 +1731,12 @@ public sealed partial class AwSidebarState : ObservableObject
         ProjectRelocateRequested?.Invoke(this, project);
     }
 
+    public void RequestMoveProjectToGroup(AwProjectChipItem project)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        ProjectMoveToGroupRequested?.Invoke(this, project);
+    }
+
     public void RequestMoveProject(string projectId, bool moveUp)
     {
         if (!string.IsNullOrWhiteSpace(projectId))
@@ -1324,6 +1749,12 @@ public sealed partial class AwSidebarState : ObservableObject
     {
         ArgumentNullException.ThrowIfNull(project);
         ProjectSandboxRequested?.Invoke(this, project);
+    }
+
+    public void RequestExportTeamConfig(AwProjectChipItem project)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        ProjectExportTeamConfigRequested?.Invoke(this, project);
     }
 
     public void RequestRevealProject(AwProjectChipItem project)
@@ -1344,6 +1775,15 @@ public sealed partial class AwSidebarState : ObservableObject
     {
         ArgumentNullException.ThrowIfNull(project);
         ProjectRemoveRequested?.Invoke(this, project);
+    }
+
+    public void RequestCreateGroup(IReadOnlyList<string> projectIds)
+    {
+        ArgumentNullException.ThrowIfNull(projectIds);
+        if (projectIds.Count > 0)
+        {
+            GroupCreateRequested?.Invoke(this, projectIds);
+        }
     }
 
     public void RequestRenameGroup(AwProjectGroupItem group)
@@ -1454,8 +1894,8 @@ public sealed partial class AwSidebarState : ObservableObject
 
     private static bool MatchesStatus(AwSessionRowItem session, SessionStatusFilter filter) => filter switch
     {
-        SessionStatusFilter.Working => session.Activity is AwSessionActivity.Working or AwSessionActivity.Waiting,
-        SessionStatusFilter.Completed => session.Activity is AwSessionActivity.Done or AwSessionActivity.Error,
+        SessionStatusFilter.Working => AwSessionTree.IsWorking(session),
+        SessionStatusFilter.Completed => AwSessionTree.IsCompleted(session),
         _ => true,
     };
 
@@ -1465,5 +1905,40 @@ public sealed partial class AwSidebarState : ObservableObject
         || (session.BranchLabel?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
         || (session.HostBadge?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false);
 
-    private void NotifyChanged() => Changed?.Invoke(this, EventArgs.Empty);
+    private void EndDeferredNotifications()
+    {
+        if (_deferNotificationDepth <= 0)
+        {
+            return;
+        }
+
+        _deferNotificationDepth--;
+        if (_deferNotificationDepth == 0 && _deferredNotificationPending)
+        {
+            _deferredNotificationPending = false;
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    private void NotifyChanged()
+    {
+        if (_deferNotificationDepth > 0)
+        {
+            _deferredNotificationPending = true;
+            return;
+        }
+
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    private sealed class NotificationDeferralScope(AwSidebarState owner) : IDisposable
+    {
+        private AwSidebarState? _owner = owner;
+
+        public void Dispose()
+        {
+            var target = Interlocked.Exchange(ref _owner, null);
+            target?.EndDeferredNotifications();
+        }
+    }
 }

@@ -9,6 +9,7 @@ using Octopus.App.Activity;
 using Octopus.App.Bots;
 using Octopus.App.Bots.Channels;
 using Octopus.App.Bots.Groups;
+using Octopus.App.Bots.Remote;
 using Octopus.App.Collab;
 using Octopus.App.Remote;
 using Octopus.App.Services;
@@ -79,6 +80,7 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
     private readonly ISubagentService? _subagents;
     private readonly BotChannelRuntime? _channels;
     private readonly IBotChannelStore? _channelStore;
+    private readonly CrossHostBotDelegationService? _crossHostDelegation;
     private readonly UsageRegistry? _usage;
     private readonly IAgentAccountService? _accounts;
     private readonly IPluginCatalog? _pluginCatalog;
@@ -143,7 +145,8 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
         ISubagentService? subagents = null,
         BotChannelRuntime? channels = null,
         IBotChannelStore? channelStore = null,
-        ICloudDesktopHostService? desktop = null)
+        ICloudDesktopHostService? desktop = null,
+        CrossHostBotDelegationService? crossHostDelegation = null)
     {
         _projectsStore = projectsStore;
         _settings = settings;
@@ -184,10 +187,13 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
         _taskProvider = taskProvider;
         _channels = channels;
         _channelStore = channelStore;
+        _crossHostDelegation = crossHostDelegation;
         _readablePaths = new HostReadablePaths([_uploadRoot]);
         _agentModels = new HostAgentModels(modelDiscovery, () => AgentCatalogChanged?.Invoke());
         _conversations.ActivityChanged += OnConversationActivityChanged;
         _conversations.TitleChanged += OnConversationTitleChanged;
+        _projectService?.Changed += OnProjectsChanged;
+        _activity?.Changed += OnDesktopActivityChanged;
         _conversations.SwitchableAgentsProvider = BuildSwitchableAgentsForConversation;
         _scanner.Changed += OnScannerChanged;
         _bots?.Changed += OnBotsChanged;
@@ -207,6 +213,7 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
     {
         if (e.Kind is BotChangeKind.Bots or BotChangeKind.Chats or BotChangeKind.Items or BotChangeKind.Connectors or BotChangeKind.Channels)
         {
+            BotsChanged?.Invoke();
             Changed?.Invoke();
         }
     }
@@ -253,9 +260,25 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
 
     public int SessionCount => _sessions.Count + _conversations.Count;
     public int ActiveSessionCount => _sessions.ActiveCount + _conversations.ActiveCount;
-    public bool HasActiveAgentTurns => _conversations.HasActiveAgentTurns;
+    public bool HasActiveAgentTurns =>
+        _conversations.HasActiveAgentTurns
+        || DesktopConversationHostResolver?.Invoke()?.HasActiveAgentTurns == true;
     public string? HostTeamId { get; set; }
     public Func<bool> IsDark { get; set; } = static () => true;
+
+    /// <summary>
+    /// Optional resolver for the active <see cref="IRuntimeSessionHost"/> (for example <c>AwDesktopSessionHost</c>
+    /// on desktop) so remote conversation operations can cleanly hand off idle desktop ACP sessions before spawning
+    /// a headless transport for the same item or <c>acpSessionId</c> (#470).
+    /// </summary>
+    public Func<IRuntimeSessionHost?>? SessionHostResolver { get; set; }
+
+    /// <summary>
+    /// Optional resolver for the live desktop conversation host (<c>AwDesktopConversationHost</c>) so remote devices
+    /// share already-open desktop GUI conversations directly (including mid-turn streaming, approvals, and stop)
+    /// without kicking off or conflicting with the desktop ACP process.
+    /// </summary>
+    public Func<IDesktopConversationHost?>? DesktopConversationHostResolver { get; set; }
 
     private static string ResolveAppVersion() =>
         (Assembly.GetEntryAssembly() ?? typeof(HeadlessHostWorkspace).Assembly).GetName().Version is { } v
@@ -271,6 +294,9 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
     };
 
     public event Action? Changed;
+
+    /// <summary>Raised immediately when bots, chats, work items, connectors, or channels change.</summary>
+    public event Action? BotsChanged;
     public event Action? AgentCatalogChanged;
     public event Action<ItemMessage>? ItemChanged;
 
@@ -445,6 +471,13 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
             itemProject = project;
             EnsureProjectTeamId(project, teamProxy?.TeamId);
 
+            var workspaceId = string.IsNullOrWhiteSpace(request.WorkspaceId) ? null : request.WorkspaceId.Trim();
+            var workspace = workspaceId is null
+                ? null
+                : (_projectService?.FindWorkspace(project, workspaceId)
+                    ?? project.Workspaces.FirstOrDefault(w => string.Equals(w.Id, workspaceId, StringComparison.Ordinal)));
+            var workingDirectory = !string.IsNullOrWhiteSpace(workspace?.Path) ? workspace.Path : null;
+
             if (isAgent)
             {
                 var agent = _catalog.Find(request.AgentId!);
@@ -461,18 +494,30 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
                 var requestedBackendRef = teamProxy is null
                     ? HostProviderSettingsHelper.NormalizeHostBackendRef(request.BackendRef)
                     : null;
+                var originDevice = BlankString(request.OriginDevice);
                 item = new ProjectItem
                 {
                     Id = Guid.NewGuid().ToString("N")[..12],
                     Kind = ProjectItemKind.Agent,
                     Title = string.IsNullOrWhiteSpace(request.Title) ? (agent?.Name ?? request.AgentId!) : request.Title.Trim(),
                     AgentId = request.AgentId,
+                    CollabOriginDevice = originDevice,
+                    CollabOriginDeviceId = originDevice is null ? null : BlankString(request.OriginDeviceId),
+                    CollabOriginSession = originDevice is null ? null : BlankString(request.OriginSession),
+                    CollabOriginSessionId = originDevice is null ? null : BlankString(request.OriginSessionId),
+                    WorkspaceId = workspaceId,
+                    WorkingDirectory = workingDirectory,
                     Surface = requestedSurface,
                     Launch = new AgentLaunchOptions
                     {
                         Model = string.IsNullOrWhiteSpace(request.Model) ? null : request.Model.Trim(),
                         Effort = string.IsNullOrWhiteSpace(request.Effort) ? null : request.Effort.Trim(),
-                        Permission = request.Permission,
+                        // Only work delegated by an agent is held back; the user's own remote sessions choose freely.
+                        Permission = originDevice is not null
+                            && string.Equals(request.Permission, PermissionModes.Full, StringComparison.OrdinalIgnoreCase)
+                            && !_settings.Current.Agents.Collab.AllowRemoteFullAccess
+                                ? null
+                                : request.Permission,
                         Prompt = string.IsNullOrWhiteSpace(request.Prompt) ? null : request.Prompt.Trim(),
                         Surface = requestedSurface,
                         BackendRef = requestedBackendRef,
@@ -489,6 +534,8 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
                     Id = Guid.NewGuid().ToString("N")[..12],
                     Kind = ProjectItemKind.Terminal,
                     Title = string.IsNullOrWhiteSpace(request.Title) ? "Terminal" : request.Title.Trim(),
+                    WorkspaceId = workspaceId,
+                    WorkingDirectory = workingDirectory,
                 };
             }
 
@@ -643,9 +690,9 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
             ApplyEnforcedAgentLaunchPolicy(project, item);
         }
 
-        var session = _sessions.GetOrCreate(
+        var session = _sessions.GetOrCreateWithLease(
             itemId,
-            () => PlanItemLaunch(project, item),
+            () => _launchService?.PlanLaunch(project, item) ?? new TerminalLaunch(PlanItemLaunch(project, item)),
             _terminalFactory,
             columns,
             rows);
@@ -1135,19 +1182,46 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
         bool reconnect = false)
     {
         string? workingDirectory;
+        string? acpSessionId;
         lock (_projectsGate)
         {
             var (project, item) = FindItemLocked(itemId);
-            workingDirectory = item.WorkingDirectory ?? project.Path;
+            workingDirectory = AgentLaunchPaths.EffectiveWorkingDirectory(project, item);
+            acpSessionId = BlankString(item.AcpSessionId) ?? BlankString(item.Launch?.SessionId);
             ApplyTunnelProvider(item, tunnelProvider);
             ApplyEnforcedAgentLaunchPolicy(project, item);
         }
+
+        var existing = _conversations.Find(itemId);
+        if (existing is not { IsConnected: true })
+        {
+            if (DesktopConversationHostResolver?.Invoke() is { } desktopHost)
+            {
+                var desktopAttachment = await desktopHost.TryAttachAsync(
+                    itemId,
+                    update =>
+                    {
+                        _readablePaths.RecordFromUpdate(update, workingDirectory, ResolveRealPath);
+                        updated(update);
+                    },
+                    reconnect).ConfigureAwait(false);
+                if (desktopAttachment is not null)
+                {
+                    _readablePaths.RecordFromSnapshot(desktopAttachment.Snapshot, workingDirectory, ResolveRealPath);
+                    return desktopAttachment;
+                }
+            }
+
+            var effectiveSessionId = BlankString(existing?.SessionId) ?? acpSessionId;
+            await EnsureDesktopSessionReleasedForHeadlessAsync(itemId, effectiveSessionId).ConfigureAwait(false);
+        }
+
         var conversation = GetOrCreateConversation(itemId);
         if (reconnect && !conversation.IsConnected)
         {
             await conversation.ReconnectAsync().ConfigureAwait(false);
         }
-        var attachment = conversation.Attach(update =>
+        var attachment = Watch(conversation, update =>
         {
             _readablePaths.RecordFromUpdate(update, workingDirectory, ResolveRealPath);
             updated(update);
@@ -1156,25 +1230,37 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
         return attachment;
     }
 
-    public Task<AcpHistoryMessage> ReadConversationHistoryAsync(AcpHistoryRequestMessage request)
+    public async Task<AcpHistoryMessage> ReadConversationHistoryAsync(AcpHistoryRequestMessage request)
     {
         string? workingDirectory = null;
         lock (_projectsGate)
         {
             if (TryFindItemLocked(request.ItemId, out var project, out var item))
             {
-                workingDirectory = item.WorkingDirectory ?? project.Path;
+                workingDirectory = AgentLaunchPaths.EffectiveWorkingDirectory(project, item);
             }
+        }
+        if (_conversations.Find(request.ItemId) is not { IsConnected: true }
+            && DesktopConversationHostResolver?.Invoke() is { } desktopHost
+            && await desktopHost.TryReadHistoryAsync(request).ConfigureAwait(false) is { } desktopHistory)
+        {
+            _readablePaths.RecordFromHistory(desktopHistory, workingDirectory, ResolveRealPath);
+            return desktopHistory;
+        }
+        // A device still shows the conversation the desktop app took over: a new, empty one would tell it there is no more.
+        if (_conversations.Find(request.ItemId) is null && LeftBehind(request.ItemId).Count > 0)
+        {
+            throw new RemoteException(RemoteMethods.Conflict, "This session continued in the desktop app. Reload the conversation to read earlier messages.");
         }
         var conversation = GetOrCreateConversation(request.ItemId);
         var history = conversation.ReadHistory(request);
         _readablePaths.RecordFromHistory(history, workingDirectory, ResolveRealPath);
-        return Task.FromResult(history);
+        return history;
     }
 
     public Task PromptAsync(AcpPromptMessage prompt) => PromptAsync(prompt, sender: null);
 
-    public Task PromptAsync(AcpPromptMessage prompt, PromptSenderContext? sender)
+    public async Task PromptAsync(AcpPromptMessage prompt, PromptSenderContext? sender)
     {
         _ = sender;
         var trimmedCommand = prompt.Text?.Trim();
@@ -1183,7 +1269,8 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
             && (prompt.Attachments is null || prompt.Attachments.Count == 0)
             && _bots?.FindBotByChatId(prompt.ItemId) is { } clearBot)
         {
-            return ClearBotChatAsync(clearBot.Id, prompt.ItemId);
+            await ClearBotChatAsync(clearBot.Id, prompt.ItemId).ConfigureAwait(false);
+            return;
         }
         // Sending a prompt is unmistakable user intent: reopen the chat first, mirroring the desktop host.
         // Passive operations (attach, cancel, respond, options) never resurrect closed chats (#391).
@@ -1193,11 +1280,61 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
         {
             _bots.OpenChat(promptBot.Id, promptChat.Id);
         }
+
         // Inline @session / @agent mentions become a context block for the model; the visible user turn keeps the text
         // the person wrote. The desktop host does the same in HostConversations.PromptAsync.
         var context = BuildMentionContext(prompt);
+        var promptWithContext = string.IsNullOrEmpty(context) ? null : prompt.Text + context;
+
+        var existing = _conversations.Find(prompt.ItemId);
+        if (existing is not { IsConnected: true })
+        {
+            if (DesktopConversationHostResolver?.Invoke() is { } desktopHost)
+            {
+                var leftBehindBefore = SnapshotLeftBehindResyncCounts(prompt.ItemId);
+                if (await desktopHost.TryPromptAsync(prompt, promptWithContext).ConfigureAwait(false))
+                {
+                    ResyncLeftBehind(prompt.ItemId, leftBehindBefore);
+                    return;
+                }
+            }
+
+            string? acpSessionId = null;
+            lock (_projectsGate)
+            {
+                if (TryFindItemLocked(prompt.ItemId, out _, out var item))
+                {
+                    acpSessionId = BlankString(item.AcpSessionId) ?? BlankString(item.Launch?.SessionId);
+                }
+            }
+            var effectiveSessionId = BlankString(existing?.SessionId) ?? acpSessionId;
+            await EnsureDesktopSessionReleasedForHeadlessAsync(prompt.ItemId, effectiveSessionId).ConfigureAwait(false);
+        }
+
         var conversation = GetOrCreateConversation(prompt.ItemId);
-        return conversation.EnqueuePromptAsync(prompt, string.IsNullOrEmpty(context) ? null : prompt.Text + context);
+        await conversation.EnqueuePromptAsync(prompt, promptWithContext).ConfigureAwait(false);
+        ResyncLeftBehind(prompt.ItemId);
+    }
+
+    private async Task EnsureDesktopSessionReleasedForHeadlessAsync(
+        string itemId,
+        string? acpSessionId,
+        CancellationToken cancellationToken = default)
+    {
+        var sessionHost = SessionHostResolver?.Invoke();
+        if (sessionHost is null)
+        {
+            return;
+        }
+
+        var result = await sessionHost.TryReleaseIdleDesktopSessionAsync(itemId, acpSessionId, cancellationToken)
+            .ConfigureAwait(false);
+        if (result == SessionHandoffResult.Busy)
+        {
+            throw new RemoteException(
+                RemoteMethods.Conflict,
+                "This session is currently active in the host desktop app. Wait for the current turn to finish or stop it on the host, then click Reconnect.");
+        }
     }
 
     /// <summary>
@@ -1255,12 +1392,19 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
     }
 
     public Task CancelTurnAsync(string itemId) =>
-        _conversations.Find(itemId)?.CancelTurnAsync() ?? Task.CompletedTask;
+        CancelTurnAsync(new AcpCancelMessage { ItemId = itemId });
 
     public async Task CancelTurnAsync(AcpCancelMessage request)
     {
         var conversation = _conversations.Find(request.ItemId);
-        if (conversation is null) return;
+        if (conversation is null)
+        {
+            if (DesktopConversationHostResolver?.Invoke() is { } desktopHost)
+            {
+                await desktopHost.TryCancelTurnAsync(request).ConfigureAwait(false);
+            }
+            return;
+        }
         var target = new CollabTurnRef(request.CollabThreadId, request.CollabTaskId, request.CollabDeliveryId);
         if (target.HasIdentity)
         {
@@ -1271,36 +1415,80 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
         await conversation.CancelTurnAsync().ConfigureAwait(false);
     }
 
-    public Task RespondAsync(AcpRespondMessage answer)
+    public async Task RespondAsync(AcpRespondMessage answer)
     {
+        if (_conversations.Find(answer.ItemId) is not { IsConnected: true }
+            && DesktopConversationHostResolver?.Invoke() is { } desktopHost
+            && await desktopHost.TryRespondAsync(answer).ConfigureAwait(false))
+        {
+            return;
+        }
         var conversation = GetOrCreateConversation(answer.ItemId);
-        return conversation.RespondAsync(answer);
+        await conversation.RespondAsync(answer).ConfigureAwait(false);
     }
 
-    public Task SetConversationOptionAsync(AcpSetOptionMessage option)
+    public async Task SetConversationOptionAsync(AcpSetOptionMessage option)
     {
         lock (_projectsGate)
         {
             var (project, item) = FindItemLocked(option.ItemId);
             ValidateConversationOptionAgainstPolicy(project, item, option);
         }
-        var conversation = GetOrCreateConversation(option.ItemId);
-        return conversation.SetOptionAsync(option);
-    }
-
-    public Task ManageQueueAsync(AcpQueueActionMessage action)
-    {
-        var conversation = GetOrCreateConversation(action.ItemId);
-        return conversation.ManageQueueAsync(action);
-    }
-
-    public async Task<AcpForkResponseMessage> ForkConversationAsync(string itemId, CancellationToken cancellationToken = default)
-    {
-        var conversation = GetOrCreateConversation(itemId);
-        var forked = await conversation.ForkSessionAsync(cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(forked.SessionId))
+        if (_conversations.Find(option.ItemId) is not { IsConnected: true }
+            && DesktopConversationHostResolver?.Invoke() is { } desktopHost
+            && await desktopHost.TrySetOptionAsync(option).ConfigureAwait(false))
         {
-            throw new RemoteException(RemoteMethods.StartFailed, "The agent did not return a forked session identifier.");
+            return;
+        }
+        var conversation = GetOrCreateConversation(option.ItemId);
+        await conversation.SetOptionAsync(option).ConfigureAwait(false);
+    }
+
+    public async Task ManageQueueAsync(AcpQueueActionMessage action)
+    {
+        if (_conversations.Find(action.ItemId) is not { IsConnected: true }
+            && DesktopConversationHostResolver?.Invoke() is { } desktopHost
+            && await desktopHost.TryManageQueueAsync(action).ConfigureAwait(false))
+        {
+            return;
+        }
+        var conversation = GetOrCreateConversation(action.ItemId);
+        await conversation.ManageQueueAsync(action).ConfigureAwait(false);
+    }
+
+    public async Task RetryConversationTurnAsync(AcpRetryTurnMessage request)
+    {
+        if (_conversations.Find(request.ItemId) is not { IsConnected: true }
+            && DesktopConversationHostResolver?.Invoke() is { } desktopHost
+            && await desktopHost.TryRetryTurnAsync(request).ConfigureAwait(false))
+        {
+            return;
+        }
+        await GetOrCreateConversation(request.ItemId).RetryTurnAsync(request.EntryId).ConfigureAwait(false);
+    }
+
+    public Task<AcpForkResponseMessage> ForkConversationAsync(string itemId, CancellationToken cancellationToken = default) =>
+        ForkConversationAsync(new AcpForkRequestMessage { ItemId = itemId }, cancellationToken);
+
+    public async Task<AcpForkResponseMessage> ForkConversationAsync(AcpForkRequestMessage request, CancellationToken cancellationToken = default)
+    {
+        var itemId = request.ItemId;
+        var conversation = GetOrCreateConversation(itemId);
+        // An agent forks its session as it is now. Forking from an earlier turn, or for an agent that cannot fork,
+        // starts a new session that is told what was said so far.
+        string? sessionId = null;
+        List<AcpEntryMessage>? seed = null;
+        if (request.UpToEntryId is null && conversation.CanForkSession)
+        {
+            sessionId = (await conversation.ForkSessionAsync(cancellationToken).ConfigureAwait(false)).SessionId;
+            if (string.IsNullOrWhiteSpace(sessionId))
+            {
+                throw new RemoteException(RemoteMethods.StartFailed, "The agent did not return a forked session identifier.");
+            }
+        }
+        else
+        {
+            seed = conversation.CopyEntries(request.UpToEntryId);
         }
 
         if (_bots?.FindBotByChatId(itemId) is { } ownerBot)
@@ -1316,10 +1504,12 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
                 Fast = sourceChat?.Fast,
                 BackendRef = sourceChat?.BackendRef ?? ownerBot.BackendRef,
                 AccountId = sourceChat?.AccountId,
-                SessionId = forked.SessionId,
+                SessionId = sessionId,
             };
-            var created = _bots.CreateChat(ownerBot.Id, agentId, title: null, activate: false, launch: launch)
+            var title = seed is null || sourceChat is null ? null : $"{sourceChat.DisplayTitle} (Fork)";
+            var created = _bots.CreateChat(ownerBot.Id, agentId, title, activate: false, launch: launch)
                 ?? throw new RemoteException(RemoteMethods.StartFailed, "Could not create a forked bot chat.");
+            SeedFork(created.Id, seed, conversation);
             var refreshedBot = FindBot(_bots, ownerBot.Id);
             return new AcpForkResponseMessage
             {
@@ -1330,20 +1520,19 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
             };
         }
 
-        Project project;
-        ProjectItem sourceItem;
+        ProjectItem forkedItem;
         lock (_projectsGate)
         {
-            (project, sourceItem) = FindItemLocked(itemId);
-            var forkedItem = new ProjectItem
+            var (project, sourceItem) = FindItemLocked(itemId);
+            forkedItem = new ProjectItem
             {
                 Kind = ProjectItemKind.Agent,
                 AgentId = sourceItem.AgentId,
-                Title = sourceItem.DisplayTitle,
+                Title = seed is null ? sourceItem.DisplayTitle : $"{sourceItem.DisplayTitle} (Fork)",
                 WorkspaceId = sourceItem.WorkspaceId,
                 WorkingDirectory = sourceItem.WorkingDirectory,
                 Surface = AgentSurface.Gui,
-                AcpSessionId = forked.SessionId,
+                AcpSessionId = sessionId,
                 Launch = new AgentLaunchOptions
                 {
                     Surface = AgentSurface.Gui,
@@ -1353,18 +1542,34 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
                     Fast = sourceItem.Launch?.Fast,
                     BackendRef = sourceItem.Launch?.BackendRef,
                     AccountId = sourceItem.Launch?.AccountId,
-                    SessionId = forked.SessionId,
+                    SessionId = sessionId,
                 },
             };
             if (_projectService is not null) _projectService.AddItem(project, forkedItem, activate: false);
             else project.Items.Add(forkedItem);
-            Changed?.Invoke();
-            return new AcpForkResponseMessage
-            {
-                ItemId = forkedItem.Id,
-                Title = forkedItem.DisplayTitle,
-            };
         }
+
+        SeedFork(forkedItem.Id, seed, conversation);
+        Changed?.Invoke();
+        return new AcpForkResponseMessage
+        {
+            ItemId = forkedItem.Id,
+            Title = forkedItem.DisplayTitle,
+        };
+    }
+
+    private void SeedFork(string itemId, List<AcpEntryMessage>? entries, HeadlessAcpConversation source)
+    {
+        if (entries is not null)
+        {
+            GetOrCreateConversation(itemId).SeedFrom(entries, source.AgentName);
+        }
+    }
+
+    public Task StopSubagentAsync(AcpStopSubagentMessage request)
+    {
+        GetOrCreateConversation(request.ItemId).StopSubagent(request.SubagentId);
+        return Task.CompletedTask;
     }
 
     public Task<AcpSessionListMessage> ListConversationSessionsAsync(string itemId, CancellationToken cancellationToken = default)
@@ -1417,8 +1622,40 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
             cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<IReadOnlyList<PendingApprovalMessage>> ListPendingApprovalsAsync() =>
-        Task.FromResult(_conversations.ListPendingApprovals());
+    public Task<IReadOnlyList<PendingApprovalMessage>> ListPendingApprovalsAsync()
+    {
+        var headless = _conversations.ListPendingApprovals();
+        var desktop = DesktopConversationHostResolver?.Invoke()?.ListPendingApprovals();
+        if (desktop is null || desktop.Count == 0)
+        {
+            return Task.FromResult(headless);
+        }
+
+        if (headless.Count == 0)
+        {
+            return Task.FromResult(desktop);
+        }
+
+        var combined = new List<PendingApprovalMessage>(headless.Count + desktop.Count);
+        var seen = new HashSet<(string ItemId, string EntryId)>();
+        foreach (var approval in headless)
+        {
+            if (seen.Add((approval.ItemId, approval.EntryId)))
+            {
+                combined.Add(approval);
+            }
+        }
+
+        foreach (var approval in desktop)
+        {
+            if (seen.Add((approval.ItemId, approval.EntryId)))
+            {
+                combined.Add(approval);
+            }
+        }
+
+        return Task.FromResult<IReadOnlyList<PendingApprovalMessage>>(combined);
+    }
 
     public async Task<HostSettingsSnapshotMessage> GetHostSettingsAsync(CancellationToken cancellationToken = default)
     {
@@ -1840,6 +2077,8 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
         _channels?.StatusChanged -= OnChannelStatusChanged;
         _botGroups?.Changed -= OnBotGroupsChanged;
         _subagents?.Changed -= OnSubagentsChanged;
+        _projectService?.Changed -= OnProjectsChanged;
+        _activity?.Changed -= OnDesktopActivityChanged;
 
         foreach (var uploadId in _uploads.Keys)
         {
@@ -1880,11 +2119,6 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
 
     private LaunchSpec PlanItemLaunch(Project project, ProjectItem item)
     {
-        if (_launchService is not null)
-        {
-            return _launchService.PlanLaunch(project, item).Spec;
-        }
-
         if (item.Kind == ProjectItemKind.Agent && !string.IsNullOrWhiteSpace(item.AgentId))
         {
             var agent = _catalog.Find(item.AgentId);
@@ -2117,19 +2351,7 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
     {
         var workspace = item.WorkspaceId is null ? null : project.Workspaces.FirstOrDefault(w => w.Id == item.WorkspaceId);
         var isGui = IsGui(item);
-        bool isRunning;
-        string activity;
-        if (isGui)
-        {
-            var conv = _conversations.Find(item.Id);
-            isRunning = conv?.IsRunning == true;
-            activity = conv?.Activity ?? ItemActivities.Idle;
-        }
-        else
-        {
-            isRunning = _sessions.Find(item.Id)?.IsRunning == true;
-            activity = isRunning ? ItemActivities.Working : ItemActivities.Idle;
-        }
+        var (isRunning, activity) = ResolveItemState(item);
 
         List<ItemSubagentMessage>? subagents = null;
         if (_subagents is not null)
@@ -2177,6 +2399,9 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
             OriginDeviceId = item.CollabOriginDeviceId,
             OriginSession = item.CollabOriginSession,
             OriginSessionId = item.CollabOriginSessionId,
+            ExecutionHostId = workspace?.Device?.HostId,
+            ExecutionHostName = workspace?.Device?.HostName,
+            ExecutionHostIsCloud = workspace?.Device?.IsCloud ?? false,
             IsPinned = ProjectItemOrder.IsPinned(project, item.Id),
             CreatedAt = item.CreatedAt,
             LastActivityAt = item.LastActivityAt,
@@ -2282,6 +2507,63 @@ public sealed partial class HeadlessHostWorkspace : IHostWorkspaceRuntime, IAsyn
         }
         var itemDir = Path.Combine(_uploadRoot, itemId);
         try { if (Directory.Exists(itemDir)) Directory.Delete(itemDir, recursive: true); } catch { }
+    }
+
+    private (bool IsRunning, string Activity) ResolveItemState(ProjectItem item)
+    {
+        var desktopActivity = _activity is not null ? MapItemActivity(_activity.Of(item.Id)) : ItemActivities.Idle;
+        if (IsGui(item))
+        {
+            var conv = _conversations.Find(item.Id);
+            var activity = conv is { Activity: not ItemActivities.Idle } ? conv.Activity : desktopActivity;
+            var isRunning = conv?.IsRunning == true || activity is ItemActivities.Working or ItemActivities.Waiting;
+            return (isRunning, activity);
+        }
+
+        var headlessRunning = _sessions.Find(item.Id)?.IsRunning == true;
+        var terminalActivity = desktopActivity != ItemActivities.Idle
+            ? desktopActivity
+            : (headlessRunning ? ItemActivities.Working : ItemActivities.Idle);
+        var terminalRunning = headlessRunning || terminalActivity is ItemActivities.Working or ItemActivities.Waiting;
+        return (terminalRunning, terminalActivity);
+    }
+
+    private static string MapItemActivity(ItemActivity activity) => activity switch
+    {
+        ItemActivity.Working => ItemActivities.Working,
+        ItemActivity.Waiting => ItemActivities.Waiting,
+        ItemActivity.Error => ItemActivities.Error,
+        _ => ItemActivities.Idle,
+    };
+
+    private static bool IsSessionItem(ProjectItem item) =>
+        item.Kind is ProjectItemKind.Terminal or ProjectItemKind.Agent;
+
+    private void OnProjectsChanged(object? sender, ProjectChangedEventArgs e)
+    {
+        // Only local projects and local groups are exported by HeadlessHostWorkspace; mirrored remote/SSH changes
+        // must not trigger spurious notifications or bidirectional sync loops.
+        if (e.RemoteHost is not null) return;
+        if (e.Project is not null && !ProjectLocation.IsOnThisComputer(e.Project)) return;
+
+        switch (e.Kind)
+        {
+            case ProjectChangeKind.Projects
+                or ProjectChangeKind.Groups
+                or ProjectChangeKind.Items
+                or ProjectChangeKind.Order
+                or ProjectChangeKind.Workspaces:
+                Changed?.Invoke();
+                break;
+            case ProjectChangeKind.ItemTitle when e.Item is { } item && e.Project is { } project && IsSessionItem(item):
+                ItemMessage message;
+                lock (_projectsGate)
+                {
+                    message = ToItemMessage(project, item);
+                }
+                ItemChanged?.Invoke(message);
+                break;
+        }
     }
 
     private static bool IsGui(ProjectItem item) =>

@@ -657,9 +657,13 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
     public void RemoveProject(string projectId)
     {
         var project = Find(projectId);
-        // Mirrored remote projects are host-authoritative: only host sync removes them (use Hide locally instead).
-        if (project is null || ProjectLocation.IsOnRemoteHost(project))
+        if (project is null)
         {
+            return;
+        }
+        if (ProjectLocation.IsOnRemoteHost(project))
+        {
+            HideRemoteProject(project);
             return;
         }
         var deviceKey = DeviceKeys.Of(project);
@@ -697,6 +701,37 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
                 {
                     _ = secrets.DeleteAsync(RunConfigSecrets.SecretServiceName, RunConfigSecrets.SecretName(project.Id, config.Id, key));
                 }
+            }
+        }
+        Raise(ProjectChangeKind.Projects, project);
+        if (wasCurrent)
+        {
+            Raise(ProjectChangeKind.CurrentProject, Current, save: false);
+        }
+    }
+
+    // Mirrored remote projects are host-authoritative and the host protocol has no delete call, so a "remove" hides the local
+    // mirror instead. Host sync keeps IsHidden, so the project does not come back on the next resync (#478).
+    private void HideRemoteProject(Project project)
+    {
+        if (project.IsHidden)
+        {
+            return;
+        }
+        project.IsHidden = true;
+        var deviceKey = DeviceKeys.Of(project);
+        foreach (var k in _document.LastProjectByDevice.Where(kv => kv.Value == project.Id).Select(kv => kv.Key).ToList())
+        {
+            _document.LastProjectByDevice.Remove(k);
+        }
+        var wasCurrent = _document.ActiveProjectId == project.Id;
+        if (wasCurrent)
+        {
+            var next = _document.Projects.FirstOrDefault(p => DeviceKeys.Matches(p, deviceKey) && !p.IsHidden);
+            _document.ActiveProjectId = next?.Id;
+            if (next is not null)
+            {
+                _document.LastProjectByDevice[deviceKey] = next.Id;
             }
         }
         Raise(ProjectChangeKind.Projects, project);
@@ -1375,6 +1410,55 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         item.Launch ??= new Octopus.Core.Agents.AgentLaunchOptions();
         item.Launch.BackendRef = value;
         Raise(ProjectChangeKind.Items, project, item);
+    }
+
+    public void SetItemModel(string itemId, string? model)
+    {
+        var project = FindProjectOf(itemId);
+        var item = project?.Items.FirstOrDefault(i => i.Id == itemId);
+        if (project is null || item is null || item.Kind != ProjectItemKind.Agent)
+        {
+            return;
+        }
+        var value = string.IsNullOrWhiteSpace(model) ? null : model.Trim();
+        if (string.Equals(item.Launch?.Model, value, StringComparison.Ordinal))
+        {
+            return;
+        }
+        if (value is not null)
+        {
+            item.Launch ??= new AgentLaunchOptions();
+            item.Launch.Model = value;
+        }
+        else
+        {
+            item.Launch?.Model = null;
+        }
+        Raise(ProjectChangeKind.Items, project, item);
+    }
+
+    public void SetItemPermission(string itemId, string? permission)
+    {
+        var item = FindItem(itemId);
+        if (item is null || item.Kind != ProjectItemKind.Agent)
+        {
+            return;
+        }
+        var value = string.IsNullOrWhiteSpace(permission) ? null : permission.Trim();
+        if (string.Equals(item.Launch?.Permission, value, StringComparison.Ordinal))
+        {
+            return;
+        }
+        if (value is not null)
+        {
+            item.Launch ??= new AgentLaunchOptions();
+            item.Launch.Permission = value;
+        }
+        else
+        {
+            item.Launch?.Permission = null;
+        }
+        ScheduleSave();
     }
 
     public void SetItemMcpServers(string itemId, IReadOnlyList<string>? mcpServers)

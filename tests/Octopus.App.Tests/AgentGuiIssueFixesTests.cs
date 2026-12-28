@@ -1,8 +1,10 @@
 using System.Text;
+using AwA.Arc;
 using AwAUI;
 using AwAUI.Platform;
 using AwAUI.UI;
 using Octopus.App.AgentGui;
+using StreamMark.AwAUI;
 using Xunit;
 
 namespace Octopus.App.Tests;
@@ -408,6 +410,382 @@ public sealed class AgentGuiIssueFixesTests
         var bodyRect = body.GetBoundingRect();
         Assert.True(bodyRect.Width > 0 && bodyRect.Width <= viewportWidth + 1f);
         Assert.True(bodyRect.Height > 0);
+
+        var surfaces = FindAllDescendants<DrawingSurfaceElement>(body);
+        var surface = surfaces[^1];
+        var scrollHost = surface.Parent;
+        Assert.NotNull(scrollHost);
+        var hostRect = scrollHost.GetBoundingRect();
+        var scroll = scrollHost.ScrollController;
+        Assert.True(
+            scroll.MaxOffset.X > 100,
+            $"Expected horizontal scroll range > 100px, got {scroll.MaxOffset.X:F1} (vp={scroll.ViewportSize.Width:F1}, content={scroll.ContentSize.Width:F1}).");
+
+        // 1. Horizontal mouse wheel / trackpad gesture over the fenced code block must scroll horizontally.
+        var center = new Point(hostRect.X + (hostRect.Width * 0.5f), hostRect.Y + (hostRect.Height * 0.5f));
+        var wheel = RawPointerEvent.CreateWheel(
+            center,
+            deltaX: -120f,
+            deltaY: 0f,
+            WheelDeltaMode.Pixel,
+            precise: true,
+            ScrollPhase.Began,
+            ScrollPhase.None,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(20));
+        mounted.Window.SendPointer(in wheel);
+        session.PumpFrames(3);
+        Assert.True(scroll.OffsetX > 0, $"Expected horizontal wheel to scroll OffsetX > 0, got {scroll.OffsetX:F1}");
+
+        // 2. Dragging the horizontal scrollbar thumb at the bottom of the code block must scroll horizontally.
+        scroll.JumpTo(0, 0);
+        session.PumpFrames(2);
+        var thumbY = hostRect.Y + hostRect.Height - 4f;
+        var thumbStart = new Point(hostRect.X + 24f, thumbY);
+        var thumbEnd = new Point(hostRect.X + 180f, thumbY);
+        var hover = new RawPointerEvent(
+            RawPointerEventType.Move,
+            PointerType.Mouse,
+            pointerId: 1,
+            thumbStart,
+            PointerButtons.None,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(40));
+        mounted.Window.SendPointer(in hover);
+        session.PumpFrames(2);
+        var down = new RawPointerEvent(
+            RawPointerEventType.Down,
+            PointerType.Mouse,
+            pointerId: 1,
+            thumbStart,
+            PointerButtons.Left,
+            PointerButtons.Left,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(50));
+        var move = new RawPointerEvent(
+            RawPointerEventType.Move,
+            PointerType.Mouse,
+            pointerId: 1,
+            thumbEnd,
+            PointerButtons.Left,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(60));
+        var up = new RawPointerEvent(
+            RawPointerEventType.Up,
+            PointerType.Mouse,
+            pointerId: 1,
+            thumbEnd,
+            PointerButtons.Left,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(70));
+        mounted.Window.SendPointer(in down);
+        mounted.Window.SendPointer(in move);
+        mounted.Window.SendPointer(in up);
+        session.PumpFrames(3);
+        Assert.True(scroll.OffsetX > 100, $"Expected scrollbar drag to scroll OffsetX > 100, got {scroll.OffsetX:F1}");
+
+        // 3. Classic scrollbar mode (Windows/Linux) must also drag horizontally cleanly.
+        var renderPipeline = Assert.IsType<RenderPipeline>(mounted.Root.Pipeline);
+        renderPipeline.ScrollbarStyle = ScrollbarStyle.Classic;
+        scroll.JumpTo(0, 0);
+        session.PumpFrames(2);
+        var classicHostRect = scrollHost.GetBoundingRect();
+        var classicThumbY = classicHostRect.Y + classicHostRect.Height - 5f;
+        var classicStart = new Point(classicHostRect.X + 24f, classicThumbY);
+        var classicEnd = new Point(classicHostRect.X + 180f, classicThumbY);
+        var classicDown = new RawPointerEvent(
+            RawPointerEventType.Down,
+            PointerType.Mouse,
+            pointerId: 2,
+            classicStart,
+            PointerButtons.Left,
+            PointerButtons.Left,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(90));
+        var classicMove = new RawPointerEvent(
+            RawPointerEventType.Move,
+            PointerType.Mouse,
+            pointerId: 2,
+            classicEnd,
+            PointerButtons.Left,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(100));
+        var classicUp = new RawPointerEvent(
+            RawPointerEventType.Up,
+            PointerType.Mouse,
+            pointerId: 2,
+            classicEnd,
+            PointerButtons.Left,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(110));
+        mounted.Window.SendPointer(in classicDown);
+        mounted.Window.SendPointer(in classicMove);
+        mounted.Window.SendPointer(in classicUp);
+        session.PumpFrames(3);
+        Assert.True(scroll.OffsetX > 100, $"Expected classic scrollbar drag to scroll OffsetX > 100, got {scroll.OffsetX:F1}");
+    }
+
+    [Fact]
+    public void Streaming_markdown_fenced_code_block_supports_horizontal_scrollbar_in_agent_tab()
+    {
+        using var session = AwTestApp.Fresh();
+
+        var longLine = "export const piHarnessVeryLongStreamingIdentifier = \"" + new string('a', 240) + "\";";
+        using var stream = AwMarkdownServicesFactory.CreateStream(smooth: false);
+        stream.Push("```ts\n");
+        stream.Push(longLine);
+        stream.Push("\n```\n");
+        stream.Complete();
+
+        var state = new AwAgentGuiTabState
+        {
+            AgentId = "pi",
+            AgentName = "Pi",
+            WorkingDirectory = session.Paths.Root,
+        };
+        var item = new AwTimelineMessageItem
+        {
+            Id = "msg-pi-stream-code",
+            Kind = AwTimelineItemKind.Assistant,
+            IsStreaming = false,
+            MarkdownText = "```ts\n" + longLine + "\n```\n",
+        };
+        item.EnableSegments(startPreparing: false);
+        var (segment, _) = item.BeginMarkdown("```ts\n" + longLine + "\n```\n");
+        Assert.NotNull(segment);
+        segment.Stream = stream;
+        item.SealActiveMarkdown();
+        state.Messages.Add(item);
+
+        var tabView = new AwAgentGuiTabView
+        {
+            State = state,
+            MarkdownServices = AwMarkdownServicesFactory.Shared,
+        };
+
+        const float viewportWidth = 600f;
+        using var mounted = session.MountNode(tabView, new Size(viewportWidth, 460));
+        session.PumpFrames(4);
+
+        var body = FindBySlot(mounted.Root.RootElement, "timeline-markdown-body");
+        Assert.NotNull(body);
+        var bodyRect = body.GetBoundingRect();
+        Assert.True(bodyRect.Width > 0 && bodyRect.Width <= viewportWidth + 1f);
+
+        var surfaces = FindAllDescendants<DrawingSurfaceElement>(body);
+        Assert.NotEmpty(surfaces);
+        var scrollHost = surfaces[^1].Parent;
+        Assert.NotNull(scrollHost);
+        var scroll = scrollHost.ScrollController;
+        Assert.True(
+            scroll.MaxOffset.X > 100,
+            $"Expected streaming fenced code block MaxOffset.X > 100, got {scroll.MaxOffset.X:F1}.");
+
+        var hostRect = scrollHost.GetBoundingRect();
+        var thumbY = hostRect.Y + hostRect.Height - 4f;
+        var thumbStart = new Point(hostRect.X + 24f, thumbY);
+        var thumbEnd = new Point(hostRect.X + 180f, thumbY);
+        var hover = new RawPointerEvent(
+            RawPointerEventType.Move,
+            PointerType.Mouse,
+            pointerId: 1,
+            thumbStart,
+            PointerButtons.None,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(20));
+        var down = new RawPointerEvent(
+            RawPointerEventType.Down,
+            PointerType.Mouse,
+            pointerId: 1,
+            thumbStart,
+            PointerButtons.Left,
+            PointerButtons.Left,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(30));
+        var move = new RawPointerEvent(
+            RawPointerEventType.Move,
+            PointerType.Mouse,
+            pointerId: 1,
+            thumbEnd,
+            PointerButtons.Left,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(40));
+        var up = new RawPointerEvent(
+            RawPointerEventType.Up,
+            PointerType.Mouse,
+            pointerId: 1,
+            thumbEnd,
+            PointerButtons.Left,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(50));
+        mounted.Window.SendPointer(in hover);
+        session.PumpFrames(2);
+        mounted.Window.SendPointer(in down);
+        mounted.Window.SendPointer(in move);
+        mounted.Window.SendPointer(in up);
+        session.PumpFrames(3);
+        Assert.True(scroll.OffsetX > 100, $"Expected streaming code block scrollbar drag OffsetX > 100, got {scroll.OffsetX:F1}");
+    }
+
+    private static List<TElement> FindAllDescendants<TElement>(Element root) where TElement : Element
+    {
+        var list = new List<TElement>();
+        CollectDescendants(root, list);
+        return list;
+    }
+
+    private static void CollectDescendants<TElement>(Element current, List<TElement> list) where TElement : Element
+    {
+        if (current is TElement match)
+        {
+            list.Add(match);
+        }
+
+        foreach (var child in current.Children)
+        {
+            CollectDescendants(child, list);
+        }
+    }
+
+    [Fact]
+    public void Streaming_assistant_markdown_does_not_show_stream_caret()
+    {
+        using var session = AwTestApp.Fresh();
+
+        using var factoryStream = AwMarkdownServicesFactory.CreateStream();
+        Assert.False(factoryStream.ShowCaret);
+        Assert.False(factoryStream.State.ShowCaret);
+
+        using var stream = new MarkdownStream { ShowCaret = true };
+        stream.Push("Streaming reply without trailing caret.");
+
+        var item = new AwTimelineMessageItem
+        {
+            Id = "msg-streaming-no-caret",
+            Kind = AwTimelineItemKind.Assistant,
+            IsStreaming = true,
+            MarkdownText = "Streaming reply without trailing caret.",
+            MarkdownStream = stream,
+        };
+
+        var row = new AwAgentTimelineMessageRow
+        {
+            Item = item,
+            Services = AwMarkdownServicesFactory.Shared,
+        };
+
+        using var mounted = session.MountNode(row, new Size(720, 320));
+        session.PumpFrames(3);
+
+        var body = FindBySlot(mounted.Root.RootElement, "timeline-markdown-body");
+        Assert.NotNull(body);
+
+        var markdownView = FindDescendantOwner<MarkdownView>(body);
+        Assert.NotNull(markdownView);
+        var markdown = Assert.IsType<Markdown>(markdownView.ParentComponent);
+        Assert.False(markdown.ShowStreamCaret);
+        Assert.False(stream.ShowCaret);
+        Assert.False(stream.State.ShowCaret);
+    }
+
+    [Fact]
+    public void Streaming_markdown_file_link_context_menu_prefers_hovered_link_and_disables_inner_markdown_menu()
+    {
+        using var session = AwTestApp.Fresh();
+        var workspace = Path.Combine(session.Paths.Root, "ws-409");
+        Directory.CreateDirectory(workspace);
+        var firstFile = Path.Combine(workspace, "readme.md");
+        var secondFile = Path.Combine(workspace, "status.html");
+        File.WriteAllText(firstFile, "# readme");
+        File.WriteAllText(secondFile, "<html></html>");
+
+        var secondFileUri = new Uri(secondFile).AbsoluteUri;
+        using var stream = AwMarkdownServicesFactory.CreateStream(AwMarkdownServicesFactory.SharedTimeline, smooth: false);
+        var markdownText = $"先看 [readme.md](readme.md)，再 [查看切换状态]({secondFileUri})";
+        stream.Push(markdownText);
+
+        var message = new AwTimelineMessageItem
+        {
+            Id = "msg-409",
+            Kind = AwTimelineItemKind.Assistant,
+            AuthorName = "Codex",
+            MarkdownText = markdownText,
+            MarkdownStream = stream,
+            IsStreaming = true,
+        };
+
+        var row = new AwAgentTimelineMessageRow
+        {
+            Item = message,
+            WorkingDirectory = workspace,
+            LocalPathActionsEnabled = true,
+        };
+        using var mounted = session.MountNode(row, new Size(760, 260));
+        session.PumpFrames(3);
+
+        // Timeline rows disable StreamMark's built-in generic ContextMenu so the outer Octopus ContextMenu
+        // surfaces file actions ("Reveal in folder" / "Copy path" / "Open file") when right-clicking a link (#409).
+        var body = FindBySlot(mounted.Root.RootElement, "timeline-markdown-body");
+        Assert.NotNull(body);
+        var markdownView = FindDescendantOwner<MarkdownView>(body);
+        Assert.NotNull(markdownView);
+        var markdown = Assert.IsType<Markdown>(markdownView.ParentComponent);
+        Assert.False(markdown.Services?.ContextMenu ?? true);
+
+        // When hovering the second file link during streaming, context menu actions target that exact file,
+        // and any active selection takes precedence for the Copy action.
+        Octopus.Core.Common.FilePathReference? revealed = null;
+        string? copied = null;
+        var items = AwTimelinePathContextHelper.BuildContextMenuItems(
+            messageText: markdownText,
+            workingDirectory: workspace,
+            localPathActionsEnabled: true,
+            onCopyText: t => copied = t,
+            onRevealPath: r => revealed = r,
+            hoveredLinkUrl: secondFileUri,
+            selectedText: "查看切换状态",
+            allowTextScan: false);
+
+        var copyItem = Assert.Single(items, static i => i.Id == "copy-message");
+        copyItem.OnClick?.Invoke();
+        Assert.Equal("查看切换状态", copied);
+
+        var revealItem = Assert.Single(items, static i => i.Id == "reveal-path");
+        revealItem.OnClick?.Invoke();
+        Assert.NotNull(revealed);
+        Assert.Equal(Path.GetFullPath(secondFile), Path.GetFullPath(revealed.Path));
+        Assert.Contains(items, static i => i.Id == "copy-path" && i.Label.Contains("status.html", StringComparison.Ordinal));
+        Assert.Contains(items, static i => i.Id == "open-path");
+    }
+
+    private static T? FindDescendantOwner<T>(Element root) where T : Component
+    {
+        for (var component = root.Owner; component is not null; component = component.ParentComponent)
+        {
+            if (component is T match)
+            {
+                return match;
+            }
+        }
+
+        foreach (var child in root.Children)
+        {
+            if (FindDescendantOwner<T>(child) is { } found)
+            {
+                return found;
+            }
+        }
+
+        return null;
     }
 
     private static Element? FindBySlot(Element root, string slotName)

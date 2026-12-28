@@ -20,7 +20,9 @@ public sealed record AwAgentTransportStartRequest(
     IReadOnlyDictionary<string, string>? AccountEnvironment = null,
     IReadOnlyList<string>? UnsetEnvironment = null,
     IReadOnlyDictionary<string, string>? LaunchEnvironment = null,
-    IReadOnlyList<AcpMcpServerConfig>? McpServers = null);
+    IReadOnlyList<AcpMcpServerConfig>? McpServers = null,
+    IReadOnlyList<string>? ExtraArgs = null,
+    IReadOnlyList<string>? ForceUnsetEnvironment = null);
 
 /// <summary>
 /// Injectable agent conversation transport consumed by <see cref="AwAcpSessionController"/>.
@@ -32,6 +34,12 @@ public interface IAwAgentTransport : IAsyncDisposable
     event Action<AcpRuntimeEvent>? EventReceived;
 
     bool IsConnected { get; }
+
+    /// <summary>True while the agent has not confirmed the end of its last turn and would refuse a prompt sent now.</summary>
+    bool IsAwaitingIdle => false;
+
+    /// <summary>Waits until <see cref="IsAwaitingIdle"/> clears (or returns immediately when already idle).</summary>
+    Task WaitForIdleAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 
     string? SessionId { get; }
 
@@ -62,6 +70,10 @@ public interface IAwAgentTransport : IAsyncDisposable
         string? cursorId = null,
         CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("ACP session/fork is not supported by this transport.");
+
+    /// <summary>Signs out of the agent's account; only called when the agent advertises <c>auth.logout</c>.</summary>
+    Task LogoutAsync(CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("ACP auth/logout is not supported by this transport.");
 
     Task<AcpSessionStartResult> StartAsync(
         AwAgentTransportStartRequest request,
@@ -188,6 +200,11 @@ public sealed class AwAcpAgentTransport : IAwAgentTransport
 
     public bool IsConnected => _session?.IsConnected ?? false;
 
+    public bool IsAwaitingIdle => _session?.IsAwaitingIdle ?? false;
+
+    public Task WaitForIdleAsync(CancellationToken cancellationToken = default) =>
+        _session?.WaitForIdleAsync(cancellationToken) ?? Task.CompletedTask;
+
     public string? SessionId => _session?.SessionId;
 
     public int ProtocolVersion => _session?.Initialized?.ProtocolVersion ?? AcpProtocolConstants.DefaultPreferredProtocolVersion;
@@ -218,6 +235,8 @@ public sealed class AwAcpAgentTransport : IAwAgentTransport
         string? cursorId = null,
         CancellationToken cancellationToken = default) =>
         RequireSession().ForkSessionAsync(workingDirectory, cursorId, cancellationToken);
+
+    public Task LogoutAsync(CancellationToken cancellationToken = default) => RequireSession().LogoutAsync(cancellationToken);
 
     public async Task<AcpSessionStartResult> StartAsync(
         AwAgentTransportStartRequest request,
@@ -264,7 +283,9 @@ public sealed class AwAcpAgentTransport : IAwAgentTransport
                 cancellationToken: cancellationToken,
                 launchEnv: request.LaunchEnvironment,
                 initialModelId: request.InitialModelId,
-                initialEffortId: request.InitialEffortId).ConfigureAwait(false);
+                initialEffortId: request.InitialEffortId,
+                extraArgs: request.ExtraArgs,
+                forceUnsetEnvironment: request.ForceUnsetEnvironment).ConfigureAwait(false);
 
             _launchEnvironment = plan.Environment;
             session = sessionFactory.Create(plan, effectiveCallbacks);

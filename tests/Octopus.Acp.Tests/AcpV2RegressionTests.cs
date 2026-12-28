@@ -314,6 +314,30 @@ public class AcpV2RegressionTests
     }
 
     [Fact]
+    public async Task Cancelled_v2_turn_is_awaiting_idle_until_the_agent_reports_it()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var harness = await V2RuntimeHarness.StartAsync(ct);
+        Assert.False(harness.Runtime.IsAwaitingIdle);
+
+        using var promptCts = new CancellationTokenSource();
+        var prompt = harness.Runtime.PromptAsync("first turn", cancellationToken: promptCts.Token);
+        var request = await harness.ReadRequestAsync("session/prompt", ct);
+        await harness.RespondAsync(request.Id, new JsonObject { ["messageId"] = "message-1" });
+        await harness.EmitUpdateAsync("""{"sessionUpdate":"state_update","state":"running"}""");
+        await promptCts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await prompt);
+
+        Assert.True(harness.Runtime.IsAwaitingIdle);
+        var waitForIdle = harness.Runtime.WaitForIdleAsync(ct);
+        Assert.False(waitForIdle.IsCompleted);
+
+        await harness.EmitUpdateAsync("""{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}""");
+        await waitForIdle.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.False(harness.Runtime.IsAwaitingIdle);
+    }
+
+    [Fact]
     public async Task Codex_v2_terminal_output_preserves_split_multibyte_text_resets_snapshots_and_flushes_at_exit()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -810,6 +834,33 @@ public class AcpV2RegressionTests
         Assert.Equal("error", notices[2].Severity);
         Assert.Equal("systemError", notices[2].Code);
         Assert.Contains("system error", notices[2].Title, StringComparison.OrdinalIgnoreCase);
+
+        // 4. Clearing the transient error emits AcpSessionNoticeClearedEvent once.
+        await harness.EmitUpdateAsync("""
+            {
+              "sessionUpdate": "session_info_update",
+              "_meta": {
+                "codex": {
+                  "error": null,
+                  "threadStatus": { "type": "active" }
+                }
+              }
+            }
+            """);
+        await harness.EmitUpdateAsync("""
+            {
+              "sessionUpdate": "session_info_update",
+              "_meta": {
+                "codex": {
+                  "error": null
+                }
+              }
+            }
+            """);
+
+        await WaitUntilAsync(() => harness.Events.OfType<AcpSessionNoticeClearedEvent>().Any(), ct);
+        var clearedEvt = Assert.Single(harness.Events.OfType<AcpSessionNoticeClearedEvent>());
+        Assert.Equal("codex.error", clearedEvt.Key);
     }
 
     [Fact]

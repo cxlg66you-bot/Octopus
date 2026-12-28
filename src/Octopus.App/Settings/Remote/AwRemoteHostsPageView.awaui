@@ -39,6 +39,17 @@
                 }
             </div>
 
+            @if (EffectiveBridge is not null)
+            {
+                <div class="octo-row-inline" style="gap: 6px;" data-slot="remote-hosts-allow-reverse">
+                    <AwA.Arc.Checkbox Checked="@AllowReverse"
+                                      CheckedChanged="@(v => AllowReverse = v)"
+                                      Disabled="@IsPairing"
+                                      Label="@AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsAllowReverse)" />
+                    <AwSettingHelpTip Tip="@AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsAllowReverseHint)" />
+                </div>
+            }
+
             @if (IsPairing && string.IsNullOrWhiteSpace(SasCode))
             {
                 <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsConnecting)</text>
@@ -92,6 +103,17 @@
                             {
                                 <text class="octo-settings-mono">@captured.RouteSummary</text>
                             }
+                            @if (captured.PreferLan.HasValue)
+                            {
+                                <div class="octo-row-inline" style="gap: 6px;">
+                                    <div data-slot="remote-host-prefer-lan">
+                                        <AwA.Arc.Switch Checked="@(captured.PreferLan == true)"
+                                                        CheckedChanged="@(v => SetPreferLan(captured.Id, v))" />
+                                    </div>
+                                    <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsPreferLan)</text>
+                                    <AwSettingHelpTip Tip="@AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsPreferLanHint)" />
+                                </div>
+                            }
                             @if (!string.IsNullOrWhiteSpace(captured.Error))
                             {
                                 <text style="font-size: var(--arc-type-xs); color: var(--arc-danger);">@captured.Error</text>
@@ -135,7 +157,8 @@
         bool IsCloud,
         bool Online,
         bool Connecting,
-        string? Error = null);
+        string? Error = null,
+        bool? PreferLan = null);
 
     public ISettingsStore? Settings { get; set; }
 
@@ -153,6 +176,11 @@
 
     [State]
     private string _pairingUriInput = "";
+
+    // On by default: the person at this computer owns both ends in the usual case, and can untick it for a computer
+    // that should only be used from here.
+    [State]
+    private bool _allowReverse = true;
 
     [State]
     private string _sasCode = "";
@@ -235,9 +263,7 @@
                 var state = client.StateOf(peer.Id);
                 var throughRelay = client.IsThroughRelay(peer.Id);
                 var isCloud = peer.Kind == DeviceKind.Cloud || string.Equals(peer.Via, PairedVia.Account, StringComparison.Ordinal);
-                var route = throughRelay || peer.Addresses.Count == 0
-                    ? AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsViaRelay)
-                    : peer.Addresses.FirstOrDefault() ?? string.Empty;
+                var route = AwRemoteHostBridge.HostRouteSummary(client, peer, throughRelay);
                 _hosts.Add(new RemoteHostRow(
                     peer.Id,
                     string.IsNullOrWhiteSpace(peer.Name) ? peer.Id : peer.Name,
@@ -245,7 +271,8 @@
                     isCloud,
                     Online: state == RemoteHostState.Connected,
                     Connecting: state == RemoteHostState.Connecting,
-                    Error: client.ErrorOf(peer.Id)));
+                    Error: client.ErrorOf(peer.Id),
+                    PreferLan: client.GetLanPreference(peer.Id)));
             }
         }
         else if (EffectiveBridge is { } bridge)
@@ -274,11 +301,15 @@
         Revision++;
     }
 
-    private void OnBridgeChanged(object? sender, EventArgs e) => ReloadHosts();
+    private void OnBridgeChanged(object? sender, EventArgs e) => OnClientHostsChanged();
 
-    private void OnClientStateChanged(string _) => ReloadHosts();
+    private void OnClientStateChanged(string _) => OnClientHostsChanged();
 
-    private void OnClientHostsChanged() => ReloadHosts();
+    private void OnClientHostsChanged() =>
+        AwSettingsUiThread.Post(() =>
+        {
+            if (_mounted) ReloadHosts();
+        });
 
     private void OnLanguageChanged(object? sender, string _) => LangVersion++;
 
@@ -334,17 +365,26 @@
         IsPairing = true;
         try
         {
-            await client.PairAsync(target, digits =>
+            var paired = await client.PairAsync(target, digits =>
             {
                 if (_mounted)
                 {
                     SasCode = digits.Length == 6 ? digits[..3] + " " + digits[3..] : digits;
                 }
             }, ct).ConfigureAwait(false);
+            var reverse = AllowReverse && EffectiveBridge is { } bridge
+                ? await TryGrantReverseAsync(bridge, paired.Id, ct).ConfigureAwait(false)
+                : AwReverseAccessResult.NotApplicable;
             if (_mounted)
             {
                 PairingUriInput = "";
                 SasCode = "";
+                ErrorBanner = reverse switch
+                {
+                    AwReverseAccessResult.HostTooOld => AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsReverseOldHost),
+                    AwReverseAccessResult.Refused => AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsReverseFailed),
+                    _ => "",
+                };
                 ReloadHosts();
             }
         }
@@ -389,31 +429,93 @@
         }
     }
 
+    // The pairing itself succeeded: a failure to open the way back is reported, not thrown.
+    private static async Task<AwReverseAccessResult> TryGrantReverseAsync(AwRemoteHostBridge bridge, string hostId, CancellationToken ct)
+    {
+        try
+        {
+            return await bridge.GrantReverseAccessAsync(hostId, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or RemoteException or System.Net.Sockets.SocketException)
+        {
+            return AwReverseAccessResult.Refused;
+        }
+    }
+
+    private void SetPreferLan(string hostId, bool enabled)
+    {
+        if (EffectiveClientRuntime is { } client)
+        {
+            _ = SetPreferLanAsync(client, hostId, enabled);
+        }
+    }
+
+    private async Task SetPreferLanAsync(RemoteClientRuntime client, string hostId, bool enabled)
+    {
+        try
+        {
+            await client.SetLanPreferenceAsync(hostId, enabled).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted) return;
+                ErrorBanner = ex.Message;
+                ReloadHosts();
+            });
+        }
+    }
+
     private void ConnectHost(string hostId)
     {
         if (EffectiveClientRuntime is { } client)
         {
-            _ = ConnectViaClientAsync(client, hostId);
+            var isCloud = client.IsCloudHost(hostId)
+                || _hosts.Any(h => string.Equals(h.Id, hostId, StringComparison.Ordinal) && h.IsCloud);
+            _ = ConnectViaClientAsync(client, hostId, isCloud);
         }
     }
 
-    private async Task ConnectViaClientAsync(RemoteClientRuntime client, string hostId)
+    private async Task ConnectViaClientAsync(RemoteClientRuntime client, string hostId, bool isCloud)
     {
         try
         {
-            await client.ConnectAsync(hostId).ConfigureAwait(false);
-            if (_mounted)
+            if (isCloud)
             {
-                ReloadHosts();
+                var cloudService = AwSettingsServices.Resolve<AwCloudServices>(null)?.AutoStart;
+                if (cloudService is not null && cloudService.IsCloudHost(hostId))
+                {
+                    await cloudService.ConnectCloudHostAsync(hostId).ConfigureAwait(false);
+                }
+                else
+                {
+                    await client.ConnectCloudAsync(hostId).ConfigureAwait(false);
+                }
             }
+            else
+            {
+                await client.ConnectAsync(hostId).ConfigureAwait(false);
+            }
+
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    ReloadHosts();
+                }
+            });
         }
         catch (Exception ex) when (ex is IOException or HandshakeException or RemoteException or OperationCanceledException or ObjectDisposedException)
         {
-            if (_mounted)
+            AwSettingsUiThread.Post(() =>
             {
-                ErrorBanner = ex.Message;
-                ReloadHosts();
-            }
+                if (_mounted)
+                {
+                    ErrorBanner = ex.Message;
+                    ReloadHosts();
+                }
+            });
         }
     }
 
@@ -430,17 +532,23 @@
         try
         {
             await client.DisconnectAsync(hostId).ConfigureAwait(false);
-            if (_mounted)
+            AwSettingsUiThread.Post(() =>
             {
-                ReloadHosts();
-            }
+                if (_mounted)
+                {
+                    ReloadHosts();
+                }
+            });
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or RemoteException)
         {
-            if (_mounted)
+            AwSettingsUiThread.Post(() =>
             {
-                ErrorBanner = ex.Message;
-            }
+                if (_mounted)
+                {
+                    ErrorBanner = ex.Message;
+                }
+            });
         }
     }
 
@@ -467,17 +575,23 @@
         try
         {
             await client.RemoveHostAsync(hostId).ConfigureAwait(false);
-            if (_mounted)
+            AwSettingsUiThread.Post(() =>
             {
-                ReloadHosts();
-            }
+                if (_mounted)
+                {
+                    ReloadHosts();
+                }
+            });
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or RemoteException)
         {
-            if (_mounted)
+            AwSettingsUiThread.Post(() =>
             {
-                ErrorBanner = ex.Message;
-            }
+                if (_mounted)
+                {
+                    ErrorBanner = ex.Message;
+                }
+            });
         }
     }
 
@@ -486,17 +600,23 @@
         try
         {
             await bridge.RevokePeerAsync(hostId).ConfigureAwait(false);
-            if (_mounted)
+            AwSettingsUiThread.Post(() =>
             {
-                ReloadHosts();
-            }
+                if (_mounted)
+                {
+                    ReloadHosts();
+                }
+            });
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or RemoteException)
         {
-            if (_mounted)
+            AwSettingsUiThread.Post(() =>
             {
-                ErrorBanner = ex.Message;
-            }
+                if (_mounted)
+                {
+                    ErrorBanner = ex.Message;
+                }
+            });
         }
     }
 }

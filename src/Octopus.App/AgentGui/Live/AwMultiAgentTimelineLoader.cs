@@ -18,6 +18,9 @@ public static class AwMultiAgentTimelineLoader
     public static string FilePathFor(string dataDirectory, string itemId) =>
         Path.Combine(dataDirectory, "sessions", SanitizeId(itemId), "timeline.json");
 
+    internal static string MemoryPathFor(string dataDirectory, string itemId) =>
+        Path.Combine(dataDirectory, "sessions", SanitizeId(itemId), "task-memory.json");
+
     public static bool Exists(string? dataDirectory, string? itemId)
     {
         if (string.IsNullOrWhiteSpace(dataDirectory) || string.IsNullOrWhiteSpace(itemId))
@@ -28,7 +31,7 @@ public static class AwMultiAgentTimelineLoader
         return File.Exists(FilePathFor(dataDirectory, itemId));
     }
 
-    public static AwSavedTimelineDocument? TryLoad(string? dataDirectory, string? itemId)
+    public static AwSavedTimelineDocument? TryLoad(string? dataDirectory, string? itemId, bool memoryOnly = false)
     {
         if (string.IsNullOrWhiteSpace(dataDirectory) || string.IsNullOrWhiteSpace(itemId))
         {
@@ -37,7 +40,7 @@ public static class AwMultiAgentTimelineLoader
 
         try
         {
-            var path = FilePathFor(dataDirectory, itemId);
+            var path = memoryOnly ? MemoryPathFor(dataDirectory, itemId) : FilePathFor(dataDirectory, itemId);
             if (!File.Exists(path))
             {
                 return null;
@@ -105,6 +108,7 @@ public static class AwMultiAgentTimelineLoader
                     {
                         Kind = "user",
                         Text = item.Text,
+                        Timestamp = item.TimestampUtc,
                         Attachments = item.Attachments.Count > 0
                             ? item.Attachments.Select(static a => new AwSavedAttachment
                             {
@@ -140,6 +144,7 @@ public static class AwMultiAgentTimelineLoader
                         AgentName = string.IsNullOrWhiteSpace(item.AuthorName) ? null : item.AuthorName,
                         Text = item.MarkdownText,
                         Thought = Truncate(item.ThinkingText, MaxThoughtChars),
+                        Timestamp = item.TimestampUtc,
                         Tools = tools,
                     });
                     break;
@@ -165,10 +170,14 @@ public static class AwMultiAgentTimelineLoader
         return doc;
     }
 
-    public static async Task SaveAsync(
+    public static Task SaveAsync(string dataDirectory, AwSavedTimelineDocument document, CancellationToken cancellationToken = default) =>
+        SaveAsync(dataDirectory, document, false, cancellationToken);
+
+    internal static async Task SaveAsync(
         string dataDirectory,
         AwSavedTimelineDocument document,
-        CancellationToken cancellationToken = default)
+        bool memoryOnly,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(document);
         if (string.IsNullOrWhiteSpace(dataDirectory) || string.IsNullOrWhiteSpace(document.ItemId))
@@ -178,7 +187,7 @@ public static class AwMultiAgentTimelineLoader
 
         try
         {
-            var path = FilePathFor(dataDirectory, document.ItemId);
+            var path = memoryOnly ? MemoryPathFor(dataDirectory, document.ItemId) : FilePathFor(dataDirectory, document.ItemId);
             var directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
             {
@@ -278,6 +287,11 @@ public sealed class AwSavedTimelineDocument
 
     public List<AwSavedTimelineEntry> Entries { get; set; } = [];
 
+    public string? MemorySessionId { get; set; }
+
+    [JsonInclude]
+    internal AwSessionTaskMemory? TaskMemory { get; set; }
+
     public AwSavedPendingHandoff? PendingHandoff { get; set; }
 }
 
@@ -286,6 +300,8 @@ public sealed class AwSavedTimelineEntry
     public string Kind { get; set; } = string.Empty;
 
     public string? Text { get; set; }
+
+    public DateTimeOffset? Timestamp { get; set; }
 
     public string? Thought { get; set; }
 

@@ -46,6 +46,7 @@ public sealed class RemoteHostRuntime : IDisposable
     private readonly bool _ownsConnectivity;
     private RemoteHostService? _service;
     private RelayHostLink? _relayLink;
+    public CloudDesktopIngress? DesktopIngress { get; set; }
     // The relay and the account the link was made for: another address or another account means another link.
     private (Uri Url, string AccountId)? _relayLinkFor;
     private int _monitorsStarted;
@@ -145,6 +146,24 @@ public sealed class RemoteHostRuntime : IDisposable
         }
     }
     private Func<DevicePublicKey, DeviceDescription, CancellationToken, Task<bool>>? _autoTrustPeer;
+
+    /// <summary>
+    /// What to do when a paired desktop offers the addresses it listens at, so this computer can use it too
+    /// (<see cref="RemoteMethods.PeerReverseAccess"/>). Applied to the host service now or when it is first made.
+    /// </summary>
+    public Func<DevicePublicKey, DeviceDescription, IReadOnlyList<string>, bool>? ReverseAccessOffered
+    {
+        get { lock (_autoTrustGate) return _reverseAccessOffered; }
+        set
+        {
+            lock (_autoTrustGate)
+            {
+                _reverseAccessOffered = value;
+                if (_service is { } service) service.ReverseAccessOffered = value;
+            }
+        }
+    }
+    private Func<DevicePublicKey, DeviceDescription, IReadOnlyList<string>, bool>? _reverseAccessOffered;
     private HostTeamAuthenticator? _teamAuthenticator;
     private TeamGatewayLoopbackProxy? _teamGatewayProxy;
 
@@ -230,6 +249,7 @@ public sealed class RemoteHostRuntime : IDisposable
             RemoteMethods.CapabilityWorkspace, RemoteMethods.CapabilityNativeSnapshot, RemoteMethods.CapabilityFiles,
             RemoteMethods.CapabilityGit, RemoteMethods.CapabilitySizeRelease, RemoteMethods.CapabilityBrowse,
             RemoteMethods.CapabilityWorkspaces, RemoteMethods.CapabilityWorkspacesV2, RemoteMethods.CapabilityAcpGui, RemoteMethods.CapabilityAcpV2, RemoteMethods.CapabilityAcpMentions, RemoteMethods.CapabilityAcpSwitchAgent,
+            RemoteMethods.CapabilityAcpSwitchBackend, RemoteMethods.CapabilityAcpForkAt, RemoteMethods.CapabilityAcpStopSubagent, RemoteMethods.CapabilityAcpRetryTurn,
             RemoteMethods.CapabilityAcpCollabCancel, RemoteMethods.CapabilityCollabRemote, RemoteMethods.CapabilityCollabStopReasons, RemoteMethods.CapabilitySubagents,
             RemoteMethods.CapabilityUpload,
             RemoteMethods.CapabilityAcpHistory,
@@ -241,7 +261,7 @@ public sealed class RemoteHostRuntime : IDisposable
             RemoteMethods.CapabilityBots, RemoteMethods.CapabilityBotGroups, RemoteMethods.CapabilityLlmTunnel,
             RemoteMethods.CapabilityAcpInbox, RemoteMethods.CapabilityUsageSummary,
             RemoteMethods.CapabilitySshTunnels, RemoteMethods.CapabilityHostSettings, RemoteMethods.CapabilityHostConfigSync,
-            RemoteMethods.CapabilityBotCreateModel, RemoteMethods.CapabilityAgentModelDiscovery, RemoteMethods.CapabilityBotAvatars, RemoteMethods.CapabilityConditionalBotFileWrite, RemoteMethods.CapabilityBotWorkItems, RemoteMethods.CapabilityBotChannels, RemoteMethods.CapabilityCrossHostBotGroups,
+            RemoteMethods.CapabilityBotCreateModel, RemoteMethods.CapabilityAgentModelDiscovery, RemoteMethods.CapabilityBotAvatars, RemoteMethods.CapabilityConditionalBotFileWrite, RemoteMethods.CapabilityBotWorkItems, RemoteMethods.CapabilityBotChannels, RemoteMethods.CapabilityBotDelegation, RemoteMethods.CapabilityCrossHostBotGroups, RemoteMethods.CapabilityPeerReverse,
         ],
         TerminalBuild = null,
         Transport = TransportNegotiation.CreateDefault(),
@@ -302,6 +322,7 @@ public sealed class RemoteHostRuntime : IDisposable
             lock (_autoTrustGate)
             {
                 service.AutoTrustPeer = _autoTrustPeer;
+                service.ReverseAccessOffered = _reverseAccessOffered;
                 service.TeamAuthenticator = _teamAuthenticator;
                 service.TeamGatewayProxy = _teamGatewayProxy;
                 _service = service;
@@ -395,6 +416,7 @@ public sealed class RemoteHostRuntime : IDisposable
         var link = new RelayHostLink((fresh, cancellationToken) => _relay!.GetAsync(fresh, cancellationToken), service.Identity, () => DeviceName, transport => service.ServeAsync(transport))
         {
             Features = RelayFeatures,
+            DesktopIngress = DesktopIngress,
         };
         link.Changed += OnRelayChanged;
         link.Diagnostic += OnRelayDiagnostic;
@@ -594,10 +616,29 @@ public sealed class RemoteHostRuntime : IDisposable
     public IReadOnlyList<string> LanAddresses()
     {
         if (_service?.LanPort is not { } port) return [];
-        var candidates = new List<LanCandidate>();
+        var selected = SelectLanAddresses(ReadLanCandidates(), port);
+        return selected.Count > 0 ? selected : [$"ws://{IPAddress.Loopback}:{port}"];
+    }
+
+    internal readonly record struct LanCandidate(
+        IPAddress Address, string Name, string Description, NetworkInterfaceType InterfaceType, bool HasGateway, int PrefixLength = 0);
+
+    internal static IReadOnlyList<LanCandidate> ReadLanCandidates()
+    {
+        NetworkInterface[] networks;
         try
         {
-            foreach (var network in NetworkInterface.GetAllNetworkInterfaces())
+            networks = NetworkInterface.GetAllNetworkInterfaces();
+        }
+        catch (Exception error) when (error is NetworkInformationException or NotSupportedException or SocketException)
+        {
+            return [];
+        }
+
+        var candidates = new List<LanCandidate>();
+        foreach (var network in networks)
+        {
+            try
             {
                 if (network.OperationalStatus != OperationalStatus.Up || network.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
                 var properties = network.GetIPProperties();
@@ -606,17 +647,37 @@ public sealed class RemoteHostRuntime : IDisposable
                 {
                     if (address.Address.AddressFamily == AddressFamily.InterNetwork && LocalNetwork.IsLocal(address.Address))
                     {
-                        candidates.Add(new LanCandidate(address.Address, network.Name, network.Description, network.NetworkInterfaceType, hasGateway));
+                        candidates.Add(new LanCandidate(
+                            address.Address, network.Name, network.Description, network.NetworkInterfaceType, hasGateway, address.PrefixLength));
                     }
                 }
             }
+            catch (Exception error) when (error is NetworkInformationException or NotSupportedException or SocketException)
+            {
+                // A disappearing adapter should not hide the other links.
+                continue;
+            }
         }
-        catch (NetworkInformationException) { }
-        var selected = SelectLanAddresses(candidates, port);
-        return selected.Count > 0 ? selected : [$"ws://{IPAddress.Loopback}:{port}"];
+        return candidates;
     }
 
-    internal readonly record struct LanCandidate(IPAddress Address, string Name, string Description, NetworkInterfaceType InterfaceType, bool HasGateway);
+    internal static bool IsVirtual(LanCandidate c)
+    {
+        if (c.InterfaceType is NetworkInterfaceType.Tunnel or NetworkInterfaceType.Loopback) return true;
+        var name = c.Name;
+        var desc = c.Description;
+        return ContainsAny(name, "docker", "br-", "veth", "virbr", "vmnet", "vbox", "utun", "awdl", "llw", "bridge", "tailscale", "wg", "tun", "tap", "wsl", "vethernet")
+            || ContainsAny(desc, "virtual", "vmware", "virtualbox", "hyper-v", "wsl", "docker", "loopback", "tunnel", "vpn", "wireguard", "tailscale", "zerotier");
+    }
+
+    private static bool ContainsAny(string text, params ReadOnlySpan<string> needles)
+    {
+        foreach (var needle in needles)
+        {
+            if (text.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// Ranks reachable physical LAN interfaces ahead of Tailscale mesh addresses and other virtual bridges/tunnels
@@ -647,24 +708,6 @@ public sealed class RemoteHostRuntime : IDisposable
             IsCgnat(c.Address)
             || ContainsAny(c.Name, "tailscale")
             || ContainsAny(c.Description, "tailscale");
-
-        static bool IsVirtual(LanCandidate c)
-        {
-            if (c.InterfaceType is NetworkInterfaceType.Tunnel or NetworkInterfaceType.Loopback) return true;
-            var name = c.Name;
-            var desc = c.Description;
-            return ContainsAny(name, "docker", "br-", "veth", "virbr", "vmnet", "vbox", "utun", "awdl", "llw", "bridge", "tailscale", "wg", "tun", "tap", "wsl", "vethernet")
-                || ContainsAny(desc, "virtual", "vmware", "virtualbox", "hyper-v", "wsl", "docker", "loopback", "tunnel", "vpn", "wireguard", "tailscale", "zerotier");
-        }
-
-        static bool ContainsAny(string text, params ReadOnlySpan<string> needles)
-        {
-            foreach (var needle in needles)
-            {
-                if (text.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
-            }
-            return false;
-        }
 
         static int Rank(LanCandidate c)
         {

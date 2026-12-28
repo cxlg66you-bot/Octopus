@@ -4,12 +4,13 @@ using AwA.Arc.Dock;
 using AwA.Arc.Terminal;
 using AwAUI;
 using AwAUI.Graphics;
-using AwAUI.Imaging;
 using AwAUI.Platform;
 using AwAUI.UI;
+using Octopus.Agents.Providers;
 using Octopus.App.Activity;
 using Octopus.App.Appearance;
 using Octopus.App.Composition;
+using Octopus.App.Dialogs;
 using Octopus.App.Localization;
 using Octopus.App.Platform;
 using Octopus.App.Runtime;
@@ -33,8 +34,6 @@ namespace Octopus.App;
 /// </summary>
 public sealed class OctopusAwApplication : Application
 {
-    private const string TrayIconResourceName = "Octopus.App.Assets.Icon.octopus.png";
-
     private readonly ISettingsStore _settings;
     private readonly PlatformBackend? _platform;
     private readonly Func<AwThemeService, Node>? _shellFactory;
@@ -46,6 +45,7 @@ public sealed class OctopusAwApplication : Application
     private IDisposable? _protocolServer;
     private IDisposable? _reopenHandlerRegistration;
     private IAppActivationService? _activationService;
+    private IReducedMotionPreference? _reducedMotionPreference;
     private string? _lastDispatchedStartupUri;
     private ISettingsStore? _subscribedSettings;
     private AwThemeService? _subscribedThemeService;
@@ -59,6 +59,8 @@ public sealed class OctopusAwApplication : Application
     private Window? _trackedMainWindow;
     private AgentCliUpdates? _agentUpdates;
     private Bitmap? _trayIconBitmap;
+    private CancellationTokenSource? _closePromptCts;
+    private int _closePromptInFlight;
     private bool _explicitQuitRequested;
     private int _shutdownRequested;
     private bool _hideMainWindowAfterAttach;
@@ -138,8 +140,17 @@ public sealed class OctopusAwApplication : Application
     /// <summary>Optional <see cref="IWindowGlass"/> override used by tests.</summary>
     internal IWindowGlass? WindowGlassOverride { get; set; }
 
+    /// <summary>Optional <see cref="ITitleBarDragGuard"/> override used by tests.</summary>
+    internal ITitleBarDragGuard? TitleBarDragGuardOverride { get; set; }
+
     /// <summary>Optional <see cref="IAppReopenHandler"/> override used by tests.</summary>
     internal IAppReopenHandler? AppReopenHandlerOverride { get; set; }
+
+    /// <summary>Optional <see cref="IAwDialogService"/> override used by tests.</summary>
+    internal IAwDialogService? DialogServiceOverride { get; set; }
+
+    /// <summary>Optional quit confirmation override used by tests.</summary>
+    internal Func<Task<bool>>? ConfirmQuitOverride { get; set; }
 
     /// <summary>Optional override allowing tests on <c>HeadlessPlatform</c> to exercise live desktop tray/reopen paths.</summary>
     internal bool? IsHeadlessOverride { get; set; }
@@ -152,6 +163,7 @@ public sealed class OctopusAwApplication : Application
 
     public override void Initialize()
     {
+        AwCrashLog.RecordBreadcrumb("app:initialize");
         // Register only essential startup stylesheets (primitives, dock, terminal, theme tokens).
         // Editor and QR code controls self-register lazily when mounted; Charts/Tables/Extras are unused.
         ArcControls.RegisterPrimitives();
@@ -191,6 +203,7 @@ public sealed class OctopusAwApplication : Application
 
     public override void OnFrameworkInitializationCompleted()
     {
+        AwCrashLog.RecordBreadcrumb("app:framework-ready");
         var themeService = ThemeService ?? new AwThemeService(_settings);
         var chromeController = new AwWindowChromeController();
         var detachedWindows = new DetachedSessionWindowManager();
@@ -217,11 +230,23 @@ public sealed class OctopusAwApplication : Application
                     AttachActivationService(desktopPlatform);
                 }
 
+                if (_useLiveHost && !IsHeadlessPlatform)
+                {
+                    // A hidden start must also serve clients launched outside the workbench.
+                    if (AwAppHost.TryGetExisting<AgentTakeoverService>() is { } takeovers) _ = takeovers.StartAsync();
+                    // Set process AUMID and register Windows/macOS notification delegates before any window or tray icon is created.
+                    AwAppHost.TryGetExisting<ISystemNotificationService>()?.Initialize();
+                }
+
                 var justUpdated = false;
                 if (_useLiveHost && !IsHeadlessPlatform && AwAppHost.TryGet<IUpdateService>() is { } updateService)
                 {
                     updateService.Start();
                     justUpdated = updateService.JustUpdatedTo is not null;
+                    if (justUpdated && AwAppHost.TryGet<ICliUpdateService>() is { } cliUpdater)
+                    {
+                        _ = cliUpdater.TryFollowDesktopUpdateAsync();
+                    }
                 }
 
                 desktop.ShutdownMode = _shutdownMode;
@@ -279,6 +304,12 @@ public sealed class OctopusAwApplication : Application
 
         PlatformServices?.Attach(platform, root);
         ThemeService?.AttachAppearancePreference(PlatformServices?.AppearancePreference);
+        AttachReducedMotionPreference(root);
+        if (_trackedMainWindow is { IsClosed: false } trackedMainWindow)
+        {
+            WindowsMinimizeRestoreGuard.EnsureMaximizeCapability(trackedMainWindow);
+        }
+
         ApplyWindowGlass();
         AttachActivationService(platform);
 
@@ -318,12 +349,12 @@ public sealed class OctopusAwApplication : Application
             return IsTrayAttached;
         }
 
-        _trayIconBitmap ??= LoadTrayIconBitmap();
+        _trayIconBitmap ??= AwAppIconLoader.LoadTrayIcon();
         _trayDesktop = desktop;
 
         var (workingCount, waitingCount) = GetTrayActivityCounts();
         var (statusHeader, toolTip) = FormatTrayStatus(workingCount, waitingCount);
-        var menu = BuildTrayMenu(desktop, statusHeader);
+        var menu = BuildTrayMenu(statusHeader);
         _lastTrayStatusHeader = statusHeader;
         _lastTrayToolTip = toolTip;
         _lastTrayLanguage = AppLangResources.CurrentLanguage;
@@ -348,7 +379,7 @@ public sealed class OctopusAwApplication : Application
     public void RefreshTrayStatus()
     {
         if (!IsTrayAttached
-            || _trayDesktop is not { } desktop
+            || _trayDesktop is null
             || PlatformServices?.Tray is not { IsSupported: true } tray)
         {
             return;
@@ -370,7 +401,7 @@ public sealed class OctopusAwApplication : Application
         _lastTrayToolTip = toolTip;
         _lastTrayLanguage = currentLanguage;
 
-        var menu = BuildTrayMenu(desktop, statusHeader);
+        var menu = BuildTrayMenu(statusHeader);
         _ = tray.Show(
             toolTip: toolTip,
             menu: menu,
@@ -415,11 +446,17 @@ public sealed class OctopusAwApplication : Application
                 nativeBackdropActive = desiredBackdrop != WindowBackdrop.None && !IsHeadlessPlatform;
             }
 
+            var reduceMotion = accessibility.ReduceMotion
+                || _reducedMotionPreference?.PrefersReducedMotion == true
+                || _trackedMainWindow?.Host?.Window.GetFeature<IReducedMotionPreference>()?.PrefersReducedMotion == true
+                || (_trackedMainWindow?.Host?.Root.Pipeline is RenderPipeline pipeline
+                    && pipeline.StyleEngine.Environment.Media.PrefersReducedMotion);
+
             themeService.UpdateWindowGlassRuntime(new AwWindowGlassRuntime(
                 NativeBackdropActive: nativeBackdropActive,
                 WindowActive: _isMainWindowActive,
                 ReduceTransparency: accessibility.ReduceTransparency,
-                ReduceMotion: accessibility.ReduceMotion));
+                ReduceMotion: reduceMotion));
         }
         finally
         {
@@ -466,10 +503,7 @@ public sealed class OctopusAwApplication : Application
 
         if (waitingCount > 0 && workingCount > 0)
         {
-            var waitingText = string.Format(
-                CultureInfo.CurrentCulture,
-                AppLangResources.Get(AppLangResourceKind.TrayWaiting),
-                waitingCount);
+            var waitingText = AppLangResources.Format(AppLangResourceKind.TrayWaiting, waitingCount);
             var workingSuffix = isZh
                 ? string.Create(CultureInfo.CurrentCulture, $"{workingCount} 运行中")
                 : string.Create(CultureInfo.CurrentCulture, $"{workingCount} running");
@@ -479,10 +513,7 @@ public sealed class OctopusAwApplication : Application
 
         if (waitingCount > 0)
         {
-            var waitingText = string.Format(
-                CultureInfo.CurrentCulture,
-                AppLangResources.Get(AppLangResourceKind.TrayWaiting),
-                waitingCount);
+            var waitingText = AppLangResources.Format(AppLangResourceKind.TrayWaiting, waitingCount);
             return (waitingText, waitingText);
         }
 
@@ -500,11 +531,15 @@ public sealed class OctopusAwApplication : Application
 
     public override void OnExit(int exitCode)
     {
+        AwCrashLog.RecordBreadcrumb("app:exit", exitCode.ToString(CultureInfo.InvariantCulture));
         _subscribedSettings?.Changed -= OnSettingsChanged;
         _subscribedSettings = null;
 
         _subscribedThemeService?.ThemeApplied -= OnThemeApplied;
         _subscribedThemeService = null;
+
+        _reducedMotionPreference?.PrefersReducedMotionChanged -= OnReducedMotionPreferenceChanged;
+        _reducedMotionPreference = null;
 
         _protocolServer?.Dispose();
         _protocolServer = null;
@@ -512,9 +547,19 @@ public sealed class OctopusAwApplication : Application
         _reopenHandlerRegistration?.Dispose();
         _reopenHandlerRegistration = null;
 
+        var closePromptCts = Interlocked.Exchange(ref _closePromptCts, null);
+        if (closePromptCts is not null)
+        {
+            closePromptCts.Cancel();
+            closePromptCts.Dispose();
+        }
+
+        Volatile.Write(ref _closePromptInFlight, 0);
+
         if (_trackedMainWindow is not null)
         {
             _agentUpdates?.SetWindowVisible(false);
+            Runtime?.SetWindowHostVisible(false);
             _trackedMainWindow.StateChanged -= OnMainWindowVisibilityChanged;
             _trackedMainWindow.Closed -= OnMainWindowVisibilityChanged;
             _trackedMainWindow.Activated -= OnMainWindowActivated;
@@ -539,6 +584,10 @@ public sealed class OctopusAwApplication : Application
         ChromeController?.Dispose();
         ChromeController = null;
 
+        // Uninstall the native system tray icon while the UI thread/dispatcher is still active
+        // so background disposal during AwAppHost.Reset() never touches AppKit NSStatusItem off-thread (#532).
+        PlatformServices?.Tray.Dispose();
+
         // The native event loop has already stopped when OnExit runs; detach the UI dispatcher
         // so background disposal tasks never deadlock waiting on a dead message pump.
         PlatformServices?.Dispatcher.Shutdown();
@@ -553,7 +602,7 @@ public sealed class OctopusAwApplication : Application
             }
             catch (Exception ex) when (AwCrashLog.ShouldRecover(ex))
             {
-                _ = AwCrashLog.WriteUnobserved(ex);
+                _ = AwCrashLog.WriteUnobserved(ex, source: "OctopusAwApplication.OnExit");
             }
             finally
             {
@@ -676,6 +725,9 @@ public sealed class OctopusAwApplication : Application
             return existing;
         }
 
+        // Before any window exists, so tabs in the top row can be dragged without the OS moving the window.
+        _ = ResolveTitleBarDragGuard()?.Install();
+
         var shell = CreateShell(themeService, chromeController, detachedWindows);
         var decorations = AwWindowChromeController.PreferredFramelessDecorations;
         var mainWindow = new Window(new WindowOptions
@@ -686,6 +738,7 @@ public sealed class OctopusAwApplication : Application
             MinHeight = 480,
             Decorations = decorations,
             StartupLocation = WindowStartupLocation.CenterScreen,
+            Icon = AwAppIconLoader.LoadWindowIcon(),
         })
         {
             Content = shell,
@@ -700,12 +753,14 @@ public sealed class OctopusAwApplication : Application
         mainWindow.StateChanged += OnMainWindowVisibilityChanged;
         mainWindow.Closed += OnMainWindowVisibilityChanged;
         _agentUpdates?.SetWindowVisible(true);
+        Runtime?.SetWindowHostVisible(true);
         mainWindow.Deactivated += OnMainWindowDeactivated;
         mainWindow.ClosingRequested += OnMainWindowClosingRequested;
         MemoryTrimService?.AttachWindow(mainWindow);
         ApplyWindowGlass();
 
         desktop.MainWindow = mainWindow;
+        AwCrashLog.RecordBreadcrumb("window:created");
         return mainWindow;
     }
 
@@ -809,16 +864,42 @@ public sealed class OctopusAwApplication : Application
 
         if (Lifetime is DesktopApplicationLifetime desktop)
         {
-            var trayEnabled = settings.Tray.Enabled;
             PlatformServices?.Dispatcher.Post(() =>
             {
+                if (_explicitQuitRequested
+                    || Volatile.Read(ref _shutdownRequested) != 0
+                    || PlatformServices?.Dispatcher.IsShutDown == true)
+                {
+                    return;
+                }
+
+                var trayEnabled = EffectiveSettings.Current.Tray.Enabled;
                 if (trayEnabled && !IsTrayAttached && !IsHeadlessPlatform)
                 {
                     _ = AttachTray(desktop);
                 }
-                else if (!trayEnabled && IsTrayAttached)
+                else if (!trayEnabled)
                 {
-                    DetachTray();
+                    _hideMainWindowAfterAttach = false;
+                    var wasTrayAttached = IsTrayAttached;
+                    if (wasTrayAttached)
+                    {
+                        DetachTray();
+                    }
+
+                    if (desktop.ShutdownMode == ShutdownMode.OnExplicitShutdown
+                        && _shutdownMode != ShutdownMode.OnExplicitShutdown)
+                    {
+                        desktop.ShutdownMode = _shutdownMode;
+                    }
+
+                    var mainWindowMissingOrHidden = _trackedMainWindow is null or { IsClosed: true }
+                        || _trackedMainWindow is { IsClosed: false, IsVisible: false };
+                    if (mainWindowMissingOrHidden
+                        && (wasTrayAttached || !IsHeadlessPlatform || _trackedMainWindow is { IsClosed: false, IsVisible: false }))
+                    {
+                        RestoreMainWindowForeground();
+                    }
                 }
             });
         }
@@ -848,7 +929,7 @@ public sealed class OctopusAwApplication : Application
             }
             catch (Exception ex) when (AwCrashLog.ShouldRecover(ex))
             {
-                _ = AwCrashLog.WriteUnobserved(ex);
+                _ = AwCrashLog.WriteUnobserved(ex, source: "OctopusAwApplication.SyncAutoStart");
             }
         });
     }
@@ -876,7 +957,7 @@ public sealed class OctopusAwApplication : Application
         IsTrayAttached = false;
     }
 
-    private NativeMenu BuildTrayMenu(DesktopApplicationLifetime desktop, string statusHeader)
+    private NativeMenu BuildTrayMenu(string statusHeader)
     {
         var menu = new NativeMenu();
         menu.Items.Add(new NativeMenuItem(statusHeader) { IsEnabled = false });
@@ -894,7 +975,7 @@ public sealed class OctopusAwApplication : Application
         menu.Items.Add(NativeMenuItem.Separator());
         menu.Items.Add(new NativeMenuItem(
             AppLangResources.Get(AppLangResourceKind.TrayQuit),
-            () => RequestExplicitQuit(desktop)));
+            RequestQuitFromTray));
         return menu;
     }
 
@@ -966,6 +1047,10 @@ public sealed class OctopusAwApplication : Application
             ? AwAppHost.TryGetExisting<IWindowGlass>() ?? AwAppHost.TryGet<IWindowGlass>()
             : null);
 
+    private ITitleBarDragGuard? ResolveTitleBarDragGuard() =>
+        TitleBarDragGuardOverride
+        ?? (_useLiveHost && AwAppHost.IsInitialized ? AwAppHost.TryGet<ITitleBarDragGuard>() : null);
+
     private IAppReopenHandler? ResolveAppReopenHandler() =>
         AppReopenHandlerOverride
         ?? (_useLiveHost && AwAppHost.IsInitialized
@@ -1000,41 +1085,350 @@ public sealed class OctopusAwApplication : Application
 
     private void OnThemeApplied(object? sender, ArcThemeState e) => ApplyWindowGlass();
 
-    private void OnMainWindowVisibilityChanged(Window window) =>
-        _agentUpdates?.SetWindowVisible(window.IsVisible && !window.IsClosed && window.WindowState != WindowState.Minimized);
+    private void AttachReducedMotionPreference(UIRoot? root)
+    {
+        var preference = root?.Host?.Window.GetFeature<IReducedMotionPreference>()
+            ?? _trackedMainWindow?.Host?.Window.GetFeature<IReducedMotionPreference>();
+        if (ReferenceEquals(_reducedMotionPreference, preference))
+        {
+            return;
+        }
+
+        _reducedMotionPreference?.PrefersReducedMotionChanged -= OnReducedMotionPreferenceChanged;
+
+        _reducedMotionPreference = preference;
+        _reducedMotionPreference?.PrefersReducedMotionChanged += OnReducedMotionPreferenceChanged;
+    }
+
+    private void OnReducedMotionPreferenceChanged(bool _) => ApplyWindowGlass();
+
+    private void OnMainWindowVisibilityChanged(Window window)
+    {
+        var visible = window.IsVisible && !window.IsClosed && window.WindowState != WindowState.Minimized;
+        _agentUpdates?.SetWindowVisible(visible);
+        Runtime?.SetWindowHostVisible(visible);
+    }
 
     private void OnMainWindowActivated(Window window)
     {
+        AwCrashLog.RecordBreadcrumb("window:activated");
         OnMainWindowVisibilityChanged(window);
         _isMainWindowActive = true;
-        if (window.WindowState == WindowState.Minimized)
-        {
-            ChromeController?.RestoreForeground();
-        }
+        // Never restore from here: Windows can activate a window that is still minimized, and restoring it would undo a
+        // minimize the user just asked for (#483). The tray and notifications restore it explicitly.
 
         ApplyWindowGlass();
     }
 
     private void OnMainWindowDeactivated(Window window)
     {
+        AwCrashLog.RecordBreadcrumb("window:deactivated");
         _isMainWindowActive = false;
         ApplyWindowGlass();
     }
 
     private void OnMainWindowClosingRequested(WindowClosingEventArgs e)
     {
+        AwCrashLog.RecordBreadcrumb("window:closing", e.Reason.ToString());
         if (_explicitQuitRequested || e.Reason == WindowCloseReason.ApplicationShutdown)
         {
             return;
         }
 
-        var traySettings = EffectiveSettings.Current.Tray;
-        if (traySettings.Enabled
-            && IsTrayAttached
-            && string.Equals(traySettings.EffectiveCloseAction(), TrayCloseActions.MinimizeToTray, StringComparison.Ordinal))
+        if (Volatile.Read(ref _closePromptInFlight) != 0)
         {
             e.Cancel = true;
+            return;
+        }
+
+        var traySettings = EffectiveSettings.Current.Tray;
+        if (traySettings.Enabled && IsTrayAttached)
+        {
+            var closeAction = traySettings.EffectiveCloseAction();
+            if (string.Equals(closeAction, TrayCloseActions.MinimizeToTray, StringComparison.Ordinal))
+            {
+                e.Cancel = true;
+                HideMainWindowToTray();
+                return;
+            }
+
+            if (string.Equals(closeAction, TrayCloseActions.Ask, StringComparison.Ordinal)
+                && ResolveClosePromptDialogs() is { } dialogs)
+            {
+                e.Cancel = true;
+                if (Interlocked.CompareExchange(ref _closePromptInFlight, 1, 0) != 0)
+                {
+                    return;
+                }
+
+                EnsureTrackedMainWindowVisible();
+                _ = HandleClosePromptAsync(dialogs);
+                return;
+            }
+        }
+
+        if (ResolveConfirmQuitAsync() is { } confirmQuit)
+        {
+            e.Cancel = true;
+            if (Interlocked.CompareExchange(ref _closePromptInFlight, 1, 0) != 0)
+            {
+                return;
+            }
+
+            EnsureTrackedMainWindowVisible();
+            _ = HandleQuitConfirmationAsync(confirmQuit);
+            return;
+        }
+
+        if (Lifetime is DesktopApplicationLifetime desktop
+            && (desktop.ShutdownMode == ShutdownMode.OnExplicitShutdown
+                || DetachedWindows is { ActiveCount: > 0 }))
+        {
+            e.Cancel = true;
+            _ = RequestExplicitQuit(0);
+        }
+    }
+
+    private IAwDialogService? ResolveClosePromptDialogs() =>
+        DialogServiceOverride
+        ?? (IAwDialogService?)Runtime?.Dialogs
+        ?? (_trackedMainWindow?.Content as OctopusAwShell)?.Dialogs
+        ?? (_useLiveHost && AwAppHost.IsInitialized
+            ? AwAppHost.TryGetExisting<IAwDialogService>() ?? AwAppHost.TryGetExisting<AwDialogCoordinator>()
+            : null);
+
+    internal AgentTakeoverService? TakeoversOverride { get; set; }
+
+    private Func<Task<bool>>? ResolveConfirmQuitAsync()
+    {
+        var confirm = ConfirmQuitOverride
+            ?? (Runtime?.CloseConfirmation is { } confirmation ? () => confirmation.ConfirmQuitAsync() : (Func<Task<bool>>?)null);
+        var takeovers = TakeoversOverride ?? (_useLiveHost ? AwAppHost.TryGetExisting<AgentTakeoverService>() : null);
+        if (takeovers is not { HasTakeovers: true }) return confirm;
+        return async () =>
+        {
+            if (confirm is not null && !await confirm()) return false;
+            if (ResolveClosePromptDialogs() is not { } dialogs) return false;
+            var result = await ConfirmTakeoverQuitAsync(takeovers, dialogs, IsTrayAttached);
+            if (result == "tray") RunOnUiThread(HideMainWindowToTray);
+            return result == "quit";
+        };
+    }
+
+    internal static async Task<string?> ConfirmTakeoverQuitAsync(AgentTakeoverService takeovers, IAwDialogService dialogs, bool tray)
+    {
+        var choices = new List<AwChoiceOption>();
+        if (tray) choices.Add(new AwChoiceOption("tray", AppLangResources.Get(AppLangResourceKind.TakeoverStay), IsPrimary: true));
+        choices.Add(new AwChoiceOption("restore", AppLangResources.Get(AppLangResourceKind.TakeoverRestoreQuit)));
+        choices.Add(new AwChoiceOption("quit", AppLangResources.Get(AppLangResourceKind.TakeoverQuit), IsDanger: true));
+        var agents = string.Join(", ", takeovers.Bindings.Select(b => b.AgentId));
+        var answer = await dialogs.AskChoiceAsync(AppLangResources.Get(AppLangResourceKind.TakeoverQuitTitle),
+            AppLangResources.Format(AppLangResourceKind.TakeoverQuitMessage, agents), choices);
+        if (answer != "restore") return answer;
+        var result = await takeovers.RestoreAllAsync();
+        if (result == TakeoverResult.Restored) return "quit";
+        await dialogs.ConfirmAsync(AppLangResources.Get(AppLangResourceKind.TakeoverHeading),
+            AppLangResources.Get(result switch
+            {
+                TakeoverResult.EndpointConflict => AppLangResourceKind.TakeoverEndpointConflict,
+                TakeoverResult.RestoredWithConflicts => AppLangResourceKind.TakeoverDrift,
+                _ => AppLangResourceKind.TakeoverUnavailable,
+            }),
+            AppLangResources.Get(AppLangResourceKind.TakeoverHeading));
+        return null;
+    }
+
+    private void EnsureTrackedMainWindowVisible()
+    {
+        if (_trackedMainWindow is { IsClosed: false } window
+            && (!window.IsVisible || window.WindowState == WindowState.Minimized))
+        {
+            RestoreMainWindowForeground();
+        }
+    }
+
+    private void ResetRelaunchAfterInstall()
+    {
+        if (_useLiveHost && AwAppHost.IsInitialized && AwAppHost.TryGetExisting<IUpdateService>() is { } updater)
+        {
+            updater.RelaunchAfterInstall = false;
+        }
+    }
+
+    private void CompleteExplicitQuitOrCloseMainWindow()
+    {
+        if (!RequestExplicitQuit(0) && _trackedMainWindow is { IsClosed: false } window)
+        {
+            window.Close();
+        }
+    }
+
+    private async Task HandleClosePromptAsync(IAwDialogService dialogs)
+    {
+        var cts = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _closePromptCts, cts);
+        if (previous is not null)
+        {
+            previous.Cancel();
+            previous.Dispose();
+        }
+
+        AwCloseWindowActionResult choice;
+        try
+        {
+            choice = await dialogs.AskCloseWindowActionAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Volatile.Write(ref _closePromptInFlight, 0);
+            return;
+        }
+        catch (Exception ex) when (AwCrashLog.ShouldRecover(ex))
+        {
+            Volatile.Write(ref _closePromptInFlight, 0);
+            _ = AwCrashLog.WriteUnobserved(ex, source: "OctopusAwApplication.ClosePrompt");
+            return;
+        }
+        finally
+        {
+            if (Interlocked.CompareExchange(ref _closePromptCts, null, cts) == cts)
+            {
+                cts.Dispose();
+            }
+        }
+
+        RunOnUiThread(() =>
+        {
+            if (!ApplyClosePromptChoice(choice))
+            {
+                Volatile.Write(ref _closePromptInFlight, 0);
+            }
+        });
+    }
+
+    private bool ApplyClosePromptChoice(AwCloseWindowActionResult choice)
+    {
+        if (_explicitQuitRequested
+            || Volatile.Read(ref _shutdownRequested) != 0
+            || PlatformServices?.Dispatcher.IsShutDown == true)
+        {
+            return false;
+        }
+
+        if (choice.Decision == AwCloseWindowDecision.Cancel)
+        {
+            return false;
+        }
+
+        if (choice.RememberChoice)
+        {
+            var action = choice.Decision == AwCloseWindowDecision.MinimizeToTray
+                ? TrayCloseActions.MinimizeToTray
+                : TrayCloseActions.Quit;
+            EffectiveSettings.Update(s =>
+            {
+                s.Tray.CloseAction = action;
+                s.Tray.CloseToTray = action == TrayCloseActions.MinimizeToTray;
+            });
+        }
+
+        if (choice.Decision == AwCloseWindowDecision.MinimizeToTray)
+        {
             HideMainWindowToTray();
+            return false;
+        }
+
+        if (ResolveConfirmQuitAsync() is { } confirmQuit)
+        {
+            EnsureTrackedMainWindowVisible();
+            _ = HandleQuitConfirmationAsync(confirmQuit);
+            return true;
+        }
+
+        CompleteExplicitQuitOrCloseMainWindow();
+        return false;
+    }
+
+    private async Task HandleQuitConfirmationAsync(Func<Task<bool>> confirmQuit)
+    {
+        bool confirmed;
+        try
+        {
+            confirmed = await confirmQuit().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Volatile.Write(ref _closePromptInFlight, 0);
+            ResetRelaunchAfterInstall();
+            return;
+        }
+        catch (Exception ex) when (AwCrashLog.ShouldRecover(ex))
+        {
+            Volatile.Write(ref _closePromptInFlight, 0);
+            ResetRelaunchAfterInstall();
+            _ = AwCrashLog.WriteUnobserved(ex, source: "OctopusAwApplication.ConfirmQuit");
+            return;
+        }
+
+        RunOnUiThread(() =>
+        {
+            Volatile.Write(ref _closePromptInFlight, 0);
+            if (_explicitQuitRequested
+                || Volatile.Read(ref _shutdownRequested) != 0
+                || PlatformServices?.Dispatcher.IsShutDown == true)
+            {
+                return;
+            }
+
+            if (!confirmed)
+            {
+                ResetRelaunchAfterInstall();
+                return;
+            }
+
+            CompleteExplicitQuitOrCloseMainWindow();
+        });
+    }
+
+    private void RequestQuitFromTray()
+    {
+        if (_explicitQuitRequested
+            || Volatile.Read(ref _shutdownRequested) != 0
+            || PlatformServices?.Dispatcher.IsShutDown == true)
+        {
+            return;
+        }
+
+        if (ResolveConfirmQuitAsync() is not { } confirmQuit)
+        {
+            _ = RequestExplicitQuit(0);
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _closePromptInFlight, 1, 0) != 0)
+        {
+            RestoreMainWindowForeground();
+            return;
+        }
+
+        RestoreMainWindowForeground();
+        _ = HandleQuitConfirmationAsync(confirmQuit);
+    }
+
+    private void RunOnUiThread(Action action)
+    {
+        if (PlatformServices?.Dispatcher is { IsAttached: true, IsShutDown: false } dispatcher
+            && !dispatcher.CheckAccess())
+        {
+            dispatcher.Post(action);
+        }
+        else if (PlatformServices?.Dispatcher is not { IsShutDown: true })
+        {
+            action();
+        }
+        else
+        {
+            Volatile.Write(ref _closePromptInFlight, 0);
         }
     }
 
@@ -1044,6 +1438,7 @@ public sealed class OctopusAwApplication : Application
         {
             window.Hide();
             _agentUpdates?.SetWindowVisible(false);
+            Runtime?.SetWindowHostVisible(false);
             MemoryTrimService?.NotifyWindowHidden();
         }
     }
@@ -1059,6 +1454,7 @@ public sealed class OctopusAwApplication : Application
             var window = EnsureMainWindow(desktop, themeService, chromeController, detachedWindows);
             window.Show();
             chromeController.RestoreForeground();
+            OnMainWindowVisibilityChanged(window);
             MemoryTrimService?.NotifyWindowShown();
             return;
         }
@@ -1066,10 +1462,14 @@ public sealed class OctopusAwApplication : Application
         if (_trackedMainWindow is { IsClosed: false } existing && !existing.IsVisible)
         {
             existing.Show();
-            OnMainWindowVisibilityChanged(existing);
         }
 
         ChromeController?.RestoreForeground();
+        if (_trackedMainWindow is { IsClosed: false } restoredWindow)
+        {
+            OnMainWindowVisibilityChanged(restoredWindow);
+        }
+
         MemoryTrimService?.NotifyWindowShown();
     }
 
@@ -1101,7 +1501,7 @@ public sealed class OctopusAwApplication : Application
         }
         catch (Exception ex) when (AwCrashLog.ShouldRecover(ex))
         {
-            _ = AwCrashLog.WriteUnobserved(ex);
+            _ = AwCrashLog.WriteUnobserved(ex, source: "OctopusAwApplication.CheckForUpdates");
         }
     }
 
@@ -1133,33 +1533,6 @@ public sealed class OctopusAwApplication : Application
         }
 
         return true;
-    }
-
-    private void RequestExplicitQuit(DesktopApplicationLifetime desktop)
-    {
-        _ = desktop;
-        _ = RequestExplicitQuit(0);
-    }
-
-    private static Bitmap? LoadTrayIconBitmap()
-    {
-        try
-        {
-            using var stream = typeof(OctopusAwApplication).Assembly.GetManifestResourceStream(TrayIconResourceName);
-            if (stream is null)
-            {
-                return null;
-            }
-
-            using var buffer = new MemoryStream(stream.CanSeek ? (int)stream.Length : 4096);
-            stream.CopyTo(buffer);
-            var bytes = buffer.ToArray();
-            return bytes.Length > 0 ? PngCodec.Decode(bytes) : null;
-        }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or NotSupportedException or InvalidOperationException)
-        {
-            return null;
-        }
     }
 
     private sealed class VolatileSettingsStore : ISettingsStore

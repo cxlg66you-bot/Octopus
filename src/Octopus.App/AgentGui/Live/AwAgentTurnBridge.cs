@@ -1,11 +1,11 @@
 using System.Collections.Concurrent;
-using System.Collections.ObjectModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Octopus.Acp.Client;
+using Octopus.Acp.Process;
 using Octopus.Acp.Protocol;
 using Octopus.Agents.Sessions;
 using Octopus.App.Activity;
@@ -146,7 +146,7 @@ public sealed class AwAgentTurnBridge : IDisposable
     {
         public required AwApprovalCardState Card { get; init; }
 
-        public required Action<string> CancelAction { get; init; }
+        public required Action<string, bool> CancelAction { get; init; }
     }
 
     public const int MaxToolOutputChars = 64 * 1024;
@@ -156,9 +156,9 @@ public sealed class AwAgentTurnBridge : IDisposable
     public const int MaxThinkingChars = 64 * 1024;
     public const int MaxRetainedCompletedStreams = 2;
     public const int MaxEditedContextChars = 24_000;
-    public const int MaxSubagentTraceLines = 200;
     private const int MaxWarmDeltaPushChars = 4_096;
     private static readonly TimeSpan ThinkingFlushInterval = TimeSpan.FromMilliseconds(120);
+    private static readonly TimeSpan HiddenDrainInterval = TimeSpan.FromMilliseconds(200);
 
     private sealed class ImpactedFileDetail
     {
@@ -179,6 +179,7 @@ public sealed class AwAgentTurnBridge : IDisposable
     private readonly TimeProvider _timeProvider;
     private readonly object _queueGate = new();
     private readonly object _replayGate = new();
+    private readonly object _headlessUiGate = new();
     private readonly List<AcpRuntimeEvent> _replayBuffer = [];
     private readonly Dictionary<(string StepId, string Path), (int Added, int Removed)> _impactedDiffStats = new();
     private readonly Dictionary<string, ImpactedFileDetail> _impactedFileDetails = new(StringComparer.Ordinal);
@@ -188,18 +189,25 @@ public sealed class AwAgentTurnBridge : IDisposable
     private readonly Queue<(AwTimelineMessageItem Item, AwMarkdownSegment Segment, MarkdownStream Stream)> _completedStreams = new();
     private readonly Dictionary<string, long> _toolStartTimestamps = new(StringComparer.Ordinal);
     private readonly Dictionary<string, StringBuilder> _activeToolOutputBuffers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, AwToolCallStep> _pendingHiddenToolOutputs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (AwToolCallStep Step, AcpToolDiff Diff)> _pendingHiddenToolDiffs = new(StringComparer.Ordinal);
     private readonly HashSet<string> _spilledToolOutputIds = new(StringComparer.Ordinal);
     private readonly AwToolOutputSpillStore _outputSpillStore = new();
     private readonly HashSet<string> _autonomousTurnTaskIds = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _trackedSubagentToolIds = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, string> _subagentChildSessions = new(StringComparer.Ordinal);
+    private readonly AwSubagentTracker _subagents;
+    private readonly AwBackgroundShellTracker _backgroundShells;
     private readonly ConcurrentDictionary<string, PendingApprovalEntry> _pendingApprovals = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Action> _pendingUrlServerCompletions = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _autoPreviewedPlanToolCallIds = new(StringComparer.Ordinal);
+    private string? _lastAutoPreviewedPlanMarkdown;
 
     private List<QueuedUiEvent> _eventQueue = [with(capacity: 16)];
     private List<QueuedUiEvent> _drainBuffer = [with(capacity: 16)];
     private readonly Stack<StringBuilder> _coalescePool = new(4);
     private bool _flushPosted;
+    private bool _hiddenDrainScheduled;
+    private ITimer? _hiddenDrainTimer;
+    private bool _impactedStatsDirtyWhileHidden;
 
     private long _sessionGeneration;
     private long _replayGeneration;
@@ -231,27 +239,47 @@ public sealed class AwAgentTurnBridge : IDisposable
     private bool _hasUnflushedThinking;
     private string? _turnErrorMessage;
     private bool _turnProducedVisibleOutput;
+    private bool _currentTurnIsSlashCommand;
+    private bool _showingRetryStatusText;
+    private DateTimeOffset? _turnStartedAtUtc;
     private AwTimelineMessageItem? _replayUserItem;
     private string? _replayUserMessageId;
     private AwTimelineMessageItem? _replayAssistantItem;
     private string? _latestSessionCursorId;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public AwAgentTurnBridge(
         AwAgentGuiTabState state,
         AwUiDispatcher? dispatcher = null,
         MarkdownServices? markdownServices = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        Func<int, bool>? isProcessAlive = null)
     {
         _state = state ?? throw new ArgumentNullException(nameof(state));
         _dispatcher = dispatcher;
         _markdownServices = markdownServices ?? AwMarkdownServicesFactory.Shared;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _subagents = new AwSubagentTracker(new AwUiSubagentTrackerOwner(_state, _dispatcher), _timeProvider);
+        _backgroundShells = new AwBackgroundShellTracker(
+            _state.ActivityTray,
+            _timeProvider,
+            dispatchUi: _dispatcher is null ? null : PostOnUi,
+            isProcessAlive: isProcessAlive,
+            isTurnActive: () => IsTurnActive);
         _state.HostVisibilityChanged += OnHostVisibilityChanged;
     }
 
     /// <summary>Maximum time an interactive approval card waits before timing out and cancelling cleanly.</summary>
     public TimeSpan ApprovalTimeout { get; set; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>Optional lookup for persisted pinned-model state when the live ACP session replaces its model list.</summary>
+    public Func<string, string, bool>? IsModelPinned { get; set; }
+
+    /// <summary>Optional predicate returning true while a user-requested model selection is pending on the transport.</summary>
+    public Func<bool>? HasPendingModelSelection { get; set; }
+
+    /// <summary>Optional predicate returning true when the active session runs on a managed provider or tunnel backend.</summary>
+    public Func<bool>? IsManagedProviderBackend { get; set; }
 
     /// <summary>Optional predicate marking first-party tool calls auto-approved without prompting the user.</summary>
     public Func<AcpToolCallUpdate, bool>? AutoApproveToolCall { get; set; }
@@ -259,6 +287,22 @@ public sealed class AwAgentTurnBridge : IDisposable
     public Func<AcpToolCallUpdate, CancellationToken, Task<AwPluginToolVerdict>>? EvaluateToolMiddlewareBeforeAsync { get; set; }
 
     public Action<string, string?, bool, double?, string?>? OnToolMiddlewareAfter { get; set; }
+
+    /// <summary>Optional UI-thread callback invoked when a prompt turn starts (receives active model id).</summary>
+    public Action<string?>? OnTurnStarted { get; set; }
+
+    /// <summary>Optional UI-thread callback invoked when a prompt turn finishes (stopReason, cancelled, durationSeconds, totalTokens, error).</summary>
+    public Action<string?, bool, double, long, string?>? OnTurnFinished { get; set; }
+
+    /// <summary>Optional UI-thread callback invoked when a tool call is observed or changes status (toolName, toolKind, status).</summary>
+    public Action<string, string?, string?>? OnToolCalled { get; set; }
+
+    internal Action? OnPlanCleared { get; set; }
+
+    /// <summary>Receives the speed, token and context figures of this session; null when nothing shows them.</summary>
+    internal AwSessionTelemetryReporter? Telemetry { get; set; }
+
+    internal Action? OnContextCompacted { get; set; }
 
     /// <summary>Optional callback invoked when the user requests plan revisions with feedback text.</summary>
     public Action<string>? OnPlanRevisionFeedback { get; set; }
@@ -268,6 +312,40 @@ public sealed class AwAgentTurnBridge : IDisposable
 
     /// <summary>Optional UI-thread callback invoked when an active turn is cancelled by the user.</summary>
     public Action? OnTurnCancelledActivity { get; set; }
+
+    /// <summary>Optional UI-thread callback invoked when the transport closes cleanly without completing a turn.</summary>
+    public Action? OnSessionClosedActivity { get; set; }
+
+    /// <summary>Invoked before background work is marked stopped because the agent process that ran it is gone.</summary>
+    public Action? OnBackgroundWorkLost { get; set; }
+
+    /// <summary>
+    /// Raised on the UI thread after a batch of streaming runtime events is applied, even when the host desktop tab
+    /// is hidden/backgrounded, so attached remote mirrors stay live in real time.
+    /// </summary>
+    internal event Action? RemoteMirrorChanged;
+
+    internal string GetLiveMarkdownTextOnUi(AwTimelineMessageItem item) =>
+        ReferenceEquals(item, _activeAssistantItem) && _activeMarkdownBuffer is { Length: > 0 } buffer
+            ? buffer.ToString()
+            : item.MarkdownText;
+
+    internal string GetLiveSegmentMarkdownOnUi(AwTimelineMessageItem item, AwMarkdownSegment segment) =>
+        ReferenceEquals(item, _activeAssistantItem)
+        && ReferenceEquals(segment, item.ActiveMarkdownSegment)
+        && ActiveSegmentBacklog() is { } backlog
+            ? backlog
+            : segment.Text;
+
+    internal string GetLiveThinkingTextOnUi(AwTimelineMessageItem item) =>
+        ReferenceEquals(item, _activeAssistantItem) && _activeThinkingBuffer is { Length: > 0 } buffer
+            ? buffer.ToString()
+            : item.ThinkingText;
+
+    internal string GetLiveToolOutputOnUi(AwToolCallStep step) =>
+        _activeToolOutputBuffers.TryGetValue(step.Id, out var outBuf) && outBuf.Length > step.TerminalOutput.Length
+            ? outBuf.ToString()
+            : step.TerminalOutput;
 
     /// <summary>Latest ACP session cursor id observed on live or replayed events (for native rewind/fork).</summary>
     public string? LatestSessionCursorId
@@ -297,6 +375,8 @@ public sealed class AwAgentTurnBridge : IDisposable
     /// <summary>Currently unresolved approval cards awaiting user decision, timeout, or cancellation.</summary>
     public IReadOnlyList<AwApprovalCardState> PendingApprovals =>
         _pendingApprovals.Values.Select(static e => e.Card).ToList();
+
+    internal bool HasPendingApprovals => !_pendingApprovals.IsEmpty;
 
     /// <summary>True while live ACP session state is being synchronized into <see cref="AwComposerState"/>.</summary>
     public bool IsSyncingComposer => _syncingComposer;
@@ -337,6 +417,21 @@ public sealed class AwAgentTurnBridge : IDisposable
     /// <summary>Attaches catalog metadata so ACP permission/mode folding matches the agent definition.</summary>
     public void SetAgentDefinition(AgentDefinition? definition) => _agentDefinition = definition;
 
+    /// <summary>
+    /// Optional provider of all candidate user/team/legacy MCP servers eligible for this session before per-session
+    /// allowlist filtering, so disabled servers remain visible in the session MCP popover (#529).
+    /// </summary>
+    public Func<IReadOnlyList<AcpMcpServerConfig>>? CandidateMcpServersProvider { get; set; }
+
+    /// <summary>The subagents of this session.</summary>
+    internal AwSubagentTracker Subagents => _subagents;
+
+    /// <summary>Tracks background shells and converges them across stop calls, output tails, PID checks, and turn end.</summary>
+    internal AwBackgroundShellTracker BackgroundShells => _backgroundShells;
+
+    /// <summary>Settles a subagent the user stopped from the activity tray or the inspector.</summary>
+    public void StopSubagent(string subagentId) => RunOnUiSync(() => _subagents.Stop(subagentId));
+
     /// <summary>Starts a new transport session generation and resets per-session tracking state.</summary>
     public long BeginSession(int protocolVersion, bool markReady = true)
     {
@@ -359,9 +454,10 @@ public sealed class AwAgentTurnBridge : IDisposable
             _uiActiveTurnEpoch = 0;
             _v2AutonomousTurnActive = false;
             _hasSettledTurn = false;
+            Telemetry?.StopTurn();
             _autonomousTurnTaskIds.Clear();
-            _trackedSubagentToolIds.Clear();
-            _subagentChildSessions.Clear();
+            StopBackgroundWorkOnUi();
+            _subagents.Reset();
             _spilledToolOutputIds.Clear();
             _activeAssistantItem = null;
             _activeMarkdownBuffer = null;
@@ -380,6 +476,9 @@ public sealed class AwAgentTurnBridge : IDisposable
             {
                 _impactedDiffStats.Clear();
                 _impactedFileDetails.Clear();
+                _pendingHiddenToolDiffs.Clear();
+                _pendingHiddenToolOutputs.Clear();
+                _impactedStatsDirtyWhileHidden = false;
                 RefreshImpactedStatsOnUi();
             }
 
@@ -467,8 +566,16 @@ public sealed class AwAgentTurnBridge : IDisposable
             _replayAssistantItem = null;
             _latestSessionCursorId = null;
             _state.Messages.Clear();
+            _state.ActivityTray.WorkflowTasks.Clear();
+            _state.ActivityTray.NotifyDerivedChanged();
             _impactedDiffStats.Clear();
             _impactedFileDetails.Clear();
+            _pendingHiddenToolDiffs.Clear();
+            _pendingHiddenToolOutputs.Clear();
+            _autoPreviewedPlanToolCallIds.Clear();
+            _lastAutoPreviewedPlanMarkdown = null;
+            _state.ClosePlanPreview();
+            _impactedStatsDirtyWhileHidden = false;
             RefreshImpactedStatsOnUi();
             HydrationSource = AwTimelineHydrationSource.None;
         });
@@ -506,13 +613,15 @@ public sealed class AwAgentTurnBridge : IDisposable
             {
                 case "user":
                 {
+                    var entryTs = entry.Timestamp ?? document.SavedAt;
                     var userItem = new AwTimelineMessageItem
                     {
                         Id = NextId("msg-user"),
                         Kind = AwTimelineItemKind.User,
                         AuthorName = "You",
                         Text = entry.Text ?? string.Empty,
-                        TimestampText = formattedSavedAt,
+                        TimestampUtc = entryTs,
+                        TimestampText = FormatTimestamp(entryTs),
                     };
 
                     if (entry.Attachments is { Count: > 0 })
@@ -542,6 +651,7 @@ public sealed class AwAgentTurnBridge : IDisposable
                         ? entry.AgentName
                         : (!string.IsNullOrWhiteSpace(entry.AgentId) ? entry.AgentId : agentNameFallback);
 
+                    var entryTs = entry.Timestamp ?? document.SavedAt;
                     var assistantItem = new AwTimelineMessageItem
                     {
                         Id = NextId("msg-assistant"),
@@ -550,7 +660,8 @@ public sealed class AwAgentTurnBridge : IDisposable
                         AuthorName = authorName,
                         ThinkingText = entry.Thought ?? string.Empty,
                         MarkdownText = entry.Text ?? string.Empty,
-                        TimestampText = formattedSavedAt,
+                        TimestampUtc = entryTs,
+                        TimestampText = FormatTimestamp(entryTs),
                         IsStreaming = false,
                     };
 
@@ -692,6 +803,9 @@ public sealed class AwAgentTurnBridge : IDisposable
                     _state.Messages.Clear();
                     _impactedDiffStats.Clear();
                     _impactedFileDetails.Clear();
+                    _pendingHiddenToolDiffs.Clear();
+                    _pendingHiddenToolOutputs.Clear();
+                    _impactedStatsDirtyWhileHidden = false;
                 }
 
                 foreach (var msg in built)
@@ -796,7 +910,8 @@ public sealed class AwAgentTurnBridge : IDisposable
                 Kind = AwTimelineItemKind.Assistant,
                 AgentId = agentId,
                 AuthorName = agentName,
-                TimestampText = FormatTimestamp(timestamp),
+                TimestampUtc = timestamp,
+                TimestampText = FormatOptionalTimestamp(timestamp),
                 IsStreaming = false,
             };
             currentAssistant.EnableSegments(startPreparing: false);
@@ -820,7 +935,8 @@ public sealed class AwAgentTurnBridge : IDisposable
                             Kind = AwTimelineItemKind.User,
                             AuthorName = "You",
                             Text = turn.Text,
-                            TimestampText = FormatTimestamp(turn.Timestamp),
+                            TimestampUtc = turn.Timestamp,
+                            TimestampText = FormatOptionalTimestamp(turn.Timestamp),
                         });
                     }
 
@@ -917,6 +1033,9 @@ public sealed class AwAgentTurnBridge : IDisposable
                     _state.Messages.Clear();
                     _impactedDiffStats.Clear();
                     _impactedFileDetails.Clear();
+                    _pendingHiddenToolDiffs.Clear();
+                    _pendingHiddenToolOutputs.Clear();
+                    _impactedStatsDirtyWhileHidden = false;
                 }
 
                 foreach (var msg in built)
@@ -964,6 +1083,11 @@ public sealed class AwAgentTurnBridge : IDisposable
 
         RunOnUiSync(() =>
         {
+            _subagents.ReadsAntigravityTranscripts =
+                string.Equals(_agentDefinition?.Acp?.Dialect, "antigravity", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(_state.AgentId, "agy", StringComparison.OrdinalIgnoreCase);
+            _subagents.Attach(start.SessionId);
+
             if (!string.IsNullOrWhiteSpace(sourceLabel))
             {
                 _state.SourceLabel = sourceLabel;
@@ -987,6 +1111,7 @@ public sealed class AwAgentTurnBridge : IDisposable
             }
 
             _state.SessionMcpServers.Clear();
+            var attachedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (start.McpAttachments.Count > 0)
             {
                 foreach (var mcp in start.McpAttachments)
@@ -1000,11 +1125,16 @@ public sealed class AwAgentTurnBridge : IDisposable
                     var transport = !string.IsNullOrWhiteSpace(mcp.EffectiveTransport)
                         ? mcp.EffectiveTransport
                         : mcp.RequestedTransport;
+                    var isBuiltIn = IsBuiltInSessionMcp(mcp.Name);
+                    attachedNames.Add(mcp.Name);
                     _state.SessionMcpServers.Add(new AwSessionMcpItem(
                         Name: mcp.Name,
                         Transport: transport,
                         State: stateText,
-                        Reason: mcp.Reason));
+                        Reason: mcp.Reason,
+                        IsEnabled: true,
+                        IsToggleable: !isBuiltIn,
+                        IsBuiltIn: isBuiltIn));
                 }
 
                 _state.McpServerCount = start.McpAttachments.Count(static m => m.State == AcpMcpAttachmentState.Loaded);
@@ -1015,6 +1145,34 @@ public sealed class AwAgentTurnBridge : IDisposable
                 _state.McpServerCount = 0;
                 _state.HasMcpIssues = false;
             }
+
+            // Keep candidate MCP servers that are disabled for this session visible so users can re-enable them (#529).
+            if (CandidateMcpServersProvider is { } candidateProvider)
+            {
+                var disabledReason = AppLangResources.CurrentLanguage.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
+                    ? "已在当前会话禁用"
+                    : "Disabled in this session";
+                foreach (var candidate in candidateProvider())
+                {
+                    if (string.IsNullOrWhiteSpace(candidate.Name)
+                        || IsBuiltInSessionMcp(candidate.Name)
+                        || !attachedNames.Add(candidate.Name))
+                    {
+                        continue;
+                    }
+
+                    _state.SessionMcpServers.Add(new AwSessionMcpItem(
+                        Name: candidate.Name,
+                        Transport: string.IsNullOrWhiteSpace(candidate.Transport) ? "stdio" : candidate.Transport,
+                        State: "disabled",
+                        Reason: disabledReason,
+                        IsEnabled: false,
+                        IsToggleable: true,
+                        IsBuiltIn: false));
+                }
+            }
+
+            _state.HasPendingSessionMcpChanges = false;
 
             _state.ErrorBanner = null;
             _state.IsAuthRequired = false;
@@ -1189,7 +1347,10 @@ public sealed class AwAgentTurnBridge : IDisposable
     /// Opens a new user turn on the UI timeline, appends the visible user message and a fresh streaming
     /// assistant message backed by a live <see cref="MarkdownStream"/>, and returns the new turn epoch.
     /// </summary>
-    public long BeginUserTurn(string visibleUserText, IReadOnlyList<AwAttachmentChip>? attachments = null)
+    public long BeginUserTurn(
+        string visibleUserText,
+        IReadOnlyList<AwAttachmentChip>? attachments = null,
+        IReadOnlyList<AwQuoteChip>? quotes = null)
     {
         var epoch = Interlocked.Increment(ref _turnEpochCounter);
         Volatile.Write(ref _currentTurnEpoch, epoch);
@@ -1199,14 +1360,17 @@ public sealed class AwAgentTurnBridge : IDisposable
             // Settle any autonomous lingering turn before opening the explicit user turn.
             _v2AutonomousTurnActive = false;
             CloseLingeringAssistantOnUi();
+            _subagents.PruneFinished();
 
-            var timestamp = FormatTimestamp();
+            var nowUtc = _timeProvider.GetUtcNow();
+            var timestamp = FormatTimestamp(nowUtc);
             var userMsg = new AwTimelineMessageItem
             {
                 Id = NextId("msg-user"),
                 Kind = AwTimelineItemKind.User,
                 AuthorName = "You",
                 Text = visibleUserText,
+                TimestampUtc = nowUtc,
                 TimestampText = timestamp,
                 BeforeTurnCursorId = _latestSessionCursorId,
             };
@@ -1216,6 +1380,14 @@ public sealed class AwAgentTurnBridge : IDisposable
                 foreach (var chip in attachments)
                 {
                     userMsg.Attachments.Add(chip with { CanRemove = false });
+                }
+            }
+
+            if (quotes is { Count: > 0 })
+            {
+                foreach (var quote in quotes)
+                {
+                    userMsg.SentQuotes.Add(quote);
                 }
             }
 
@@ -1232,11 +1404,12 @@ public sealed class AwAgentTurnBridge : IDisposable
                 Kind = AwTimelineItemKind.Assistant,
                 AgentId = _state.AgentId,
                 AuthorName = _state.AgentName,
+                TimestampUtc = nowUtc,
                 TimestampText = timestamp,
                 MarkdownStream = stream,
                 IsStreaming = true,
                 TimeProvider = _timeProvider,
-                TurnStartedAtUtc = _timeProvider.GetUtcNow(),
+                TurnStartedAtUtc = nowUtc,
             };
             assistantMsg.EnableSegments(startPreparing: true);
 
@@ -1253,6 +1426,9 @@ public sealed class AwAgentTurnBridge : IDisposable
             _hasUnflushedThinking = false;
             _turnErrorMessage = null;
             _turnProducedVisibleOutput = false;
+            _currentTurnIsSlashCommand = IsAgentSlashCommandPrompt(visibleUserText);
+            _showingRetryStatusText = false;
+            _turnStartedAtUtc = _timeProvider.GetUtcNow();
             _uiActiveTurnEpoch = epoch;
             _state.SessionTurnCount++;
             _state.ErrorBanner = null;
@@ -1261,18 +1437,36 @@ public sealed class AwAgentTurnBridge : IDisposable
             _state.Composer.IsTurnActive = true;
             _state.Composer.PromptSuggestion = null;
             _state.StatusText = AppLangResources.Get(AppLangResourceKind.AgentGuiStatusThinking);
+            Telemetry?.StartTurn();
             OnActivityChanged?.Invoke(ItemActivity.Working);
+            OnTurnStarted?.Invoke(_state.Composer.SelectedModelId);
         });
 
         return epoch;
     }
 
+    /// <summary>
+    /// True when a newer user turn has begun. Busy state and the active assistant item then belong to that turn,
+    /// so a late result of the old one must not settle them.
+    /// </summary>
+    private bool IsSupersededTurn(long epoch) => epoch > 0 && Volatile.Read(ref _turnEpochCounter) != epoch;
+
     /// <summary>Drains remaining events for <paramref name="epoch"/> and settles the turn into idle state.</summary>
     public void EndUserTurn(long epoch, AcpPromptResult? result = null)
     {
+        if (IsSupersededTurn(epoch))
+        {
+            return;
+        }
+
         // Flush any events queued before EndUserTurn while the turn epoch is still open on UI.
         RunOnUiSync(() =>
         {
+            if (IsSupersededTurn(epoch))
+            {
+                return;
+            }
+
             DrainEventQueueOnUi();
 
             if (_uiActiveTurnEpoch == epoch)
@@ -1289,20 +1483,30 @@ public sealed class AwAgentTurnBridge : IDisposable
             var activeAssistant = _activeAssistantItem;
             CompleteActiveAssistantOnUi(removeIfEmpty: false);
             _state.ActivityTray.SettleInProgressWorkflowTasks();
+            _subagents.OnTurnEnded();
+            _backgroundShells.ConvergeBackgroundShellsOnTurnEnd();
 
             if (result?.Usage is { } usage)
             {
                 ApplyTokenUsageOnUi(usage);
             }
 
+            if (Telemetry?.CompleteTurn(result?.Usage) is { } telemetrySnapshot)
+            {
+                ApplyTelemetrySnapshotOnUi(telemetrySnapshot);
+            }
             _state.IsBusy = false;
             _state.Composer.IsTurnActive = false;
 
             var stopReason = result?.StopReason;
             var recordedError = _turnErrorMessage;
             var producedVisibleOutput = _turnProducedVisibleOutput;
+            var isSlashCommand = _currentTurnIsSlashCommand;
+            var turnDurationSeconds = ConsumeTurnDurationSecondsOnUi();
+            var turnTotalTokens = result?.Usage?.TotalTokens ?? _state.SessionTotalTokens;
             _turnErrorMessage = null;
             _turnProducedVisibleOutput = false;
+            _currentTurnIsSlashCommand = false;
 
             if (!string.IsNullOrWhiteSpace(recordedError)
                 || string.Equals(stopReason, "error", StringComparison.OrdinalIgnoreCase))
@@ -1318,11 +1522,14 @@ public sealed class AwAgentTurnBridge : IDisposable
 
                 _state.StatusText = FormatErrorStatusText(summary);
                 OnActivityChanged?.Invoke(ItemActivity.Error);
+                OnTurnFinished?.Invoke("error", false, turnDurationSeconds, turnTotalTokens, rawError);
                 return;
             }
 
             // Some ACP adapters (e.g. MiMo Code / OpenCode) emit session.error internally and still finish the turn
             // with stopReason="end_turn" and zero content/tokens. Surface an error status instead of silently settling as Ready.
+            // Agent-handled internal slash commands (e.g. Codex `/rename`, `/compact`, `/clear`) legitimately complete
+            // cleanly with zero assistant text/tokens and must not surface an empty-turn error (#527).
             var isKnownNonErrorStop = string.Equals(stopReason, "cancelled", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(stopReason, "max_tokens", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(stopReason, "max_turn_requests", StringComparison.OrdinalIgnoreCase)
@@ -1333,20 +1540,29 @@ public sealed class AwAgentTurnBridge : IDisposable
                 && (result?.Usage?.TotalTokens ?? 0) == 0
                 && IsAssistantItemEmpty(activeAssistant))
             {
-                var emptyError = AppLangResources.Get(AppLangResourceKind.AgentGuiEmptyTurnError);
-                _state.Messages.Remove(activeAssistant);
-                _state.Messages.Add(new AwTimelineMessageItem
+                if (isSlashCommand)
                 {
-                    Id = NextId("msg-error"),
-                    Kind = AwTimelineItemKind.Error,
-                    Text = emptyError,
-                    TimestampText = FormatTimestamp(),
-                });
-                _state.AppendDiagnosticLine(emptyError);
-                _state.ErrorBanner = emptyError;
-                _state.StatusText = FormatErrorStatusText(emptyError);
-                OnActivityChanged?.Invoke(ItemActivity.Error);
-                return;
+                    _state.Messages.Remove(activeAssistant);
+                    activeAssistant = null;
+                }
+                else
+                {
+                    var emptyError = AppLangResources.Get(AppLangResourceKind.AgentGuiEmptyTurnError);
+                    _state.Messages.Remove(activeAssistant);
+                    _state.Messages.Add(new AwTimelineMessageItem
+                    {
+                        Id = NextId("msg-error"),
+                        Kind = AwTimelineItemKind.Error,
+                        Text = emptyError,
+                        TimestampText = FormatTimestamp(),
+                    });
+                    _state.AppendDiagnosticLine(emptyError);
+                    _state.ErrorBanner = emptyError;
+                    _state.StatusText = FormatErrorStatusText(emptyError);
+                    OnActivityChanged?.Invoke(ItemActivity.Error);
+                    OnTurnFinished?.Invoke("error", false, turnDurationSeconds, turnTotalTokens, emptyError);
+                    return;
+                }
             }
 
             if (activeAssistant is not null
@@ -1358,13 +1574,35 @@ public sealed class AwAgentTurnBridge : IDisposable
             }
 
             _state.StatusText = AppLangResources.Get(AppLangResourceKind.AgentGuiStatusReady);
-            OnActivityChanged?.Invoke(ItemActivity.Done);
+            if (string.Equals(stopReason, "cancelled", StringComparison.OrdinalIgnoreCase))
+            {
+                if (OnTurnCancelledActivity is not null)
+                {
+                    OnTurnCancelledActivity.Invoke();
+                }
+                else
+                {
+                    OnActivityChanged?.Invoke(ItemActivity.Idle);
+                }
+
+                OnTurnFinished?.Invoke("cancelled", true, turnDurationSeconds, turnTotalTokens, null);
+            }
+            else
+            {
+                OnActivityChanged?.Invoke(ItemActivity.Idle);
+                OnTurnFinished?.Invoke(string.IsNullOrWhiteSpace(stopReason) ? "end_turn" : stopReason, false, turnDurationSeconds, turnTotalTokens, null);
+            }
         });
     }
 
     /// <summary>Marks <paramref name="epoch"/> cancelled so late events are dropped and settles the active turn.</summary>
     public void CancelUserTurn(long epoch, string? reason = null)
     {
+        if (IsSupersededTurn(epoch))
+        {
+            return;
+        }
+
         if (epoch > 0)
         {
             Volatile.Write(ref _cancelledTurnEpoch, epoch);
@@ -1386,13 +1624,22 @@ public sealed class AwAgentTurnBridge : IDisposable
 
         RunOnUiSync(() =>
         {
+            if (IsSupersededTurn(epoch))
+            {
+                return;
+            }
+
             _uiActiveTurnEpoch = 0;
             _v2AutonomousTurnActive = false;
             _hasSettledTurn = true;
+            Telemetry?.StopTurn();
             _turnErrorMessage = null;
             _turnProducedVisibleOutput = false;
             CompleteActiveAssistantOnUi(removeIfEmpty: false);
             _state.ActivityTray.SettleInProgressWorkflowTasks();
+            // A cancelled or failed turn sends no end event for the subagents it was still running.
+            _subagents.InterruptRunning();
+            _backgroundShells.ConvergeBackgroundShellsOnTurnEnd();
 
             var interruptedText = string.IsNullOrWhiteSpace(reason)
                 ? AppLangResources.Get(AppLangResourceKind.AgentGuiInterruptedTurnMessage)
@@ -1409,6 +1656,7 @@ public sealed class AwAgentTurnBridge : IDisposable
             _state.IsBusy = false;
             _state.Composer.IsTurnActive = false;
             _state.StatusText = AppLangResources.Get(AppLangResourceKind.AgentGuiStatusReady);
+            var cancelDuration = ConsumeTurnDurationSecondsOnUi();
             if (OnTurnCancelledActivity is not null)
             {
                 OnTurnCancelledActivity.Invoke();
@@ -1417,12 +1665,19 @@ public sealed class AwAgentTurnBridge : IDisposable
             {
                 OnActivityChanged?.Invoke(ItemActivity.Idle);
             }
+
+            OnTurnFinished?.Invoke("cancelled", true, cancelDuration, _state.SessionTotalTokens, null);
         });
     }
 
     /// <summary>Appends an error banner to the timeline and resets busy state when a turn fails.</summary>
     public void FailUserTurn(long epoch, string errorMessage)
     {
+        if (IsSupersededTurn(epoch))
+        {
+            return;
+        }
+
         if (epoch > 0 && Volatile.Read(ref _currentTurnEpoch) == epoch)
         {
             Volatile.Write(ref _currentTurnEpoch, 0);
@@ -1432,6 +1687,11 @@ public sealed class AwAgentTurnBridge : IDisposable
 
         RunOnUiSync(() =>
         {
+            if (IsSupersededTurn(epoch))
+            {
+                return;
+            }
+
             DrainEventQueueOnUi();
             if (_uiActiveTurnEpoch == epoch)
             {
@@ -1443,7 +1703,11 @@ public sealed class AwAgentTurnBridge : IDisposable
             _turnProducedVisibleOutput = false;
             CompleteActiveAssistantOnUi(removeIfEmpty: false);
             _state.ActivityTray.SettleInProgressWorkflowTasks();
+            // A cancelled or failed turn sends no end event for the subagents it was still running.
+            _subagents.InterruptRunning();
+            _backgroundShells.ConvergeBackgroundShellsOnTurnEnd();
 
+            Telemetry?.StopTurn();
             var summary = FormatErrorBannerSummary(errorMessage);
             _state.Messages.Add(new AwTimelineMessageItem
             {
@@ -1458,7 +1722,9 @@ public sealed class AwAgentTurnBridge : IDisposable
             _state.IsBusy = false;
             _state.Composer.IsTurnActive = false;
             _state.StatusText = FormatErrorStatusText(summary);
+            var failDuration = ConsumeTurnDurationSecondsOnUi();
             OnActivityChanged?.Invoke(ItemActivity.Error);
+            OnTurnFinished?.Invoke("error", false, failDuration, _state.SessionTotalTokens, errorMessage);
         });
     }
 
@@ -1538,7 +1804,14 @@ public sealed class AwAgentTurnBridge : IDisposable
     /// <summary>Flushes all queued events synchronously on the UI thread.</summary>
     public void FlushPendingEvents()
     {
-        RunOnUiSync(DrainEventQueueOnUi);
+        RunOnUiSync(() =>
+        {
+            DrainEventQueueOnUi();
+            if (_state.IsHostVisible || _dispatcher is null)
+            {
+                FlushDeferredHiddenUiUpdatesOnUi();
+            }
+        });
     }
 
     /// <summary>Dismisses a single background async activity row from <see cref="AwActivityTrayState"/>.</summary>
@@ -1548,6 +1821,17 @@ public sealed class AwAgentTurnBridge : IDisposable
         RunOnUiSync(() => removed = _state.ActivityTray.DismissBackgroundActivity(id));
         return removed;
     }
+
+    /// <summary>Dismisses a single background shell row from <see cref="AwActivityTrayState"/>.</summary>
+    public bool DismissBackgroundShell(string id)
+    {
+        var removed = false;
+        RunOnUiSync(() => removed = _backgroundShells.Dismiss(id));
+        return removed;
+    }
+
+    /// <summary>Converges running background shells against output-file markers, tracked PIDs, and turn-end state.</summary>
+    public void ConvergeBackgroundShellsOnTurnEnd() => RunOnUiSync(_backgroundShells.ConvergeBackgroundShellsOnTurnEnd);
 
     /// <summary>Clears all background async activities from <see cref="AwActivityTrayState"/>.</summary>
     public void ClearBackgroundActivities()
@@ -1564,14 +1848,23 @@ public sealed class AwAgentTurnBridge : IDisposable
             || string.Equals(request.ToolCall.Name, "ExitPlanMode", StringComparison.OrdinalIgnoreCase)
             || string.Equals(request.ToolCall.WorkflowAction, "exit_plan", StringComparison.OrdinalIgnoreCase);
 
-        var requireManualApproval = isPlan || !string.IsNullOrWhiteSpace(request.WarningMessage);
+        var toolLabel = !string.IsNullOrWhiteSpace(request.ToolCall.Name)
+            ? request.ToolCall.Name
+            : (!string.IsNullOrWhiteSpace(request.ToolCall.Title) ? request.ToolCall.Title : request.ToolCall.ToolCallId);
+
+        var requireManualApproval = isPlan || request.RequireManualApproval || !string.IsNullOrWhiteSpace(request.WarningMessage);
         var middlewareWarning = request.WarningMessage;
         if (!isPlan && EvaluateToolMiddlewareBeforeAsync is { } evaluateBefore)
         {
             var verdict = await evaluateBefore(request.ToolCall, cancellationToken).ConfigureAwait(false);
             if (verdict.IsDeny)
             {
-                return SelectRejectOptionId(request.Options);
+                var rejectId = SelectRejectOptionId(request.Options);
+                var pluginName = verdict.PluginName ?? "Plugin";
+                var detail = string.IsNullOrWhiteSpace(verdict.Reason) ? string.Empty : $" ({verdict.Reason})";
+                RunOnUiSync(() => _state.AppendDiagnosticLine(
+                    $"Permission explicitly denied by plugin '{pluginName}' for '{toolLabel}'{detail}."));
+                return rejectId;
             }
 
             if (verdict.IsAsk)
@@ -1590,9 +1883,10 @@ public sealed class AwAgentTurnBridge : IDisposable
 
         if (!requireManualApproval)
         {
-            if (AutoApproveToolCall?.Invoke(request.ToolCall) == true)
+            if (AutoApproveToolCall?.Invoke(request.ToolCall) == true
+                && SelectAllowOptionId(request.Options) is { Length: > 0 } autoAllowOption)
             {
-                return SelectAllowOptionId(request.Options);
+                return autoAllowOption;
             }
 
             var normalizedMode = NormalizePermissionMode(_state.Composer.SelectedPermissionId);
@@ -1603,6 +1897,13 @@ public sealed class AwAgentTurnBridge : IDisposable
                 requireManualApproval: false);
             if (!string.IsNullOrEmpty(autoOption))
             {
+                if (string.Equals(normalizedMode, PermissionModes.DontAsk, StringComparison.OrdinalIgnoreCase)
+                    && AcpPermissionCoordinator.IsRejectOption(request.Options, autoOption))
+                {
+                    RunOnUiSync(() => _state.AppendDiagnosticLine(
+                        $"Permission auto-denied by policy 'dontAsk' for '{toolLabel}' (selected '{autoOption}')."));
+                }
+
                 return autoOption;
             }
         }
@@ -1626,7 +1927,7 @@ public sealed class AwAgentTurnBridge : IDisposable
 
         if (isPlan)
         {
-            var planMd = request.PlanMarkdown ?? request.ToolCall.PlanMarkdown;
+            var planMd = ResolvePlanMarkdown(request);
             if (!string.IsNullOrWhiteSpace(planMd))
             {
                 card.PlanMarkdown = planMd;
@@ -1654,6 +1955,11 @@ public sealed class AwAgentTurnBridge : IDisposable
                 var resolution = picked is not null && !string.IsNullOrWhiteSpace(picked.Name)
                     ? picked.Name
                     : AppLangResources.Get(AppLangResourceKind.AgentGuiToolDone);
+                if (AcpPermissionCoordinator.IsRejectOption(request.Options, optionId))
+                {
+                    _state.AppendDiagnosticLine(
+                        $"Permission explicitly denied by user for '{toolLabel}' (selected '{optionId}').");
+                }
                 CompleteApprovalCard(c, resolution);
                 _pendingApprovals.TryRemove(cardId, out _);
                 NotifyPostApprovalActivityOnUi();
@@ -1694,6 +2000,8 @@ public sealed class AwAgentTurnBridge : IDisposable
         card.OnReject = c =>
         {
             var rejectId = SelectRejectOptionId(request.Options);
+            _state.AppendDiagnosticLine(
+                $"Permission explicitly denied by user for '{toolLabel}'.");
             CompleteApprovalCard(c, AppLangResources.Get(AppLangResourceKind.AgentGuiPermissionCancel));
             _pendingApprovals.TryRemove(cardId, out _);
             NotifyPostApprovalActivityOnUi();
@@ -1725,7 +2033,14 @@ public sealed class AwAgentTurnBridge : IDisposable
             };
         }
 
-        return await RunApprovalCardAsync(card, tcs, fallbackOnCancelOrTimeout: null, cancellationToken).ConfigureAwait(false);
+        var chosen = await RunApprovalCardAsync(card, tcs, fallbackOnCancelOrTimeout: null, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(chosen))
+        {
+            RunOnUiSync(() => _state.AppendDiagnosticLine(
+                $"Permission request for '{toolLabel}' cancelled without a user selection."));
+        }
+
+        return chosen;
     }
 
     /// <summary>Handles an ACP structured user question request.</summary>
@@ -2028,7 +2343,10 @@ public sealed class AwAgentTurnBridge : IDisposable
     }
 
     /// <summary>Cancels all currently pending approval cards with the supplied resolution label.</summary>
-    public void CancelAllPendingApprovals(string? resolutionText = null)
+    public void CancelAllPendingApprovals(string? resolutionText = null) =>
+        CancelAllPendingApprovalsInternal(resolutionText, nonBlockingUi: false);
+
+    private void CancelAllPendingApprovalsInternal(string? resolutionText, bool nonBlockingUi)
     {
         var label = string.IsNullOrWhiteSpace(resolutionText)
             ? AppLangResources.Get(AppLangResourceKind.AgentGuiPermissionCancel)
@@ -2038,33 +2356,37 @@ public sealed class AwAgentTurnBridge : IDisposable
         {
             if (_pendingApprovals.TryRemove(key, out var entry))
             {
-                entry.CancelAction(label);
+                entry.CancelAction(label, nonBlockingUi);
             }
         }
     }
 
     public void Dispose()
     {
-        if (_disposed)
+        ITimer? hiddenDrainTimer;
+        lock (_queueGate)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _hiddenDrainScheduled = false;
+            hiddenDrainTimer = _hiddenDrainTimer;
+            _hiddenDrainTimer = null;
         }
 
-        _disposed = true;
+        hiddenDrainTimer?.Dispose();
+        _subagents.Dispose();
+        _backgroundShells.Dispose();
         _state.HostVisibilityChanged -= OnHostVisibilityChanged;
-        CancelAllPendingApprovals();
 
         // Never block a background disposal continuation on InvokeAsync().GetAwaiter().GetResult():
         // during app exit the UI thread is waiting for session disposal (or has exited its run loop),
         // which deadlocks if Dispose() synchronously marshals back to the UI thread.
-        if (_dispatcher is null || _dispatcher.CheckAccess() || _dispatcher.IsShutDown)
-        {
-            CleanupOwnedStreamsOnUi();
-        }
-        else
-        {
-            _dispatcher.Post(CleanupOwnedStreamsOnUi);
-        }
+        CancelAllPendingApprovalsInternal(resolutionText: null, nonBlockingUi: true);
+        PostOnUi(CleanupOwnedStreamsOnUi);
 
         _outputSpillStore.Dispose();
     }
@@ -2074,6 +2396,9 @@ public sealed class AwAgentTurnBridge : IDisposable
         CompleteActiveAssistantOnUi(removeIfEmpty: false);
         _completedStreams.Clear();
         _activeToolOutputBuffers.Clear();
+        _pendingHiddenToolOutputs.Clear();
+        _pendingHiddenToolDiffs.Clear();
+        _impactedStatsDirtyWhileHidden = false;
         _spilledToolOutputIds.Clear();
         foreach (var stream in _ownedStreams)
         {
@@ -2092,10 +2417,17 @@ public sealed class AwAgentTurnBridge : IDisposable
         _pendingApprovals[card.Id] = new PendingApprovalEntry
         {
             Card = card,
-            CancelAction = label =>
+            CancelAction = (label, nonBlockingUi) =>
             {
-                RunOnUiSync(() => CompleteApprovalCard(card, label));
                 tcs.TrySetResult(fallbackOnCancelOrTimeout);
+                if (nonBlockingUi)
+                {
+                    PostOnUi(() => CompleteApprovalCard(card, label));
+                }
+                else
+                {
+                    RunOnUiSync(() => CompleteApprovalCard(card, label));
+                }
             },
         };
 
@@ -2114,6 +2446,16 @@ public sealed class AwAgentTurnBridge : IDisposable
                 Approval = card,
                 TimestampText = FormatTimestamp(),
             });
+            if (card.Kind == AwApprovalKind.Plan && (card.HasPlanMarkdown || card.PlanSteps.Count > 0))
+            {
+                var previewMd = BuildPlanPreviewMarkdown(card);
+                if (!string.IsNullOrWhiteSpace(previewMd))
+                {
+                    _lastAutoPreviewedPlanMarkdown = previewMd;
+                    _state.OpenPlanPreview(card.Title, previewMd, card);
+                }
+            }
+
             _state.StatusText = AppLangResources.Get(AppLangResourceKind.AgentGuiStatusWaiting);
             OnActivityChanged?.Invoke(ItemActivity.Waiting);
         });
@@ -2134,7 +2476,7 @@ public sealed class AwAgentTurnBridge : IDisposable
 
             if (_pendingApprovals.TryRemove(card.Id, out var entry))
             {
-                entry.CancelAction(label);
+                entry.CancelAction(label, true);
             }
             else
             {
@@ -2169,7 +2511,7 @@ public sealed class AwAgentTurnBridge : IDisposable
         return false;
     }
 
-    private static void CompleteApprovalCard(AwApprovalCardState card, string resolutionText)
+    private void CompleteApprovalCard(AwApprovalCardState card, string resolutionText)
     {
         if (card.IsResolved)
         {
@@ -2178,6 +2520,7 @@ public sealed class AwAgentTurnBridge : IDisposable
 
         card.IsResolved = true;
         card.ResolutionText = resolutionText;
+        _state.ClosePlanPreviewForApproval(card);
     }
 
     private async Task DismissResolvedPermissionCardAsync(string cardId)
@@ -2238,25 +2581,17 @@ public sealed class AwAgentTurnBridge : IDisposable
         return sb;
     }
 
-    private void ReturnCoalesceBuffer(StringBuilder? sb)
+    private void ReturnCoalesceBufferLocked(StringBuilder sb)
     {
-        if (sb is null)
-        {
-            return;
-        }
-
         sb.Clear();
         if (sb.Capacity > 16 * 1024)
         {
             sb.Capacity = 4096;
         }
 
-        lock (_queueGate)
+        if (_coalescePool.Count < 8)
         {
-            if (_coalescePool.Count < 8)
-            {
-                _coalescePool.Push(sb);
-            }
+            _coalescePool.Push(sb);
         }
     }
 
@@ -2314,11 +2649,7 @@ public sealed class AwAgentTurnBridge : IDisposable
                 });
             }
 
-            if (!_flushPosted)
-            {
-                _flushPosted = true;
-                shouldPost = true;
-            }
+            shouldPost = ScheduleDrainLocked(allowHiddenThrottle: !isReplay);
         }
 
         if (shouldPost)
@@ -2382,11 +2713,7 @@ public sealed class AwAgentTurnBridge : IDisposable
                 });
             }
 
-            if (!_flushPosted)
-            {
-                _flushPosted = true;
-                shouldPost = true;
-            }
+            shouldPost = ScheduleDrainLocked(allowHiddenThrottle: !isReplay);
         }
 
         if (shouldPost)
@@ -2397,6 +2724,7 @@ public sealed class AwAgentTurnBridge : IDisposable
 
     private void EnqueueRuntimeEvent(AcpRuntimeEvent evt, long turnEpoch, long sessionGeneration, bool isTurnScoped, bool isReplay)
     {
+        var allowHiddenThrottle = !isReplay && CanThrottleWhenHidden(evt);
         var shouldPost = false;
         lock (_queueGate)
         {
@@ -2409,11 +2737,7 @@ public sealed class AwAgentTurnBridge : IDisposable
                 Payload = new RuntimeEventPayload(evt),
             });
 
-            if (!_flushPosted)
-            {
-                _flushPosted = true;
-                shouldPost = true;
-            }
+            shouldPost = ScheduleDrainLocked(allowHiddenThrottle);
         }
 
         if (shouldPost)
@@ -2437,7 +2761,79 @@ public sealed class AwAgentTurnBridge : IDisposable
                 Payload = new BarrierActionPayload(action),
             });
 
-            if (!_flushPosted)
+            shouldPost = ScheduleDrainLocked(allowHiddenThrottle: false);
+        }
+
+        if (shouldPost)
+        {
+            DispatchDrain();
+        }
+    }
+
+    private static bool CanThrottleWhenHidden(AcpRuntimeEvent evt) =>
+        evt is AcpToolCallEvent { IsReplay: false } toolEvt
+        && !toolEvt.Update.IsSubagentLaunch
+        && !toolEvt.Update.IsBackground
+        && toolEvt.Update.WorkflowTasks.Count == 0
+        && toolEvt.Update.Status is null or "pending" or "in_progress";
+
+    private bool ScheduleDrainLocked(bool allowHiddenThrottle)
+    {
+        if (_disposed || _flushPosted)
+        {
+            return false;
+        }
+
+        if (allowHiddenThrottle && _dispatcher is not null && !_state.IsHostVisible)
+        {
+            if (!_hiddenDrainScheduled)
+            {
+                _hiddenDrainScheduled = true;
+                if (_hiddenDrainTimer is null)
+                {
+                    _hiddenDrainTimer = _timeProvider.CreateTimer(
+                        static state =>
+                        {
+                            if (state is AwAgentTurnBridge bridge)
+                            {
+                                bridge.OnHiddenDrainTimerTick();
+                            }
+                        },
+                        this,
+                        HiddenDrainInterval,
+                        Timeout.InfiniteTimeSpan);
+                }
+                else
+                {
+                    _hiddenDrainTimer.Change(HiddenDrainInterval, Timeout.InfiniteTimeSpan);
+                }
+            }
+
+            return false;
+        }
+
+        _flushPosted = true;
+        if (_hiddenDrainScheduled)
+        {
+            _hiddenDrainScheduled = false;
+            _hiddenDrainTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+
+        return true;
+    }
+
+    private void OnHiddenDrainTimerTick()
+    {
+        var shouldPost = false;
+        lock (_queueGate)
+        {
+            if (_disposed || !_hiddenDrainScheduled)
+            {
+                return;
+            }
+
+            _hiddenDrainScheduled = false;
+            if (!_flushPosted && _eventQueue.Count > 0)
             {
                 _flushPosted = true;
                 shouldPost = true;
@@ -2450,17 +2846,7 @@ public sealed class AwAgentTurnBridge : IDisposable
         }
     }
 
-    private void DispatchDrain()
-    {
-        if (_dispatcher is null)
-        {
-            DrainEventQueueOnUi();
-        }
-        else
-        {
-            _dispatcher.Post(DrainEventQueueOnUi);
-        }
-    }
+    private void DispatchDrain() => PostOnUi(DrainEventQueueOnUi);
 
     private void DrainEventQueueOnUi()
     {
@@ -2468,6 +2854,12 @@ public sealed class AwAgentTurnBridge : IDisposable
         lock (_queueGate)
         {
             _flushPosted = false;
+            if (_hiddenDrainScheduled)
+            {
+                _hiddenDrainScheduled = false;
+                _hiddenDrainTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            }
+
             if (_eventQueue.Count == 0)
             {
                 return;
@@ -2521,36 +2913,35 @@ public sealed class AwAgentTurnBridge : IDisposable
                     BarrierActionPayload => null,
                     null => null,
                 };
-                string? ownerSubagentId = null;
-                var isChildSessionItem = !string.IsNullOrEmpty(itemSessionId)
-                    && _subagentChildSessions.TryGetValue(itemSessionId, out ownerSubagentId);
+                var isChildSessionItem = item.IsReplay
+                    ? _subagents.IsKnownChildSession(itemSessionId)
+                    : _subagents.IsChildSession(itemSessionId);
 
-                if (isChildSessionItem && item.Payload is ToolStdoutDeltaPayload childStdout)
-                {
-                    var stdoutSnippet = childStdout.ExtractText();
-                    if (!string.IsNullOrWhiteSpace(stdoutSnippet))
-                    {
-                        AppendSubagentTraceOnUi(ownerSubagentId!, stdoutSnippet.Trim());
-                    }
-                }
-
+                // What a subagent's own session reports never touches the parent conversation, title or composer.
                 if (isChildSessionItem && item.Payload is TextDeltaPayload or RuntimeEventPayload)
                 {
-                    if (item.Payload is TextDeltaPayload childText)
+                    switch (item.Payload)
                     {
-                        var textSnippet = childText.ExtractText();
-                        if (!string.IsNullOrWhiteSpace(textSnippet))
-                        {
-                            var snippet = textSnippet.Trim();
-                            var isThought = string.Equals(childText.Channel, "reasoning", StringComparison.Ordinal);
-                            AppendSubagentTraceOnUi(ownerSubagentId!, isThought ? $"[thought] {snippet}" : snippet);
-                        }
-                    }
+                        case TextDeltaPayload childText when !item.IsReplay:
+                            if (childText.ExtractText() is { Length: > 0 } text)
+                            {
+                                _subagents.HandleText(itemSessionId!, childText.Channel, text, childText.MessageId);
+                            }
 
-                    // Child subagent session text/metadata never mutates parent conversation timeline.
-                    if (item.Payload is not RuntimeEventPayload { RuntimeEvent: AcpToolCallEvent or AcpSubagentUpdatedEvent })
-                    {
-                        continue;
+                            continue;
+                        case RuntimeEventPayload { RuntimeEvent: AcpConfigOptionsUpdatedEvent childConfig }:
+                            _subagents.HandleConfigOptions(itemSessionId!, childConfig.Options);
+                            continue;
+                        case RuntimeEventPayload { RuntimeEvent: AcpTitleUpdatedEvent childTitle }:
+                            _subagents.HandleTitle(itemSessionId!, childTitle.Title);
+                            continue;
+                        case RuntimeEventPayload { RuntimeEvent: AcpSessionInfoUpdatedEvent childInfo }:
+                            _subagents.HandleTitle(itemSessionId!, childInfo.Info.Title);
+                            continue;
+                        case RuntimeEventPayload { RuntimeEvent: AcpToolCallEvent or AcpSubagentUpdatedEvent or AcpSessionMessageEvent }:
+                            break;
+                        default:
+                            continue;
                     }
                 }
 
@@ -2560,6 +2951,13 @@ public sealed class AwAgentTurnBridge : IDisposable
                 // Replayed session/load events (IsReplay == true) are explicitly exempt.
                 if (item.IsTurnScoped && !item.IsReplay && !isChildSessionItem && item.TurnEpoch == 0 && !HasActiveRootTurnOnUi())
                 {
+                    if (item.Payload is RuntimeEventPayload { RuntimeEvent: AcpToolCallEvent bgToolEvt }
+                        && _backgroundShells.Concerns(bgToolEvt.Update))
+                    {
+                        _backgroundShells.TryHandleToolCall(bgToolEvt.Update, isTurnActive: false);
+                        continue;
+                    }
+
                     var protocolVersion = Volatile.Read(ref _protocolVersion);
                     if (protocolVersion >= 2)
                     {
@@ -2597,11 +2995,16 @@ public sealed class AwAgentTurnBridge : IDisposable
                         }
 
                         var assistant = EnsureActiveAssistantOnUi();
-                        if (string.Equals(delta.Channel, "reasoning", StringComparison.Ordinal))
+                        var isThought = string.Equals(delta.Channel, "reasoning", StringComparison.Ordinal);
+                        Telemetry?.AddText(text, isThought);
+                        if (isThought)
                         {
                             assistant.WorkGroupStartedAtUtc ??= _timeProvider.GetUtcNow();
                             SealActiveMarkdownSegmentOnUi(assistant);
-                            assistant.AppendThought(text);
+                            if (assistant.AppendThought(text) is not null)
+                            {
+                                ClearLiveNoticeOnUi();
+                            }
                             _activeThinkingBuffer ??= new StringBuilder(assistant.ThinkingText);
                             AppendBounded(_activeThinkingBuffer, text, MaxThinkingChars, "… (earlier thinking truncated)\n");
                             _hasUnflushedThinking = true;
@@ -2629,6 +3032,8 @@ public sealed class AwAgentTurnBridge : IDisposable
                         {
                             break;
                         }
+
+                        ClearLiveNoticeOnUi();
 
                         if (assistant.ActiveMarkdownStream is { } activeStream && _state.IsHostVisible)
                         {
@@ -2705,20 +3110,38 @@ public sealed class AwAgentTurnBridge : IDisposable
         }
         finally
         {
+            var hasCoalesced = false;
             for (var i = 0; i < batch.Count; i++)
             {
-                switch (batch[i].Payload)
+                if (batch[i].Payload is TextDeltaPayload { CoalescedBuffer: not null }
+                    or ToolStdoutDeltaPayload { CoalescedBuffer: not null })
                 {
-                    case TextDeltaPayload { CoalescedBuffer: { } sb }:
-                        ReturnCoalesceBuffer(sb);
-                        break;
-                    case ToolStdoutDeltaPayload { CoalescedBuffer: { } sb }:
-                        ReturnCoalesceBuffer(sb);
-                        break;
+                    hasCoalesced = true;
+                    break;
+                }
+            }
+
+            if (hasCoalesced)
+            {
+                lock (_queueGate)
+                {
+                    for (var i = 0; i < batch.Count; i++)
+                    {
+                        switch (batch[i].Payload)
+                        {
+                            case TextDeltaPayload { CoalescedBuffer: { } sb }:
+                                ReturnCoalesceBufferLocked(sb);
+                                break;
+                            case ToolStdoutDeltaPayload { CoalescedBuffer: { } sb }:
+                                ReturnCoalesceBufferLocked(sb);
+                                break;
+                        }
+                    }
                 }
             }
 
             batch.Clear();
+            RemoteMirrorChanged?.Invoke();
         }
     }
 
@@ -2736,20 +3159,40 @@ public sealed class AwAgentTurnBridge : IDisposable
                 break;
 
             case AcpImageEvent imgEvt:
+                if (!imgEvt.IsReplay)
+                {
+                    ClearLiveNoticeOnUi();
+                }
+
                 HandleGeneratedImageOnUi(imgEvt.Image);
                 break;
 
             case AcpAudioEvent audioEvt:
+                if (!audioEvt.IsReplay)
+                {
+                    ClearLiveNoticeOnUi();
+                }
+
                 HandleGeneratedAudioOnUi(audioEvt.Audio);
                 break;
 
             case AcpSessionMessageEvent msgEvt:
+                if (!msgEvt.IsReplay && !string.IsNullOrWhiteSpace(msgEvt.Message.Text))
+                {
+                    ClearLiveNoticeOnUi();
+                }
+
                 HandleSessionMessageOnUi(msgEvt.Message, msgEvt.SessionId);
                 break;
 
             case AcpSubagentUpdatedEvent subEvt:
+                if (!subEvt.IsReplay)
+                {
+                    ClearLiveNoticeOnUi();
+                }
+
                 _turnProducedVisibleOutput = true;
-                HandleSubagentUpdateOnUi(subEvt.Update);
+                _subagents.HandleUpdate(subEvt.Update);
                 break;
 
             case AcpToolCallEvent toolEvt:
@@ -2758,15 +3201,27 @@ public sealed class AwAgentTurnBridge : IDisposable
                 break;
 
             case AcpPlanEvent planEvt:
-                if (planEvt.Entries.Count > 0)
+                if (planEvt.Entries.Count > 0 || !string.IsNullOrWhiteSpace(planEvt.Markdown))
                 {
+                    if (!planEvt.IsReplay)
+                    {
+                        ClearLiveNoticeOnUi();
+                    }
+
                     _turnProducedVisibleOutput = true;
                 }
 
+                if (planEvt.Entries.Count == 0) OnPlanCleared?.Invoke();
                 SyncWorkflowTasksOnUi(planEvt.Entries);
+                if (!planEvt.IsReplay && !string.IsNullOrWhiteSpace(planEvt.Markdown))
+                {
+                    TryAutoOpenReadOnlyPlanPreviewOnUi(planEvt.Markdown);
+                }
+
                 break;
 
             case AcpPlanRemovedEvent:
+                OnPlanCleared?.Invoke();
                 if (_state.ActivityTray.WorkflowTasks.Count > 0)
                 {
                     _state.ActivityTray.WorkflowTasks.Clear();
@@ -2784,6 +3239,9 @@ public sealed class AwAgentTurnBridge : IDisposable
                     _state.Messages.Clear();
                     _impactedDiffStats.Clear();
                     _impactedFileDetails.Clear();
+                    _pendingHiddenToolDiffs.Clear();
+                    _pendingHiddenToolOutputs.Clear();
+                    _impactedStatsDirtyWhileHidden = false;
                     RefreshImpactedStatsOnUi();
                     HydrationSource = AwTimelineHydrationSource.LiveAcp;
                 }
@@ -2819,10 +3277,16 @@ public sealed class AwAgentTurnBridge : IDisposable
 
             case AcpUsageEvent usageEvt:
                 ApplyContextUsageOnUi(usageEvt.Usage);
+                Telemetry?.UpdateContext(usageEvt.Usage);
                 break;
 
             case AcpCumulativeUsageEvent cumUsageEvt:
                 ApplyTokenUsageOnUi(cumUsageEvt.Usage);
+                if (Telemetry?.UpdateSessionTotals(cumUsageEvt.Usage) is { } cumSnapshot)
+                {
+                    ApplyTelemetrySnapshotOnUi(cumSnapshot);
+                }
+
                 break;
 
             case AcpTitleUpdatedEvent titleEvt:
@@ -2862,6 +3326,12 @@ public sealed class AwAgentTurnBridge : IDisposable
                 break;
 
             case AcpCompactionEvent compactionEvt:
+                if (!compactionEvt.IsReplay)
+                {
+                    ClearLiveNoticeOnUi();
+                }
+
+                if (compactionEvt.Update.Status == "completed") OnContextCompacted?.Invoke();
                 if (!string.IsNullOrWhiteSpace(compactionEvt.Update.Summary))
                 {
                     _turnProducedVisibleOutput = true;
@@ -2876,22 +3346,28 @@ public sealed class AwAgentTurnBridge : IDisposable
 
                 break;
 
+            case AcpSessionNoticeClearedEvent:
+                ClearLiveNoticeOnUi();
+                break;
+
             case AcpSessionNoticeEvent noticeEvt:
                 var text = noticeEvt.Notice.FormatDisplayText();
                 if (!string.IsNullOrWhiteSpace(text))
                 {
                     if (noticeEvt.Notice.WillRetry)
                     {
+                        _showingRetryStatusText = true;
                         _state.StatusText = text;
                         if (_activeAssistantItem is { IsStreaming: true } streamingItem)
                         {
-                            streamingItem.LiveNoticeText = text;
+                            streamingItem.SetLiveNotice(text);
                         }
 
                         break;
                     }
 
                     var isError = string.Equals(noticeEvt.Notice.Severity, "error", StringComparison.OrdinalIgnoreCase);
+                    ClearLiveNoticeOnUi(restoreThinkingStatus: !isError);
                     if (isError)
                     {
                         var summary = FormatErrorBannerSummary(text);
@@ -2944,14 +3420,30 @@ public sealed class AwAgentTurnBridge : IDisposable
                 _v2AutonomousTurnActive = false;
                 _autonomousTurnTaskIds.Clear();
                 _uiActiveTurnEpoch = 0;
+                Telemetry?.StopTurn();
                 Volatile.Write(ref _currentTurnEpoch, 0);
                 CancelAllPendingApprovals(AppLangResources.Get(AppLangResourceKind.AgentGuiStatusDisconnected));
                 CompleteActiveAssistantOnUi(removeIfEmpty: false);
                 _state.ActivityTray.SettleInProgressWorkflowTasks();
+                StopBackgroundWorkOnUi();
                 _state.IsBusy = false;
                 _state.Composer.IsTurnActive = false;
                 _state.StatusText = AppLangResources.Get(AppLangResourceKind.AgentGuiStatusDisconnected);
-                OnActivityChanged?.Invoke(string.IsNullOrWhiteSpace(closedEvt.Reason.Message) ? ItemActivity.Idle : ItemActivity.Error);
+                if (string.IsNullOrWhiteSpace(closedEvt.Reason.Message))
+                {
+                    if (OnSessionClosedActivity is not null)
+                    {
+                        OnSessionClosedActivity.Invoke();
+                    }
+                    else
+                    {
+                        OnActivityChanged?.Invoke(ItemActivity.Idle);
+                    }
+                }
+                else
+                {
+                    OnActivityChanged?.Invoke(ItemActivity.Error);
+                }
                 if (!string.IsNullOrWhiteSpace(closedEvt.Reason.Message))
                 {
                     var rawReason = closedEvt.Reason.Message;
@@ -2985,12 +3477,33 @@ public sealed class AwAgentTurnBridge : IDisposable
                 || toolEvt.IsTerminalOutput
                 || update.Status is "completed" or "failed");
 
-        var isTrackedSubagent = !string.IsNullOrWhiteSpace(update.ToolCallId)
-            && _trackedSubagentToolIds.Contains(update.ToolCallId);
-
-        if (suppressOrphanTurn && !update.IsSubagentLaunch && !isTrackedSubagent)
+        if (suppressOrphanTurn
+            && !_subagents.IsChildSession(toolEvt.SessionId)
+            && !_subagents.Concerns(update)
+            && !_backgroundShells.Concerns(update))
         {
             Interlocked.Increment(ref _droppedTrailingEventCount);
+            return;
+        }
+
+        if (!toolEvt.IsReplay)
+        {
+            ClearLiveNoticeOnUi();
+        }
+
+        // Before the subagent tracker takes it: the agent waits for a subagent as it does for any other tool.
+        if (!toolEvt.IsReplay && !_subagents.IsChildSession(toolEvt.SessionId))
+        {
+            Telemetry?.UpdateToolCall(toolEvt);
+        }
+
+        if (!toolEvt.IsReplay && _subagents.TryHandleToolCall(update, toolEvt.SessionId, out var isSubagentWork))
+        {
+            if (isSubagentWork && update.Diffs.Count > 0)
+            {
+                RecordImpactedDiffsOnUi(string.IsNullOrWhiteSpace(update.ToolCallId) ? NextId("tool") : update.ToolCallId, update.Diffs);
+            }
+
             return;
         }
 
@@ -2999,54 +3512,22 @@ public sealed class AwAgentTurnBridge : IDisposable
             SyncWorkflowTasksOnUi(update.WorkflowTasks);
         }
 
-        if (!toolEvt.IsReplay && (update.IsSubagentLaunch || isTrackedSubagent))
+        if (!toolEvt.IsReplay && string.Equals(update.WorkflowAction, "exit_plan", StringComparison.OrdinalIgnoreCase))
         {
-            var id = string.IsNullOrWhiteSpace(update.ToolCallId) ? NextId("subagent") : update.ToolCallId;
-            _trackedSubagentToolIds.Add(id);
-            if (!string.IsNullOrWhiteSpace(update.SubagentChildSessionId))
+            var exitPlanMd = ResolveToolPlanMarkdown(update);
+            if (!string.IsNullOrWhiteSpace(exitPlanMd))
             {
-                _subagentChildSessions[update.SubagentChildSessionId] = id;
-            }
-
-            var isRunning = update.Status is null or "pending" or "in_progress"
-                || (update.SubagentRunsAsynchronously && update.Status == "completed");
-            UpsertSubagentOnUi(
-                new AwSubagentActivityItem(
-                    Id: id,
-                    Name: update.SubagentType ?? update.Title ?? update.Name ?? "Subagent",
-                    AgentId: _state.AgentId,
-                    StatusText: update.Description ?? update.Status ?? "running",
-                    IsRunning: isRunning),
-                BuildSubagentToolTraceLine(update));
-        }
-        else if (!toolEvt.IsReplay
-            && !string.IsNullOrEmpty(toolEvt.SessionId)
-            && _subagentChildSessions.TryGetValue(toolEvt.SessionId, out var childOwnerSubagentId))
-        {
-            var childTrace = BuildChildToolTraceLine(update);
-            if (!string.IsNullOrWhiteSpace(childTrace))
-            {
-                AppendSubagentTraceOnUi(childOwnerSubagentId, childTrace);
+                var toolKey = string.IsNullOrWhiteSpace(update.ToolCallId) ? exitPlanMd : update.ToolCallId;
+                if (_autoPreviewedPlanToolCallIds.Add(toolKey))
+                {
+                    TryAutoOpenReadOnlyPlanPreviewOnUi(exitPlanMd);
+                }
             }
         }
 
-        if (!toolEvt.IsReplay && update.IsBackground)
+        if (!toolEvt.IsReplay)
         {
-            var shellId = !string.IsNullOrWhiteSpace(update.BackgroundTaskId)
-                ? update.BackgroundTaskId
-                : (!string.IsNullOrWhiteSpace(update.ToolCallId) ? update.ToolCallId : NextId("shell"));
-            var isFailed = string.Equals(update.Status, "failed", StringComparison.OrdinalIgnoreCase);
-            var isRunning = update.Status is null or "pending" or "in_progress";
-            UpsertBackgroundShellOnUi(new AwBackgroundShellItem(
-                Id: shellId,
-                Command: update.Command ?? update.Title ?? "Background Shell",
-                StatusText: isFailed
-                    ? AppLangResources.Get(AppLangResourceKind.AgentGuiToolFailed)
-                    : (isRunning
-                        ? AppLangResources.Get(AppLangResourceKind.AgentGuiToolRunning)
-                        : AppLangResources.Get(AppLangResourceKind.AgentGuiToolDone)),
-                IsRunning: isRunning,
-                IsFailed: isFailed));
+            _backgroundShells.TryHandleToolCall(update, HasActiveRootTurnOnUi());
         }
 
         if (suppressOrphanTurn)
@@ -3088,6 +3569,13 @@ public sealed class AwAgentTurnBridge : IDisposable
             {
                 SealActiveMarkdownSegmentOnUi(assistant);
                 _toolStartTimestamps[stepId] = _timeProvider.GetTimestamp();
+                if (OnToolCalled is { } onToolCalledNew)
+                {
+                    var notifiedToolName = !string.IsNullOrWhiteSpace(update.Name)
+                        ? update.Name
+                        : (!string.IsNullOrWhiteSpace(update.Title) ? update.Title : step.Title);
+                    onToolCalledNew(notifiedToolName, update.Kind ?? step.Kind, update.Status ?? effectiveStatus);
+                }
             }
 
             assistant.ToolCalls.Add(step);
@@ -3154,15 +3642,42 @@ public sealed class AwAgentTurnBridge : IDisposable
                     var toolName = !string.IsNullOrWhiteSpace(update.Name)
                         ? update.Name
                         : (!string.IsNullOrWhiteSpace(update.Title) ? update.Title : step.Title);
-                    var outputSummary = !string.IsNullOrWhiteSpace(update.Stderr)
-                        ? update.Stderr
-                        : (!string.IsNullOrWhiteSpace(update.Stdout) ? update.Stdout : step.TerminalOutput);
+                    string? outputSummary;
+                    if (!string.IsNullOrWhiteSpace(update.Stderr))
+                    {
+                        outputSummary = update.Stderr;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(update.Stdout))
+                    {
+                        outputSummary = update.Stdout;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(step.TerminalOutput))
+                    {
+                        outputSummary = step.TerminalOutput;
+                    }
+                    else if (_activeToolOutputBuffers.TryGetValue(step.Id, out var pendingBuf) && pendingBuf.Length > 0)
+                    {
+                        outputSummary = pendingBuf.ToString(0, Math.Min(240, pendingBuf.Length));
+                    }
+                    else
+                    {
+                        outputSummary = null;
+                    }
+
                     if (outputSummary is { Length: > 240 })
                     {
                         outputSummary = outputSummary[..240];
                     }
 
                     afterHook(toolName, update.Kind, !step.IsFailed, elapsedMs, string.IsNullOrWhiteSpace(outputSummary) ? null : outputSummary);
+                }
+
+                if (!isReplay && OnToolCalled is { } onToolCalled)
+                {
+                    var notifiedToolName = !string.IsNullOrWhiteSpace(update.Name)
+                        ? update.Name
+                        : (!string.IsNullOrWhiteSpace(update.Title) ? update.Title : step.Title);
+                    onToolCalled(notifiedToolName, update.Kind ?? step.Kind, update.Status);
                 }
             }
 
@@ -3209,7 +3724,15 @@ public sealed class AwAgentTurnBridge : IDisposable
             }
 
             AppendBounded(outBuf, update.StdoutDelta, MaxToolOutputChars, "… (output truncated)\n");
-            step.TerminalOutput = outBuf.ToString();
+            if (_state.IsHostVisible)
+            {
+                _pendingHiddenToolOutputs.Remove(step.Id);
+                step.TerminalOutput = outBuf.ToString();
+            }
+            else
+            {
+                _pendingHiddenToolOutputs[step.Id] = step;
+            }
         }
         else if (!string.IsNullOrEmpty(update.Stdout))
         {
@@ -3226,6 +3749,7 @@ public sealed class AwAgentTurnBridge : IDisposable
             var bounded = TruncateHeadTail(update.Stdout, MaxToolOutputChars, "… (output truncated)\n");
             step.TerminalOutput = bounded;
             _activeToolOutputBuffers.Remove(step.Id);
+            _pendingHiddenToolOutputs.Remove(step.Id);
         }
         else if (update.TextOutputs.Count > 0)
         {
@@ -3242,6 +3766,7 @@ public sealed class AwAgentTurnBridge : IDisposable
 
             step.TerminalOutput = TruncateHeadTail(joined, MaxToolOutputChars, "… (output truncated)\n");
             _activeToolOutputBuffers.Remove(step.Id);
+            _pendingHiddenToolOutputs.Remove(step.Id);
         }
 
         if (!string.IsNullOrEmpty(update.Stderr))
@@ -3251,8 +3776,22 @@ public sealed class AwAgentTurnBridge : IDisposable
 
         if (update.Diffs.Count > 0)
         {
-            ApplyDiffToToolStep(step, update.Diffs[0]);
+            if (_state.IsHostVisible)
+            {
+                _pendingHiddenToolDiffs.Remove(step.Id);
+                ApplyDiffToToolStep(step, update.Diffs[0]);
+            }
+            else
+            {
+                _pendingHiddenToolDiffs[step.Id] = (step, BoundDiffForRetention(update.Diffs[0]));
+            }
+
             RecordImpactedDiffsOnUi(step.Id, update.Diffs);
+        }
+
+        if (update.Images.Count > 0)
+        {
+            ApplyToolImagesOnUi(step, update.Images);
         }
     }
 
@@ -3265,10 +3804,13 @@ public sealed class AwAgentTurnBridge : IDisposable
                 _v2AutonomousTurnActive = true;
                 _turnErrorMessage = null;
                 _turnProducedVisibleOutput = false;
+                _turnStartedAtUtc = _timeProvider.GetUtcNow();
                 _state.IsBusy = true;
                 _state.Composer.IsTurnActive = true;
                 _state.StatusText = AppLangResources.Get(AppLangResourceKind.AgentGuiStatusThinking);
+                Telemetry?.StartTurn();
                 OnActivityChanged?.Invoke(ItemActivity.Working);
+                OnTurnStarted?.Invoke(_state.Composer.SelectedModelId);
             }
 
             return;
@@ -3279,6 +3821,8 @@ public sealed class AwAgentTurnBridge : IDisposable
             return;
         }
 
+        var wasAutonomousTurnActive = _v2AutonomousTurnActive;
+        var wasBusy = _state.IsBusy;
         _v2AutonomousTurnActive = false;
         _hasSettledTurn = true;
         if (_uiActiveTurnEpoch != 0 || Volatile.Read(ref _currentTurnEpoch) != 0)
@@ -3287,11 +3831,18 @@ public sealed class AwAgentTurnBridge : IDisposable
         }
 
         CloseLingeringAssistantOnUi();
+        if (Telemetry?.CompleteTurn(usage: null) is { } idleSnapshot)
+        {
+            ApplyTelemetrySnapshotOnUi(idleSnapshot);
+        }
+
         _state.ActivityTray.SettleInProgressWorkflowTasks();
+        _backgroundShells.ConvergeBackgroundShellsOnTurnEnd();
         _state.IsBusy = false;
         _state.Composer.IsTurnActive = false;
 
         var recordedError = _turnErrorMessage;
+        var autonomousDuration = ConsumeTurnDurationSecondsOnUi();
         _turnErrorMessage = null;
         _turnProducedVisibleOutput = false;
         if (!string.IsNullOrWhiteSpace(recordedError)
@@ -3308,241 +3859,111 @@ public sealed class AwAgentTurnBridge : IDisposable
 
             _state.StatusText = FormatErrorStatusText(summary);
             OnActivityChanged?.Invoke(ItemActivity.Error);
+            if (wasAutonomousTurnActive || wasBusy)
+            {
+                OnTurnFinished?.Invoke("error", false, autonomousDuration, _state.SessionTotalTokens, rawError);
+            }
+
             return;
         }
 
         _state.StatusText = AppLangResources.Get(AppLangResourceKind.AgentGuiStatusReady);
-        OnActivityChanged?.Invoke(ItemActivity.Done);
+        if (wasAutonomousTurnActive || wasBusy)
+        {
+            var isCancelled = string.Equals(stateEvt.StopReason, "cancelled", StringComparison.OrdinalIgnoreCase);
+            if (isCancelled && OnTurnCancelledActivity is not null)
+            {
+                OnTurnCancelledActivity.Invoke();
+            }
+            else
+            {
+                OnActivityChanged?.Invoke(ItemActivity.Idle);
+            }
+
+            OnTurnFinished?.Invoke(
+                isCancelled ? "cancelled" : (string.IsNullOrWhiteSpace(stateEvt.StopReason) ? "end_turn" : stateEvt.StopReason),
+                isCancelled,
+                autonomousDuration,
+                _state.SessionTotalTokens,
+                null);
+        }
+    }
+
+    private double ConsumeTurnDurationSecondsOnUi()
+    {
+        if (_turnStartedAtUtc is not { } startedAt)
+        {
+            return 0;
+        }
+
+        _turnStartedAtUtc = null;
+        return Math.Max(0, (_timeProvider.GetUtcNow() - startedAt).TotalSeconds);
     }
 
     private void HandleAutonomousTurnTaskOnUi(AcpAsyncTaskEvent update)
     {
-        if (string.Equals(update.TaskType, "turn", StringComparison.OrdinalIgnoreCase))
+        var isTerminal = update.State is "completed" or "failed" or "stopped";
+        if (!isTerminal && string.Equals(update.TaskType, "turn", StringComparison.OrdinalIgnoreCase))
         {
-            _autonomousTurnTaskIds.Add(update.Id);
+            var isFirst = _autonomousTurnTaskIds.Add(update.Id) && _autonomousTurnTaskIds.Count == 1;
             if (_uiActiveTurnEpoch == 0 && Volatile.Read(ref _currentTurnEpoch) == 0)
             {
+                if (isFirst && !_v2AutonomousTurnActive)
+                {
+                    Telemetry?.StartTurn();
+                }
+
                 _state.IsBusy = true;
                 _state.Composer.IsTurnActive = true;
                 OnActivityChanged?.Invoke(ItemActivity.Working);
             }
         }
 
-        if (update.State is "completed" or "failed" or "stopped"
+        if (isTerminal
             && _autonomousTurnTaskIds.Remove(update.Id)
             && !HasActiveRootTurnOnUi())
         {
             _hasSettledTurn = true;
             CloseLingeringAssistantOnUi();
+            if (Telemetry?.CompleteTurn(usage: null) is { } taskSnapshot)
+            {
+                ApplyTelemetrySnapshotOnUi(taskSnapshot);
+            }
+
             _state.ActivityTray.SettleInProgressWorkflowTasks();
+            _backgroundShells.ConvergeBackgroundShellsOnTurnEnd();
             _state.IsBusy = false;
             _state.Composer.IsTurnActive = false;
             _state.StatusText = AppLangResources.Get(AppLangResourceKind.AgentGuiStatusReady);
-            OnActivityChanged?.Invoke(update.State is "failed" ? ItemActivity.Error : ItemActivity.Done);
-        }
-    }
-
-    private void HandleSubagentUpdateOnUi(AcpSubagentUpdate update)
-    {
-        if (string.IsNullOrWhiteSpace(update.ChildSessionId))
-        {
-            return;
-        }
-
-        _subagentChildSessions[update.ChildSessionId] = update.ChildSessionId;
-        var isRunning = update.State is null or "running" or "requires_action";
-        var statusText = update.ErrorMessage ?? update.Description ?? update.State ?? "running";
-        var traceLine = !string.IsNullOrWhiteSpace(update.ErrorMessage)
-            ? $"[error] {update.ErrorMessage}"
-            : (!string.IsNullOrWhiteSpace(update.Description)
-                ? update.Description
-                : (!string.IsNullOrWhiteSpace(update.State) ? $"state: {update.State}" : null));
-
-        UpsertSubagentOnUi(
-            new AwSubagentActivityItem(
-                Id: update.ChildSessionId,
-                Name: update.Title ?? update.ChildSessionId,
-                AgentId: _state.AgentId,
-                StatusText: statusText,
-                IsRunning: isRunning),
-            traceLine);
-    }
-
-    private void UpsertSubagentOnUi(AwSubagentActivityItem item, string? traceLine = null)
-    {
-        var now = _timeProvider.GetUtcNow();
-        var existing = _state.ActivityTray.Subagents.FirstOrDefault(s => string.Equals(s.Id, item.Id, StringComparison.Ordinal));
-        if (existing is not null)
-        {
-            var traceLines = existing.TraceLines ?? [];
-            AppendTraceLineBounded(traceLines, traceLine);
-            var startedAt = existing.StartedAt ?? item.StartedAt ?? now;
-            var completedAt = item.IsRunning
-                ? (DateTimeOffset?)null
-                : (existing.CompletedAt ?? item.CompletedAt ?? now);
-            var updated = item with
+            if (update.State is "failed")
             {
-                DurationText = item.DurationText ?? existing.DurationText,
-                TraceLines = traceLines,
-                StartedAt = startedAt,
-                CompletedAt = completedAt,
-            };
-
-            var idx = _state.ActivityTray.Subagents.IndexOf(existing);
-            _state.ActivityTray.Subagents[idx] = updated;
-        }
-        else
-        {
-            var traceLines = item.TraceLines ?? [];
-            AppendTraceLineBounded(traceLines, traceLine);
-            var created = item with
+                OnActivityChanged?.Invoke(ItemActivity.Error);
+            }
+            else if (update.State is "stopped")
             {
-                TraceLines = traceLines,
-                StartedAt = item.StartedAt ?? now,
-                CompletedAt = item.IsRunning ? null : (item.CompletedAt ?? now),
-            };
-            _state.ActivityTray.Subagents.Insert(0, created);
+                if (OnTurnCancelledActivity is not null)
+                {
+                    OnTurnCancelledActivity.Invoke();
+                }
+                else
+                {
+                    OnActivityChanged?.Invoke(ItemActivity.Idle);
+                }
+            }
+            else
+            {
+                OnActivityChanged?.Invoke(ItemActivity.Idle);
+            }
         }
-
-        _state.ActivityTray.NotifyDerivedChanged();
-    }
-
-    private void AppendSubagentTraceOnUi(string subagentId, string? line)
-    {
-        if (string.IsNullOrWhiteSpace(subagentId) || string.IsNullOrWhiteSpace(line))
-        {
-            return;
-        }
-
-        var existing = _state.ActivityTray.Subagents.FirstOrDefault(s => string.Equals(s.Id, subagentId, StringComparison.Ordinal));
-        if (existing is null)
-        {
-            return;
-        }
-
-        var traceLines = existing.TraceLines ?? [];
-        if (!AppendTraceLineBounded(traceLines, line))
-        {
-            return;
-        }
-
-        if (existing.TraceLines is null)
-        {
-            var idx = _state.ActivityTray.Subagents.IndexOf(existing);
-            _state.ActivityTray.Subagents[idx] = existing with { TraceLines = traceLines };
-        }
-
-        _state.ActivityTray.NotifyDerivedChanged();
-    }
-
-    private static bool AppendTraceLineBounded(ObservableCollection<string> traceLines, string? rawLine)
-    {
-        if (string.IsNullOrWhiteSpace(rawLine))
-        {
-            return false;
-        }
-
-        var normalized = rawLine.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
-        if (normalized.Length == 0)
-        {
-            return false;
-        }
-
-        if (normalized.Length > 500)
-        {
-            normalized = normalized[..499] + "…";
-        }
-
-        if (traceLines.Count > 0 && string.Equals(traceLines[^1], normalized, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        traceLines.Add(normalized);
-        while (traceLines.Count > MaxSubagentTraceLines)
-        {
-            traceLines.RemoveAt(0);
-        }
-
-        return true;
-    }
-
-    private static string? BuildSubagentToolTraceLine(AcpToolCallUpdate update)
-    {
-        if (!string.IsNullOrWhiteSpace(update.StdoutDelta))
-        {
-            return update.StdoutDelta.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(update.Stdout))
-        {
-            return update.Stdout.Trim();
-        }
-
-        if (update.TextOutputs.Count > 0)
-        {
-            return string.Join(" ", update.TextOutputs).Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(update.Description))
-        {
-            return update.Description.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(update.SubagentPrompt))
-        {
-            return $"Prompt: {update.SubagentPrompt.Trim()}";
-        }
-
-        if (!string.IsNullOrWhiteSpace(update.Status))
-        {
-            return $"status: {update.Status}";
-        }
-
-        return null;
-    }
-
-    private static string? BuildChildToolTraceLine(AcpToolCallUpdate update)
-    {
-        var toolLabel = update.Title ?? update.Name ?? update.Kind;
-        var target = ResolveToolTarget(update);
-        if (!string.IsNullOrWhiteSpace(toolLabel))
-        {
-            var status = string.IsNullOrWhiteSpace(update.Status) ? string.Empty : $" [{update.Status}]";
-            return string.IsNullOrWhiteSpace(target)
-                ? $"• {toolLabel}{status}"
-                : $"• {toolLabel} {target}{status}";
-        }
-
-        if (!string.IsNullOrWhiteSpace(update.StdoutDelta))
-        {
-            return update.StdoutDelta.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(update.Description))
-        {
-            return update.Description.Trim();
-        }
-
-        return null;
     }
 
     private static string BuildToolSpillKey(string stepId) => $"tool-{stepId}.log";
 
-    private void UpsertBackgroundShellOnUi(AwBackgroundShellItem item)
+    private void StopBackgroundWorkOnUi()
     {
-        var existing = _state.ActivityTray.BackgroundShells.FirstOrDefault(s => string.Equals(s.Id, item.Id, StringComparison.Ordinal));
-        if (existing is not null)
-        {
-            var idx = _state.ActivityTray.BackgroundShells.IndexOf(existing);
-            _state.ActivityTray.BackgroundShells[idx] = item;
-        }
-        else
-        {
-            _state.ActivityTray.BackgroundShells.Insert(0, item);
-        }
-
-        _state.ActivityTray.NotifyDerivedChanged();
+        OnBackgroundWorkLost?.Invoke();
+        _backgroundShells.SettleForSessionEnd();
+        _state.ActivityTray.StopBackgroundWork();
     }
 
     private void SyncWorkflowTasksOnUi(IReadOnlyList<AcpPlanEntry> entries)
@@ -3896,16 +4317,16 @@ public sealed class AwAgentTurnBridge : IDisposable
 
                     var normalizedPath = diff.Path.Trim();
                     var pathKey = OperatingSystem.IsLinux() ? normalizedPath : normalizedPath.ToLowerInvariant();
-                    var (added, removed) = CountDiffLines(diff);
-                    var status = string.IsNullOrEmpty(diff.OldText) && !string.IsNullOrEmpty(diff.NewText)
-                        ? "A"
-                        : (!string.IsNullOrEmpty(diff.OldText) && string.IsNullOrEmpty(diff.NewText) ? "D" : "M");
                     var boundedOriginal = diff.OldText is { Length: > MaxToolDiffTextChars }
                         ? diff.OldText[..MaxToolDiffTextChars]
                         : diff.OldText;
                     var boundedModified = diff.NewText is { Length: > MaxToolDiffTextChars }
                         ? diff.NewText[..MaxToolDiffTextChars]
                         : diff.NewText;
+                    var (added, removed) = CountDiffLines(diff.GitPatch, boundedOriginal, boundedModified);
+                    var status = string.IsNullOrEmpty(diff.OldText) && !string.IsNullOrEmpty(diff.NewText)
+                        ? "A"
+                        : (!string.IsNullOrEmpty(diff.OldText) && string.IsNullOrEmpty(diff.NewText) ? "D" : "M");
                     impactedDiffs.Add(new HydratedImpactedDiff(
                         StepId: step.Id,
                         PathKey: pathKey,
@@ -3918,12 +4339,17 @@ public sealed class AwAgentTurnBridge : IDisposable
                         RecordDetail: true));
                 }
             }
+
+            if (update.Images.Count > 0)
+            {
+                ApplyToolImagesOnUi(step, update.Images);
+            }
         }
 
         for (var i = 0; i < events.Count; i++)
         {
             var evt = events[i];
-            if (!string.IsNullOrWhiteSpace(evt.SessionId) && _subagentChildSessions.ContainsKey(evt.SessionId))
+            if (!string.IsNullOrWhiteSpace(evt.SessionId) && _subagents.IsKnownChildSession(evt.SessionId))
             {
                 continue;
             }
@@ -4146,6 +4572,9 @@ public sealed class AwAgentTurnBridge : IDisposable
                 _state.Messages.Clear();
                 _impactedDiffStats.Clear();
                 _impactedFileDetails.Clear();
+                _pendingHiddenToolDiffs.Clear();
+                _pendingHiddenToolOutputs.Clear();
+                _impactedStatsDirtyWhileHidden = false;
             }
 
             foreach (var msg in materialization.Messages)
@@ -4335,7 +4764,7 @@ public sealed class AwAgentTurnBridge : IDisposable
             {
                 if (TryMapAgentPermissionToUiId(permOpt.CurrentValue, out var uiPerm))
                 {
-                    _state.Composer.SelectPermission(uiPerm);
+                    ApplyReportedPermissionOnUi(uiPerm, permOpt, modeOpt, modes);
                 }
             }
 
@@ -4356,7 +4785,9 @@ public sealed class AwAgentTurnBridge : IDisposable
             if (modeOpt is { Options.Count: > 0 })
             {
                 var allModesArePermission = permValues is { Count: > 0 }
-                    && modeOpt.Options.All(m => permValues.Contains(m.Value));
+                    && modeOpt.Options.Any(m => permValues.Contains(m.Value))
+                    && modeOpt.Options.All(m => permValues.Contains(m.Value)
+                        || m.Value.StartsWith("permission-profile:", StringComparison.OrdinalIgnoreCase));
                 var allModesAreEffort = effortValues is { Count: > 0 }
                     && modeOpt.Options.All(m => IsEffortDuplicate(m.Value, m.Name));
 
@@ -4367,7 +4798,7 @@ public sealed class AwAgentTurnBridge : IDisposable
                     if (permOpt is null && !string.IsNullOrWhiteSpace(modeOpt.CurrentValue)
                         && TryMapAgentPermissionToUiId(modeOpt.CurrentValue, out var uiPerm))
                     {
-                        _state.Composer.SelectPermission(uiPerm);
+                        ApplyReportedPermissionOnUi(uiPerm, permOpt, modeOpt, modes);
                     }
                 }
                 else if (allModesAreEffort)
@@ -4402,7 +4833,7 @@ public sealed class AwAgentTurnBridge : IDisposable
                     if (permOpt is null && !string.IsNullOrWhiteSpace(modes.CurrentModeId)
                         && TryMapAgentPermissionToUiId(modes.CurrentModeId, out var uiPerm))
                     {
-                        _state.Composer.SelectPermission(uiPerm);
+                        ApplyReportedPermissionOnUi(uiPerm, permOpt, modeOpt, modes);
                     }
                 }
                 else if (allModesAreEffort)
@@ -4434,31 +4865,27 @@ public sealed class AwAgentTurnBridge : IDisposable
             {
                 ModelConfigId = modelOpt.Id;
                 HasLiveSessionModels = true;
-                var currentModelId = string.IsNullOrWhiteSpace(modelOpt.CurrentValue)
-                    ? modelOpt.Options[0].Value
-                    : modelOpt.CurrentValue;
                 ReplaceActiveEngineModelsOnUi(
                     modelOpt.Options.Select(static o => (
                         Id: o.Value,
                         Label: string.IsNullOrWhiteSpace(o.Name) ? o.Value : o.Name,
                         o.Description,
                         Meta: o.GroupName)),
-                    currentModelId);
+                    modelOpt.CurrentValue,
+                    isInitialStart);
             }
             else if (models is { AvailableModels.Count: > 0 })
             {
                 ModelConfigId = null;
                 HasLiveSessionModels = true;
-                var currentModelId = string.IsNullOrWhiteSpace(models.CurrentModelId)
-                    ? models.AvailableModels[0].ModelId
-                    : models.CurrentModelId;
                 ReplaceActiveEngineModelsOnUi(
                     models.AvailableModels.Select(static m => (
                         Id: m.ModelId,
                         Label: string.IsNullOrWhiteSpace(m.Name) ? m.ModelId : m.Name,
                         m.Description,
                         Meta: (string?)null)),
-                    currentModelId);
+                    models.CurrentModelId,
+                    isInitialStart);
             }
 
             // 3. Effort / thought_level slider
@@ -4472,10 +4899,14 @@ public sealed class AwAgentTurnBridge : IDisposable
 
                 if (effortOpt.Options.Count > 0)
                 {
+                    var sortedOptions = Octopus.Agents.Providers.ModelEffortInference.SortByEffortRank(
+                        effortOpt.Options,
+                        static o => o.Value,
+                        static o => o.Name);
                     var selectedIdx = 0;
-                    for (var i = 0; i < effortOpt.Options.Count; i++)
+                    for (var i = 0; i < sortedOptions.Count; i++)
                     {
-                        var opt = effortOpt.Options[i];
+                        var opt = sortedOptions[i];
                         var label = string.IsNullOrWhiteSpace(opt.Name) ? opt.Value : opt.Name;
                         _effortOptionValues.Add(opt.Value);
                         _state.Composer.EffortLabels.Add(label);
@@ -4488,7 +4919,7 @@ public sealed class AwAgentTurnBridge : IDisposable
 
                     _state.Composer.SelectedEffortIndex = selectedIdx;
                     _state.Composer.EnginePicker.EffortIndex = selectedIdx;
-                    _state.Composer.ShowEffortSelector = effortOpt.Options.Count > 1;
+                    _state.Composer.ShowEffortSelector = sortedOptions.Count > 1;
                 }
                 else
                 {
@@ -4611,10 +5042,87 @@ public sealed class AwAgentTurnBridge : IDisposable
         _state.Composer.ShowModeSelector = _state.Composer.ModeChoices.Count > 1;
     }
 
+    internal static bool IsManagedProviderBackendRef(string? backendRef) =>
+        !string.IsNullOrWhiteSpace(backendRef)
+        && (AgentBackendRefs.TryParseProvider(backendRef, out _)
+            || AgentBackendRefs.TryParseTunnel(backendRef, out _));
+
+    private bool IsManagedProviderBackendActive() =>
+        IsManagedProviderBackend?.Invoke() == true
+        || IsManagedProviderBackendRef(_state.Composer.RunningBackendRef);
+
+    private bool ShouldSyncSelectedEngineId(bool isInitialStart) =>
+        isInitialStart
+        || string.IsNullOrWhiteSpace(_state.Composer.EnginePicker.SelectedEngineId)
+        || !_state.Composer.EnginePicker.Engines.Any(e =>
+            string.Equals(e.Id, _state.Composer.EnginePicker.SelectedEngineId, StringComparison.OrdinalIgnoreCase));
+
+    private void ApplyMatchedActiveModelOnUi(AwEngineModelItem matched, bool isInitialStart)
+    {
+        _state.Composer.SelectedModelId = matched.Id;
+        _state.Composer.SelectedModelLabel = matched.Label;
+        _state.Composer.SelectedModelIconKey = matched.ModelIconKey ?? _state.AgentId;
+        if (ShouldSyncSelectedEngineId(isInitialStart))
+        {
+            _state.Composer.EnginePicker.SelectedEngineId = _state.AgentId;
+        }
+
+        _state.Composer.EnginePicker.SelectModel(matched.Id, _state.AgentId);
+        if (string.Equals(_state.Composer.EnginePicker.SelectedEngineId, _state.AgentId, StringComparison.OrdinalIgnoreCase))
+        {
+            _state.Composer.EnginePicker.PreviewEffortModelLabel = matched.Label;
+            _state.Composer.EnginePicker.PreviewEffortModelIconKey = matched.ModelIconKey ?? _state.AgentId;
+        }
+
+        _state.Composer.ShowModelSelector = true;
+    }
+
     private void ReplaceActiveEngineModelsOnUi(
         IEnumerable<(string Id, string Label, string? Description, string? Meta)> items,
-        string currentModelId)
+        string? currentModelId,
+        bool isInitialStart)
     {
+        var existingSelectedModelId = _state.Composer.SelectedModelId?.Trim();
+        var hasExistingSelectedModel = !string.IsNullOrWhiteSpace(existingSelectedModelId);
+        var hasPendingSelection = HasPendingModelSelection?.Invoke() == true;
+        var isManagedProvider = IsManagedProviderBackendActive();
+        var hasExistingActiveEngineModels = _state.Composer.EnginePicker.Models.Any(
+            m => string.Equals(m.EngineId, _state.AgentId, StringComparison.OrdinalIgnoreCase));
+
+        // When running on a managed provider or tunnel backend whose model catalog is already populated,
+        // adapter-reported static model lists must not wipe the provider catalog or revert SelectedModelId.
+        if (isManagedProvider && hasExistingActiveEngineModels)
+        {
+            if (!hasExistingSelectedModel && !hasPendingSelection && !string.IsNullOrWhiteSpace(currentModelId))
+            {
+                var existingMatch = _state.Composer.EnginePicker.Models.FirstOrDefault(m =>
+                    string.Equals(m.EngineId, _state.AgentId, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(m.Id, currentModelId, StringComparison.OrdinalIgnoreCase));
+                if (existingMatch is not null)
+                {
+                    ApplyMatchedActiveModelOnUi(existingMatch, isInitialStart);
+                }
+            }
+
+            _state.Composer.ShowModelSelector = true;
+            return;
+        }
+
+        var itemList = new List<(string Id, string Label, string? Description, string? Meta)>();
+        foreach (var item in items)
+        {
+            if (!string.IsNullOrWhiteSpace(item.Id))
+            {
+                itemList.Add(item);
+            }
+        }
+
+        var existingIsCustomModel = hasExistingSelectedModel
+            && !itemList.Any(i => string.Equals(i.Id, existingSelectedModelId, StringComparison.OrdinalIgnoreCase));
+        var preserveExistingSelection = hasPendingSelection
+            || (hasExistingSelectedModel && isManagedProvider && (!isInitialStart || hasExistingActiveEngineModels))
+            || (!isInitialStart && existingIsCustomModel);
+
         var pinnedIds = new HashSet<string>(StringComparer.Ordinal);
         for (var i = _state.Composer.EnginePicker.Models.Count - 1; i >= 0; i--)
         {
@@ -4630,17 +5138,20 @@ public sealed class AwAgentTurnBridge : IDisposable
             }
         }
 
+        var desiredModelId = preserveExistingSelection
+            ? existingSelectedModelId
+            : currentModelId?.Trim();
+
         var insertIndex = 0;
         AwEngineModelItem? matched = null;
-        foreach (var (id, label, description, meta) in items)
+        foreach (var (id, label, description, meta) in itemList)
         {
-            if (string.IsNullOrWhiteSpace(id))
-            {
-                continue;
-            }
-
-            var selected = string.Equals(id, currentModelId, StringComparison.Ordinal);
+            var selected = !string.IsNullOrWhiteSpace(desiredModelId)
+                && string.Equals(id, desiredModelId, StringComparison.OrdinalIgnoreCase);
             var iconKey = ModelIcons.KeyFor(id) ?? ModelIcons.KeyFor(label) ?? _state.AgentId;
+            var isPinned = IsModelPinned is not null
+                ? IsModelPinned(_state.AgentId, id)
+                : pinnedIds.Contains(id);
             var modelItem = new AwEngineModelItem(
                 Id: id,
                 EngineId: _state.AgentId,
@@ -4648,7 +5159,7 @@ public sealed class AwAgentTurnBridge : IDisposable
                 Description: description,
                 Meta: meta,
                 ModelIconKey: iconKey,
-                IsPinned: pinnedIds.Contains(id),
+                IsPinned: isPinned,
                 IsSelected: selected);
             _state.Composer.EnginePicker.Models.Insert(insertIndex++, modelItem);
             if (selected)
@@ -4657,19 +5168,54 @@ public sealed class AwAgentTurnBridge : IDisposable
             }
         }
 
+        if (preserveExistingSelection)
+        {
+            if (matched is not null)
+            {
+                _state.Composer.EnginePicker.SelectModel(matched.Id, _state.AgentId);
+            }
+
+            if (insertIndex > 0)
+            {
+                _state.Composer.ShowModelSelector = true;
+            }
+
+            return;
+        }
+
         if (matched is null && insertIndex > 0)
         {
+            var reportedModelId = currentModelId?.Trim();
+            if (!string.IsNullOrWhiteSpace(reportedModelId))
+            {
+                _state.Composer.SelectedModelId = reportedModelId;
+                _state.Composer.SelectedModelLabel = reportedModelId;
+                _state.Composer.SelectedModelIconKey = ModelIcons.KeyFor(reportedModelId) ?? _state.AgentId;
+                if (ShouldSyncSelectedEngineId(isInitialStart))
+                {
+                    _state.Composer.EnginePicker.SelectedEngineId = _state.AgentId;
+                }
+
+                if (string.Equals(_state.Composer.EnginePicker.SelectedEngineId, _state.AgentId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _state.Composer.EnginePicker.PreviewEffortModelLabel = reportedModelId;
+                    _state.Composer.EnginePicker.PreviewEffortModelIconKey = _state.Composer.SelectedModelIconKey;
+                }
+
+                _state.Composer.ShowModelSelector = true;
+                return;
+            }
+
             matched = _state.Composer.EnginePicker.Models[0];
             _state.Composer.EnginePicker.Models[0] = matched with { IsSelected = true };
         }
 
         if (matched is not null)
         {
-            _state.Composer.SelectedModelId = matched.Id;
-            _state.Composer.SelectedModelLabel = matched.Label;
-            _state.Composer.SelectedModelIconKey = matched.ModelIconKey ?? _state.AgentId;
-            _state.Composer.EnginePicker.SelectedEngineId = _state.AgentId;
-            _state.Composer.EnginePicker.SelectModel(matched.Id);
+            ApplyMatchedActiveModelOnUi(matched, isInitialStart);
+        }
+        else if (insertIndex > 0)
+        {
             _state.Composer.ShowModelSelector = true;
         }
     }
@@ -4709,7 +5255,8 @@ public sealed class AwAgentTurnBridge : IDisposable
 
     private void ApplyTokenUsageOnUi(AcpUsage usage)
     {
-        var total = usage.TotalTokens > 0 ? usage.TotalTokens : usage.InputTokens + usage.OutputTokens;
+        var metrics = AcpUsageMetrics.Analyze(usage);
+        var total = usage.TotalTokens > 0 ? usage.TotalTokens : metrics.NormalizedTotalTokens;
         if (usage.InputTokens > 0)
         {
             _state.SessionInputTokens = usage.InputTokens;
@@ -4742,12 +5289,11 @@ public sealed class AwAgentTurnBridge : IDisposable
             var cachedReadText = FormatTokenCount(usage.CachedReadTokens.Value);
             _state.Composer.CacheUsageText = $"Cache {cachedReadText}";
             _state.Composer.TelemetryCacheReadText = cachedReadText;
-            var denom = usage.InputTokens + usage.CachedReadTokens.Value;
-            if (denom > 0)
-            {
-                var hitPct = usage.CachedReadTokens.Value * 100.0 / denom;
-                _state.Composer.TelemetryCacheHitText = $"{hitPct:0.#}%";
-            }
+        }
+
+        if (metrics.CacheHitRate is { } hitRate)
+        {
+            _state.Composer.TelemetryCacheHitText = FormatCacheHitPercent(hitRate);
         }
 
         if (usage.CachedWriteTokens is > 0)
@@ -4756,6 +5302,78 @@ public sealed class AwAgentTurnBridge : IDisposable
             _state.Composer.TelemetryCacheWriteText = FormatTokenCount(usage.CachedWriteTokens.Value);
         }
     }
+
+    private void ApplyTelemetrySnapshotOnUi(SessionTelemetrySnapshot snapshot)
+    {
+        if (snapshot.TotalInputTokens > 0)
+        {
+            _state.SessionInputTokens = snapshot.TotalInputTokens;
+        }
+
+        if (snapshot.TotalOutputTokens > 0)
+        {
+            _state.SessionOutputTokens = snapshot.TotalOutputTokens;
+        }
+
+        if (snapshot.TotalCachedReadTokens > 0)
+        {
+            _state.SessionCacheReadTokens = snapshot.TotalCachedReadTokens;
+            _state.Composer.CacheUsageText = $"Cache {FormatTokenCount(snapshot.TotalCachedReadTokens)}";
+        }
+
+        if (snapshot.TotalCachedWriteTokens > 0)
+        {
+            _state.SessionCacheWriteTokens = snapshot.TotalCachedWriteTokens;
+        }
+
+        if (snapshot.TotalTokens > 0)
+        {
+            _state.SessionTotalTokens = snapshot.TotalTokens;
+        }
+
+        if (snapshot.CacheHitRate is { } cacheHitRate)
+        {
+            _state.Composer.TelemetryCacheHitText = FormatCacheHitPercent(cacheHitRate);
+        }
+
+        _state.Composer.TelemetrySessionCacheHitText = snapshot.TurnCount > 1 && snapshot.SessionCacheHitRate is { } sessionCacheHitRate
+            ? FormatCacheHitPercent(sessionCacheHitRate)
+            : string.Empty;
+
+        var showSplit = snapshot.TurnCount > 1 && snapshot.LastTotalTokens > 0;
+        if (snapshot.TotalInputTokens > 0 || snapshot.LastInputTokens > 0)
+        {
+            _state.Composer.TelemetryInputTokensText = FormatTotalOrSplitTokens(snapshot.TotalInputTokens, snapshot.LastInputTokens, showSplit);
+        }
+
+        if (snapshot.TotalOutputTokens > 0 || snapshot.LastOutputTokens > 0)
+        {
+            _state.Composer.TelemetryOutputTokensText = FormatTotalOrSplitTokens(snapshot.TotalOutputTokens, snapshot.LastOutputTokens, showSplit);
+        }
+
+        if (snapshot.TotalThoughtTokens > 0 || snapshot.LastThoughtTokens > 0)
+        {
+            _state.Composer.TelemetryThoughtTokensText = FormatTotalOrSplitTokens(snapshot.TotalThoughtTokens, snapshot.LastThoughtTokens, showSplit);
+        }
+
+        if (snapshot.TotalCachedReadTokens > 0 || snapshot.LastCachedReadTokens > 0)
+        {
+            _state.Composer.TelemetryCacheReadText = FormatTotalOrSplitTokens(snapshot.TotalCachedReadTokens, snapshot.LastCachedReadTokens, showSplit);
+        }
+
+        if (snapshot.TotalCachedWriteTokens > 0 || snapshot.LastCachedWriteTokens > 0)
+        {
+            _state.Composer.TelemetryCacheWriteText = FormatTotalOrSplitTokens(snapshot.TotalCachedWriteTokens, snapshot.LastCachedWriteTokens, showSplit);
+        }
+    }
+
+    private static string FormatCacheHitPercent(double rate) =>
+        string.Create(CultureInfo.InvariantCulture, $"{Math.Clamp(rate, 0.0, 1.0) * 100.0:0.#}%");
+
+    private static string FormatTotalOrSplitTokens(long totalTokens, long lastTurnTokens, bool showSplit) =>
+        showSplit
+            ? $"{FormatTokenCount(totalTokens)} / {FormatTokenCount(lastTurnTokens)}"
+            : FormatTokenCount(totalTokens > 0 ? totalTokens : lastTurnTokens);
 
     private void RecordImpactedDiffsOnUi(string stepId, IReadOnlyList<AcpToolDiff> diffs)
     {
@@ -4770,23 +5388,93 @@ public sealed class AwAgentTurnBridge : IDisposable
 
             var normalizedPath = diff.Path.Trim();
             var pathKey = OperatingSystem.IsLinux() ? normalizedPath : normalizedPath.ToLowerInvariant();
-            var (added, removed) = CountDiffLines(diff);
-            var key = (stepId, pathKey);
-            _impactedDiffStats[key] = (added, removed);
-
-            var status = string.IsNullOrEmpty(diff.OldText) && !string.IsNullOrEmpty(diff.NewText)
-                ? "A"
-                : (!string.IsNullOrEmpty(diff.OldText) && string.IsNullOrEmpty(diff.NewText) ? "D" : "M");
             var boundedOriginal = diff.OldText is { Length: > MaxToolDiffTextChars }
                 ? diff.OldText[..MaxToolDiffTextChars]
                 : diff.OldText;
             var boundedModified = diff.NewText is { Length: > MaxToolDiffTextChars }
                 ? diff.NewText[..MaxToolDiffTextChars]
                 : diff.NewText;
+            var (added, removed) = CountDiffLines(diff.GitPatch, boundedOriginal, boundedModified);
+            var key = (stepId, pathKey);
+            _impactedDiffStats[key] = (added, removed);
+
+            var status = string.IsNullOrEmpty(diff.OldText) && !string.IsNullOrEmpty(diff.NewText)
+                ? "A"
+                : (!string.IsNullOrEmpty(diff.OldText) && string.IsNullOrEmpty(diff.NewText) ? "D" : "M");
             RecordImpactedFileDetailOnUi(pathKey, normalizedPath, status, boundedOriginal, boundedModified);
         }
 
-        RefreshImpactedStatsOnUi(pathComparer);
+        if (_state.IsHostVisible)
+        {
+            _impactedStatsDirtyWhileHidden = false;
+            RefreshImpactedStatsOnUi(pathComparer);
+        }
+        else
+        {
+            _impactedStatsDirtyWhileHidden = true;
+        }
+    }
+
+    private static AcpToolDiff BoundDiffForRetention(AcpToolDiff diff)
+    {
+        var boundedOld = diff.OldText is { Length: > MaxToolDiffTextChars } oldText
+            ? oldText[..MaxToolDiffTextChars]
+            : diff.OldText;
+        var boundedNew = diff.NewText is { Length: > MaxToolDiffTextChars } newText
+            ? newText[..MaxToolDiffTextChars]
+            : diff.NewText;
+        if (ReferenceEquals(boundedOld, diff.OldText) && ReferenceEquals(boundedNew, diff.NewText))
+        {
+            return diff;
+        }
+
+        return new AcpToolDiff
+        {
+            Path = diff.Path,
+            OldText = boundedOld,
+            NewText = boundedNew,
+            GitPatch = diff.GitPatch,
+            Operation = diff.Operation,
+        };
+    }
+
+    private void FlushDeferredHiddenToolOutputsOnUi()
+    {
+        if (_pendingHiddenToolOutputs.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var (stepId, step) in _pendingHiddenToolOutputs)
+        {
+            if (_activeToolOutputBuffers.TryGetValue(stepId, out var outBuf))
+            {
+                step.TerminalOutput = outBuf.ToString();
+            }
+        }
+
+        _pendingHiddenToolOutputs.Clear();
+    }
+
+    private void FlushDeferredHiddenUiUpdatesOnUi()
+    {
+        FlushDeferredHiddenToolOutputsOnUi();
+
+        if (_pendingHiddenToolDiffs.Count > 0)
+        {
+            foreach (var (_, entry) in _pendingHiddenToolDiffs)
+            {
+                ApplyDiffToToolStep(entry.Step, entry.Diff);
+            }
+
+            _pendingHiddenToolDiffs.Clear();
+        }
+
+        if (_impactedStatsDirtyWhileHidden)
+        {
+            _impactedStatsDirtyWhileHidden = false;
+            RefreshImpactedStatsOnUi();
+        }
     }
 
     private void RecordImpactedFileDetailOnUi(
@@ -4920,6 +5608,90 @@ public sealed class AwAgentTurnBridge : IDisposable
         }
     }
 
+    internal string? GetReportedNativePermissionMode()
+    {
+        if (!string.IsNullOrWhiteSpace(PermissionConfigId))
+        {
+            var opt = _lastConfigOptions.FirstOrDefault(c =>
+                string.Equals(c.Id, PermissionConfigId, StringComparison.OrdinalIgnoreCase));
+            return string.IsNullOrWhiteSpace(opt?.CurrentValue) ? null : opt.CurrentValue;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_lastSessionModes?.CurrentModeId))
+        {
+            return _lastSessionModes.CurrentModeId;
+        }
+
+        var modeOpt = _lastConfigOptions.FirstOrDefault(static c =>
+            string.Equals(c.Category, "mode", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(c.Id, "mode", StringComparison.OrdinalIgnoreCase));
+        return string.IsNullOrWhiteSpace(modeOpt?.CurrentValue) ? null : modeOpt.CurrentValue;
+    }
+
+    private void ApplyReportedPermissionOnUi(
+        string uiPermissionId,
+        AcpSessionConfigOption? permOpt,
+        AcpSessionConfigOption? modeOpt,
+        AcpSessionModeState? modes)
+    {
+        var currentNormalized = NormalizePermissionMode(_state.Composer.SelectedPermissionId);
+        var reportedNormalized = NormalizePermissionMode(uiPermissionId);
+        if (_agentDefinition.KeepsPermissionSelection(currentNormalized, reportedNormalized)
+            || (string.Equals(reportedNormalized, PermissionModes.Default, StringComparison.OrdinalIgnoreCase)
+                && IsClientSidePermissionMode(currentNormalized, permOpt, modeOpt, modes)))
+        {
+            return;
+        }
+
+        _state.Composer.SelectPermission(uiPermissionId);
+    }
+
+    private bool IsClientSidePermissionMode(
+        string permissionMode,
+        AcpSessionConfigOption? permOpt,
+        AcpSessionConfigOption? modeOpt,
+        AcpSessionModeState? modes)
+    {
+        var isClientOnlyCandidate = string.Equals(permissionMode, PermissionModes.Full, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(permissionMode, PermissionModes.DontAsk, StringComparison.OrdinalIgnoreCase);
+        if (!isClientOnlyCandidate)
+        {
+            return false;
+        }
+
+        var permMap = _agentDefinition?.Acp?.PermissionModes;
+        if (permMap is { Count: > 0 })
+        {
+            return !permMap.TryGetValue(permissionMode, out var wireValue)
+                || string.IsNullOrWhiteSpace(wireValue);
+        }
+
+        // Without a catalog permissionModes map, treat full/dontAsk as client-side when the adapter does not advertise it.
+        var uiCandidate = ToUiPermissionId(permissionMode);
+        if (permOpt is { Options.Count: > 0 })
+        {
+            return !permOpt.Options.Any(o =>
+                string.Equals(NormalizePermissionMode(o.Value), permissionMode, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(o.Value, uiCandidate, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (modeOpt is { Options.Count: > 0 })
+        {
+            return !modeOpt.Options.Any(o =>
+                string.Equals(NormalizePermissionMode(o.Value), permissionMode, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(o.Value, uiCandidate, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (modes is { AvailableModes.Count: > 0 })
+        {
+            return !modes.AvailableModes.Any(m =>
+                string.Equals(NormalizePermissionMode(m.Id), permissionMode, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(m.Id, uiCandidate, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return false;
+    }
+
     private bool TryMapAgentPermissionToUiId(string agentPermissionValue, out string uiPermissionId)
     {
         if (_agentDefinition?.Acp?.PermissionModes is { Count: > 0 } permMap)
@@ -4958,7 +5730,7 @@ public sealed class AwAgentTurnBridge : IDisposable
             _ => "default",
         };
 
-    private static string FormatTokenCount(long tokens)
+    internal static string FormatTokenCount(long tokens)
     {
         if (tokens >= 1_000_000)
         {
@@ -4973,24 +5745,24 @@ public sealed class AwAgentTurnBridge : IDisposable
         return $"{tokens.ToString(CultureInfo.InvariantCulture)} tok";
     }
 
-    private static (int Added, int Removed) CountDiffLines(AcpToolDiff diff)
+    private static (int Added, int Removed) CountDiffLines(string? gitPatch, string? boundedOldText, string? boundedNewText)
     {
         var added = 0;
         var removed = 0;
-        if (!string.IsNullOrWhiteSpace(diff.GitPatch))
+        if (!string.IsNullOrWhiteSpace(gitPatch))
         {
-            foreach (var raw in diff.GitPatch.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+            foreach (var raw in gitPatch.AsSpan().EnumerateLines())
             {
                 if (raw.StartsWith("+++", StringComparison.Ordinal) || raw.StartsWith("---", StringComparison.Ordinal))
                 {
                     continue;
                 }
 
-                if (raw.StartsWith('+'))
+                if (raw.Length > 0 && raw[0] == '+')
                 {
                     added++;
                 }
-                else if (raw.StartsWith('-'))
+                else if (raw.Length > 0 && raw[0] == '-')
                 {
                     removed++;
                 }
@@ -4999,9 +5771,9 @@ public sealed class AwAgentTurnBridge : IDisposable
             return (added, removed);
         }
 
-        if (!string.IsNullOrEmpty(diff.OldText) && !string.IsNullOrEmpty(diff.NewText))
+        if (!string.IsNullOrEmpty(boundedOldText) && !string.IsNullOrEmpty(boundedNewText))
         {
-            var hunks = GitLineDiff.ComputeHunks(diff.OldText, diff.NewText);
+            var hunks = GitLineDiff.ComputeHunks(boundedOldText, boundedNewText);
             foreach (var hunk in hunks)
             {
                 switch (hunk.Kind)
@@ -5022,17 +5794,31 @@ public sealed class AwAgentTurnBridge : IDisposable
             return (added, removed);
         }
 
-        if (!string.IsNullOrEmpty(diff.OldText))
+        if (!string.IsNullOrEmpty(boundedOldText))
         {
-            removed = diff.OldText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Length;
+            removed = CountNewlineDelimitedLines(boundedOldText);
         }
 
-        if (!string.IsNullOrEmpty(diff.NewText))
+        if (!string.IsNullOrEmpty(boundedNewText))
         {
-            added = diff.NewText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Length;
+            added = CountNewlineDelimitedLines(boundedNewText);
         }
 
         return (added, removed);
+    }
+
+    private static int CountNewlineDelimitedLines(string text)
+    {
+        var lines = 1;
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\n')
+            {
+                lines++;
+            }
+        }
+
+        return lines;
     }
 
     private void ApplyCommandsOnUi(IReadOnlyList<AcpAvailableCommand> commands)
@@ -5117,60 +5903,68 @@ public sealed class AwAgentTurnBridge : IDisposable
 
         RunOnUiSync(() =>
         {
-            if (_disposed || _activeAssistantItem is not { IsStreaming: true } active)
+            if (_disposed)
             {
                 return;
             }
 
-            if (_hasUnflushedThinking && _activeThinkingBuffer is { Length: > 0 } thinking)
-            {
-                _lastThinkingFlushTimestamp = _timeProvider.GetTimestamp();
-                _hasUnflushedThinking = false;
-                active.ThinkingText = thinking.ToString();
-            }
-
             var pushedBacklog = false;
-            if (active.ActiveMarkdownStream is { } existingStream)
+            if (_activeAssistantItem is { IsStreaming: true } active)
             {
-                if (_pendingHiddenMarkdownDelta is { Length: > 0 } delta)
+                if (_hasUnflushedThinking && _activeThinkingBuffer is { Length: > 0 } thinking)
                 {
-                    if (delta.Length <= MaxWarmDeltaPushChars)
+                    _lastThinkingFlushTimestamp = _timeProvider.GetTimestamp();
+                    _hasUnflushedThinking = false;
+                    active.ThinkingText = thinking.ToString();
+                }
+
+                if (active.ActiveMarkdownStream is { } existingStream)
+                {
+                    if (_pendingHiddenMarkdownDelta is { Length: > 0 } delta)
                     {
-                        try
+                        if (delta.Length <= MaxWarmDeltaPushChars)
                         {
-                            existingStream.Push(delta.ToString());
-                            delta.Clear();
-                            pushedBacklog = true;
+                            try
+                            {
+                                existingStream.Push(delta.ToString());
+                                delta.Clear();
+                                pushedBacklog = true;
+                            }
+                            catch (ArgumentOutOfRangeException)
+                            {
+                                ReplaceActiveStreamWithCatchupOnUi(active, existingStream);
+                                pushedBacklog = true;
+                            }
                         }
-                        catch (ArgumentOutOfRangeException)
+                        else
                         {
+                            // Large hidden delta: replace with an instant catch-up stream seeded from the full buffer
+                            // rather than dumping thousands of chars into a smooth StreamPacer.
                             ReplaceActiveStreamWithCatchupOnUi(active, existingStream);
                             pushedBacklog = true;
                         }
                     }
-                    else
+                }
+                else if (active.ActiveMarkdownSegment is not null)
+                {
+                    var backlog = ActiveSegmentBacklog();
+                    var resumedStream = AwMarkdownServicesFactory.CreateStream(_markdownServices, smooth: backlog is null);
+                    _ownedStreams.Add(resumedStream);
+                    if (backlog is not null)
                     {
-                        // Large hidden delta: replace with an instant catch-up stream seeded from the full buffer
-                        // rather than dumping thousands of chars into a smooth StreamPacer.
-                        ReplaceActiveStreamWithCatchupOnUi(active, existingStream);
+                        resumedStream.Push(backlog);
                         pushedBacklog = true;
                     }
-                }
-            }
-            else if (active.ActiveMarkdownSegment is not null)
-            {
-                var backlog = ActiveSegmentBacklog();
-                var resumedStream = AwMarkdownServicesFactory.CreateStream(_markdownServices, smooth: backlog is null);
-                _ownedStreams.Add(resumedStream);
-                if (backlog is not null)
-                {
-                    resumedStream.Push(backlog);
-                    pushedBacklog = true;
-                }
 
-                _pendingHiddenMarkdownDelta?.Clear();
-                active.SetActiveMarkdownStream(resumedStream);
+                    _pendingHiddenMarkdownDelta?.Clear();
+                    active.SetActiveMarkdownStream(resumedStream);
+                }
             }
+
+            // Drain any hidden-throttled queue items now that the stream backlog is caught up (preserving FIFO order),
+            // then flush deferred tool stdout/diffs and impacted file stats in one batch.
+            DrainEventQueueOnUi();
+            FlushDeferredHiddenUiUpdatesOnUi();
 
             if (pushedBacklog)
             {
@@ -5283,6 +6077,8 @@ public sealed class AwAgentTurnBridge : IDisposable
         }
 
         item.CompleteSegments(turnDuration);
+        item.ClearLiveNotice();
+        _showingRetryStatusText = false;
         item.IsStreaming = false;
         if (item.WorkGroupStartedAtUtc is { } wgStart && string.IsNullOrWhiteSpace(item.WorkGroupDurationText))
         {
@@ -5317,6 +6113,12 @@ public sealed class AwAgentTurnBridge : IDisposable
             }
         }
 
+        FlushDeferredHiddenToolOutputsOnUi();
+        if (_state.IsHostVisible || _dispatcher is null)
+        {
+            FlushDeferredHiddenUiUpdatesOnUi();
+        }
+
         _activeAssistantItem = null;
         _activeMarkdownBuffer = null;
         _activeSegmentStart = 0;
@@ -5326,6 +6128,21 @@ public sealed class AwAgentTurnBridge : IDisposable
         _hasUnflushedThinking = false;
         _activeToolOutputBuffers.Clear();
         _toolStartTimestamps.Clear();
+    }
+
+    private void ClearLiveNoticeOnUi(bool restoreThinkingStatus = true)
+    {
+        _activeAssistantItem?.ClearLiveNotice();
+        if (!_showingRetryStatusText)
+        {
+            return;
+        }
+
+        _showingRetryStatusText = false;
+        if (restoreThinkingStatus && _state.IsBusy)
+        {
+            _state.StatusText = AppLangResources.Get(AppLangResourceKind.AgentGuiStatusThinking);
+        }
     }
 
     private void PruneCompletedStreamsOnUi()
@@ -5507,7 +6324,17 @@ public sealed class AwAgentTurnBridge : IDisposable
 
     private void RunOnUiSync(Action action)
     {
-        if (_dispatcher is null || _dispatcher.CheckAccess() || _dispatcher.IsShutDown)
+        if (_dispatcher is null || _dispatcher.IsShutDown)
+        {
+            lock (_headlessUiGate)
+            {
+                action();
+            }
+
+            return;
+        }
+
+        if (_dispatcher.CheckAccess())
         {
             action();
             return;
@@ -5516,11 +6343,37 @@ public sealed class AwAgentTurnBridge : IDisposable
         _dispatcher.InvokeAsync(action).GetAwaiter().GetResult();
     }
 
+    private void PostOnUi(Action action)
+    {
+        if (_dispatcher is null || _dispatcher.IsShutDown)
+        {
+            lock (_headlessUiGate)
+            {
+                action();
+            }
+
+            return;
+        }
+
+        if (_dispatcher.CheckAccess())
+        {
+            action();
+            return;
+        }
+
+        _dispatcher.Post(action);
+    }
+
     private string NextId(string prefix) =>
         $"{prefix}-{Interlocked.Increment(ref _sequenceCounter).ToString(CultureInfo.InvariantCulture)}";
 
     private string FormatTimestamp(DateTimeOffset? timestamp = null) =>
-        (timestamp?.ToLocalTime() ?? _timeProvider.GetLocalNow()).ToString("HH:mm", CultureInfo.InvariantCulture);
+        (timestamp is { } ts
+            ? TimeZoneInfo.ConvertTime(ts, _timeProvider.LocalTimeZone)
+            : _timeProvider.GetLocalNow()).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+
+    private string FormatOptionalTimestamp(DateTimeOffset? timestamp) =>
+        timestamp is { } ts ? FormatTimestamp(ts) : string.Empty;
 
     private static bool IsReplayContentEvent(AcpRuntimeEvent evt) =>
         evt is AcpUserMessageEvent
@@ -5586,7 +6439,7 @@ public sealed class AwAgentTurnBridge : IDisposable
             : string.Empty;
     }
 
-    private static string MapToolStatus(string? status) =>
+    internal static string MapToolStatus(string? status) =>
         status?.ToLowerInvariant() switch
         {
             "completed" or "done" => "done",
@@ -5650,7 +6503,7 @@ public sealed class AwAgentTurnBridge : IDisposable
         return (added, removed);
     }
 
-    private static void ApplyDiffToToolStep(AwToolCallStep step, AcpToolDiff diff)
+    internal static void ApplyDiffToToolStep(AwToolCallStep step, AcpToolDiff diff)
     {
         step.DiffFilePath = diff.Path;
         step.DiffOriginal = diff.OldText is { Length: > MaxToolDiffTextChars }
@@ -5664,9 +6517,9 @@ public sealed class AwAgentTurnBridge : IDisposable
         if (!string.IsNullOrWhiteSpace(diff.GitPatch))
         {
             var truncated = false;
-            foreach (var raw in diff.GitPatch.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+            foreach (var rawSpan in diff.GitPatch.AsSpan().EnumerateLines())
             {
-                if (raw.StartsWith("+++", StringComparison.Ordinal) || raw.StartsWith("---", StringComparison.Ordinal))
+                if (rawSpan.StartsWith("+++", StringComparison.Ordinal) || rawSpan.StartsWith("---", StringComparison.Ordinal))
                 {
                     continue;
                 }
@@ -5677,11 +6530,12 @@ public sealed class AwAgentTurnBridge : IDisposable
                     break;
                 }
 
-                if (raw.StartsWith('+'))
+                var raw = rawSpan.ToString();
+                if (rawSpan.Length > 0 && rawSpan[0] == '+')
                 {
                     step.DiffLines.Add(new AwDiffLine(AwDiffLineKind.Add, raw));
                 }
-                else if (raw.StartsWith('-'))
+                else if (rawSpan.Length > 0 && rawSpan[0] == '-')
                 {
                     step.DiffLines.Add(new AwDiffLine(AwDiffLineKind.Remove, raw));
                 }
@@ -5700,9 +6554,9 @@ public sealed class AwAgentTurnBridge : IDisposable
         }
 
         var truncatedInline = false;
-        if (!string.IsNullOrEmpty(diff.OldText))
+        if (!string.IsNullOrEmpty(step.DiffOriginal))
         {
-            foreach (var oldLine in diff.OldText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+            foreach (var oldLine in step.DiffOriginal.AsSpan().EnumerateLines())
             {
                 if (step.DiffLines.Count >= MaxToolDiffLines)
                 {
@@ -5710,13 +6564,13 @@ public sealed class AwAgentTurnBridge : IDisposable
                     break;
                 }
 
-                step.DiffLines.Add(new AwDiffLine(AwDiffLineKind.Remove, "- " + oldLine));
+                step.DiffLines.Add(new AwDiffLine(AwDiffLineKind.Remove, string.Concat("- ".AsSpan(), oldLine)));
             }
         }
 
-        if (!truncatedInline && !string.IsNullOrEmpty(diff.NewText))
+        if (!truncatedInline && !string.IsNullOrEmpty(step.DiffModified))
         {
-            foreach (var newLine in diff.NewText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+            foreach (var newLine in step.DiffModified.AsSpan().EnumerateLines())
             {
                 if (step.DiffLines.Count >= MaxToolDiffLines)
                 {
@@ -5724,7 +6578,7 @@ public sealed class AwAgentTurnBridge : IDisposable
                     break;
                 }
 
-                step.DiffLines.Add(new AwDiffLine(AwDiffLineKind.Add, "+ " + newLine));
+                step.DiffLines.Add(new AwDiffLine(AwDiffLineKind.Add, string.Concat("+ ".AsSpan(), newLine)));
             }
         }
 
@@ -5774,6 +6628,80 @@ public sealed class AwAgentTurnBridge : IDisposable
 
         return toolCall.RawInput?.GetRawText() ?? string.Empty;
     }
+
+    private static string? ResolvePlanMarkdown(AcpPermissionRequest request)
+    {
+        if (!string.IsNullOrWhiteSpace(request.PlanMarkdown))
+        {
+            return request.PlanMarkdown;
+        }
+
+        var fromTool = ResolveToolPlanMarkdown(request.ToolCall);
+        if (!string.IsNullOrWhiteSpace(fromTool))
+        {
+            return fromTool;
+        }
+
+        return !string.IsNullOrWhiteSpace(request.ActionDetail) ? request.ActionDetail : null;
+    }
+
+    private static string? ResolveToolPlanMarkdown(AcpToolCallUpdate toolCall)
+    {
+        if (!string.IsNullOrWhiteSpace(toolCall.PlanMarkdown))
+        {
+            return toolCall.PlanMarkdown;
+        }
+
+        if (toolCall.Locations.Count > 0)
+        {
+            foreach (var loc in toolCall.Locations)
+            {
+                var fromFile = GeminiTrackerReader.TryReadPlanMarkdown(loc.Path);
+                if (!string.IsNullOrWhiteSpace(fromFile))
+                {
+                    return fromFile;
+                }
+            }
+        }
+
+        if (toolCall.TextOutputs.Count > 0)
+        {
+            var joined = string.Join("\n\n", toolCall.TextOutputs);
+            if (!string.IsNullOrWhiteSpace(joined))
+            {
+                return joined;
+            }
+        }
+
+        return null;
+    }
+
+    private void TryAutoOpenReadOnlyPlanPreviewOnUi(string planMarkdown)
+    {
+        if (string.IsNullOrWhiteSpace(planMarkdown))
+        {
+            return;
+        }
+
+        // Never overwrite an active interactive plan approval modal with a read-only preview.
+        if (_state.ExpandedPlanApproval is { IsResolved: false })
+        {
+            return;
+        }
+
+        if (string.Equals(_lastAutoPreviewedPlanMarkdown, planMarkdown, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastAutoPreviewedPlanMarkdown = planMarkdown;
+        _state.OpenPlanPreview(AppLangResources.Get(AppLangResourceKind.AgentGuiPlanTitle), planMarkdown);
+    }
+
+    private static string BuildPlanPreviewMarkdown(AwApprovalCardState card) =>
+        card.HasPlanMarkdown
+            ? card.PlanMarkdown
+            : string.Join("\n", card.PlanSteps.Select(static (s, i) => $"{i + 1}. {s}"));
 
     private static void PopulatePlanSteps(AwApprovalCardState card, string? planMarkdown)
     {
@@ -5837,9 +6765,9 @@ public sealed class AwAgentTurnBridge : IDisposable
         ?? options.FirstOrDefault(static o => o.Kind == "reject_always")?.OptionId;
 
     private static string NormalizePermissionMode(string? permissionId) =>
-        permissionId switch
+        permissionId?.Trim() switch
         {
-            "bypassPermissions" => PermissionModes.Full,
+            "bypassPermissions" or "full" => PermissionModes.Full,
             "acceptEdits" => PermissionModes.AcceptEdits,
             "dontAsk" => PermissionModes.DontAsk,
             "plan" => PermissionModes.Plan,
@@ -6022,6 +6950,60 @@ public sealed class AwAgentTurnBridge : IDisposable
         return seconds > 0 ? $"{minutes}m {seconds}s" : $"{minutes}m";
     }
 
+    private void ApplyToolImagesOnUi(AwToolCallStep step, IReadOnlyList<AcpImageContent> images)
+    {
+        if (!string.IsNullOrWhiteSpace(step.ImagePath))
+        {
+            return;
+        }
+
+        foreach (var image in images)
+        {
+            if (!string.IsNullOrWhiteSpace(image.FilePath) && File.Exists(image.FilePath))
+            {
+                step.ImagePath = image.FilePath;
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(image.Base64Data))
+            {
+                if (_dispatcher is not null && !_dispatcher.IsShutDown)
+                {
+                    var base64Data = image.Base64Data;
+                    var mimeType = image.MimeType;
+                    _ = Task.Run(() =>
+                    {
+                        var writtenPath = TryWriteGeneratedImageFile(base64Data, mimeType);
+                        if (string.IsNullOrWhiteSpace(writtenPath) || _disposed)
+                        {
+                            return;
+                        }
+
+                        PostOnUi(() =>
+                        {
+                            if (_disposed || !string.IsNullOrWhiteSpace(step.ImagePath))
+                            {
+                                return;
+                            }
+
+                            step.ImagePath = writtenPath;
+                            step.HasInlineImage = true;
+                        });
+                    });
+                    return;
+                }
+
+                var syncPath = TryWriteGeneratedImageFile(image.Base64Data, image.MimeType);
+                if (!string.IsNullOrWhiteSpace(syncPath))
+                {
+                    step.ImagePath = syncPath;
+                    step.HasInlineImage = true;
+                    return;
+                }
+            }
+        }
+    }
+
     private void HandleGeneratedImageOnUi(AcpImageContent image)
     {
         var assistant = EnsureActiveAssistantOnUi();
@@ -6031,24 +7013,64 @@ public sealed class AwAgentTurnBridge : IDisposable
             : null;
         if (fullPath is null && !string.IsNullOrWhiteSpace(image.Base64Data))
         {
-            try
+            if (_dispatcher is not null && !_dispatcher.IsShutDown)
             {
-                var ext = (image.MimeType ?? string.Empty).ToLowerInvariant() switch
+                var chipId = NextId("img");
+                var placeholderLabel = !string.IsNullOrWhiteSpace(image.AltText) ? image.AltText : "Image";
+                assistant.Attachments.Add(new AwAttachmentChip(
+                    Id: chipId,
+                    Label: placeholderLabel,
+                    FullPath: null,
+                    IsImage: true,
+                    ThumbnailTooltip: image.Uri ?? placeholderLabel,
+                    CanRemove: false));
+                _turnProducedVisibleOutput = true;
+
+                var base64Data = image.Base64Data;
+                var mimeType = image.MimeType;
+                var altText = image.AltText;
+                var uri = image.Uri;
+                _ = Task.Run(() =>
                 {
-                    "image/jpeg" or "image/jpg" => ".jpg",
-                    "image/webp" => ".webp",
-                    "image/gif" => ".gif",
-                    _ => ".png",
-                };
-                var dir = Path.Combine(Path.GetTempPath(), "octopus-agent-images");
-                Directory.CreateDirectory(dir);
-                var file = Path.Combine(dir, $"img-{Guid.NewGuid():N}{ext}");
-                File.WriteAllBytes(file, Convert.FromBase64String(image.Base64Data));
-                fullPath = file;
+                    var writtenPath = TryWriteGeneratedImageFile(base64Data, mimeType);
+                    if (string.IsNullOrWhiteSpace(writtenPath) || _disposed)
+                    {
+                        return;
+                    }
+
+                    PostOnUi(() =>
+                    {
+                        if (_disposed)
+                        {
+                            return;
+                        }
+
+                        var finalLabel = !string.IsNullOrWhiteSpace(altText)
+                            ? altText
+                            : Path.GetFileName(writtenPath);
+                        var updatedChip = new AwAttachmentChip(
+                            Id: chipId,
+                            Label: finalLabel,
+                            FullPath: writtenPath,
+                            IsImage: true,
+                            ThumbnailTooltip: uri ?? writtenPath,
+                            CanRemove: false);
+                        for (var i = 0; i < assistant.Attachments.Count; i++)
+                        {
+                            if (string.Equals(assistant.Attachments[i].Id, chipId, StringComparison.Ordinal))
+                            {
+                                assistant.Attachments[i] = updatedChip;
+                                return;
+                            }
+                        }
+
+                        assistant.Attachments.Add(updatedChip);
+                    });
+                });
+                return;
             }
-            catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException)
-            {
-            }
+
+            fullPath = TryWriteGeneratedImageFile(image.Base64Data, image.MimeType);
         }
 
         var label = !string.IsNullOrWhiteSpace(image.AltText)
@@ -6062,6 +7084,29 @@ public sealed class AwAgentTurnBridge : IDisposable
             ThumbnailTooltip: image.Uri ?? fullPath ?? label,
             CanRemove: false));
         _turnProducedVisibleOutput = true;
+    }
+
+    private static string? TryWriteGeneratedImageFile(string base64Data, string? mimeType)
+    {
+        try
+        {
+            var ext = (mimeType ?? string.Empty).ToLowerInvariant() switch
+            {
+                "image/jpeg" or "image/jpg" => ".jpg",
+                "image/webp" => ".webp",
+                "image/gif" => ".gif",
+                _ => ".png",
+            };
+            var dir = Path.Combine(Path.GetTempPath(), "octopus-agent-images");
+            Directory.CreateDirectory(dir);
+            var file = Path.Combine(dir, $"img-{Guid.NewGuid():N}{ext}");
+            File.WriteAllBytes(file, Convert.FromBase64String(base64Data));
+            return file;
+        }
+        catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private void HandleGeneratedAudioOnUi(AcpAudioContent audio)
@@ -6086,21 +7131,8 @@ public sealed class AwAgentTurnBridge : IDisposable
             return;
         }
 
-        string? subagentId = null;
-        if (!string.IsNullOrWhiteSpace(msg.RecipientSessionId)
-            && _subagentChildSessions.TryGetValue(msg.RecipientSessionId, out var matchedRecipient))
+        if (_subagents.TryHandleMessage(msg, envelopeSessionId))
         {
-            subagentId = matchedRecipient;
-        }
-        else if (!string.IsNullOrWhiteSpace(envelopeSessionId)
-            && _subagentChildSessions.TryGetValue(envelopeSessionId, out var matchedEnvelope))
-        {
-            subagentId = matchedEnvelope;
-        }
-
-        if (subagentId is not null)
-        {
-            AppendSubagentTraceOnUi(subagentId, msg.Text);
             return;
         }
 
@@ -6122,6 +7154,22 @@ public sealed class AwAgentTurnBridge : IDisposable
         && string.IsNullOrWhiteSpace(item.SessionNotice)
         && item.ToolCalls.Count == 0
         && item.Attachments.Count == 0;
+
+    internal static bool IsBuiltInSessionMcp(string? name) =>
+        !string.IsNullOrWhiteSpace(name)
+        && (string.Equals(name, "octopus-collab", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("octopus-bot", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool IsAgentSlashCommandPrompt(string? prompt)
+    {
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            return false;
+        }
+
+        var span = prompt.AsSpan().TrimStart();
+        return span.Length >= 2 && span[0] == '/' && !char.IsWhiteSpace(span[1]);
+    }
 
     internal static string FormatErrorStatusText(string? rawError)
     {

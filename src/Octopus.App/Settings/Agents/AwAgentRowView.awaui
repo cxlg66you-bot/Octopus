@@ -1,3 +1,4 @@
+@using global::Octopus.Agents.Providers
 @using global::Octopus.Agents
 @using global::Octopus.Agents.Accounts
 @using global::Octopus.Core.Agents
@@ -140,10 +141,20 @@
                 <div class="octo-agent-field-control">
                     <div class="octo-row-inline">
                         <div style="flex: 1; min-width: 0;">
-                            <AwA.Arc.Select Value="@SelectedBackendRef"
-                                            ValueChanged="OnBackendRefChanged"
-                                            Options="@BackendOptions"
-                                            Size="ControlSize.Small" />
+                            @if (AwSettingsServices.Resolve<AgentTakeoverService>(null)?.Find(AgentId) is { } takeover)
+                            {
+                                var name = takeover.Mode == TakeoverMode.UnifiedGateway
+                                    ? AwSettingsText.Bi("Octopus 统一模型池", "Octopus Unified Pool")
+                                    : (ProviderStore?.Current.Providers.FirstOrDefault(x => string.Equals(x.Id, takeover.ProviderId, StringComparison.OrdinalIgnoreCase))?.Name ?? takeover.ProviderId);
+                                <text class="octo-settings-row-desc">@AppLangResources.Format(AppLangResourceKind.TakeoverCurrent, name, takeover.ModelId)</text>
+                            }
+                            else
+                            {
+                                <AwA.Arc.Select Value="@SelectedBackendRef"
+                                                ValueChanged="OnBackendRefChanged"
+                                                Options="@BackendOptions"
+                                                Size="ControlSize.Small" />
+                            }
                         </div>
                         <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => OnOpenProviders?.Invoke())">
                             @AwSettingsText.Bi("管理模型提供商…", "Manage Providers…")
@@ -383,9 +394,19 @@
             };
             if (ProviderStore is { Current.Providers: { } providers })
             {
-                foreach (var p in providers.Where(static x => x.Enabled))
+                var definition = EffectiveCatalog?.Find(AgentId) ?? AgentCatalog.FindBuiltInDefinition(AgentId);
+                var compatible = providers
+                    .Where(p => p.Enabled && definition is not null && ManagedClientConfiguration.Supports(definition, p))
+                    .ToList();
+                if (compatible.Count >= 2)
                 {
-                    opts.Add(new SelectOption(AgentBackendRefs.Provider(p.Id), $"{p.Name} ({ProviderProtocolNames.DisplayLabel(p.Protocol)})"));
+                    opts.Add(new SelectOption(
+                        AgentBackendRefs.PoolBackendRef,
+                        AwSettingsText.Bi("Octopus 本地统一模型池（全部提供商）", "Octopus Unified Model Pool (All Providers)")));
+                }
+                foreach (var p in compatible)
+                {
+                    opts.Add(new SelectOption(AgentBackendRefs.Provider(p.Id), $"{p.Name} ({Octopus.Agents.Engine.EngineRules.FormatProtocolSummary(p)})"));
                 }
             }
 

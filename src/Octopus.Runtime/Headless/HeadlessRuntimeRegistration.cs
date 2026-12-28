@@ -29,6 +29,7 @@ using Octopus.Plugins.Runtime.Modules;
 using Octopus.Plugins.Usage;
 using Octopus.Remote.Protocol;
 using Octopus.Runtime.Activity;
+using Octopus.Runtime.Import;
 using Octopus.Runtime.Plugins;
 using Octopus.Runtime.Services;
 using Octopus.Sandbox;
@@ -85,6 +86,9 @@ public static class HeadlessHostHello
             RemoteMethods.CapabilityAcpV2,
             RemoteMethods.CapabilityAcpMentions,
             RemoteMethods.CapabilityAcpSwitchAgent,
+            RemoteMethods.CapabilityAcpSwitchBackend,
+            RemoteMethods.CapabilityAcpForkAt,
+            RemoteMethods.CapabilityAcpStopSubagent, RemoteMethods.CapabilityAcpRetryTurn,
             RemoteMethods.CapabilityAcpCollabCancel,
             RemoteMethods.CapabilityCollabRemote,
             RemoteMethods.CapabilityCollabStopReasons,
@@ -118,7 +122,9 @@ public static class HeadlessHostHello
             RemoteMethods.CapabilityConditionalBotFileWrite,
             RemoteMethods.CapabilityBotWorkItems,
             RemoteMethods.CapabilityBotChannels,
+            RemoteMethods.CapabilityBotDelegation,
             RemoteMethods.CapabilityCrossHostBotGroups,
+            RemoteMethods.CapabilityPeerReverse,
         ],
         TerminalBuild = null,
         Transport = TransportNegotiation.CreateDefault(),
@@ -285,12 +291,20 @@ public static class HeadlessRuntimeRegistration
         services.AddSingleton<CollabMcpServer>();
         services.AddSingleton<CollabCliMcpInjector>();
         services.AddSingleton<ICollabCliAttachmentPlanner>(sp => sp.GetRequiredService<CollabCliMcpInjector>());
+        services.AddSingleton<IDeviceWorkspaces, DeviceWorkspaces>();
+        services.AddSingleton<ICollabDevices, RuntimeCollabDevices>();
         services.AddSingleton(sp => new HeadlessCollabHandler(
             sp.GetRequiredService<IProjectService>(),
             sp.GetRequiredService<IAgentCatalog>(),
             sp.GetRequiredService<IAgentScanner>(),
             sp.GetRequiredService<ISettingsStore>(),
-            () => sp.GetService<IRuntimeSessionHost>()));
+            () => sp.GetService<IRuntimeSessionHost>(),
+            budgetGuard: sp.GetService<IUsageBudgetGuard>(),
+            git: sp.GetService<IGitService>(),
+            paths: sp.GetService<IAppPaths>(),
+            devices: sp.GetService<ICollabDevices>(),
+            deviceWorkspaces: sp.GetService<IDeviceWorkspaces>(),
+            dispatchGate: sp.GetService<IDeviceDispatchGate>()));
 
         // Bots, Bot Groups (local + cross-host), Bot Scheduler, IM Channels, and Bot Schedule MCP server
         services.AddSingleton<BotHomeManager>();
@@ -315,7 +329,13 @@ public static class HeadlessRuntimeRegistration
         services.AddSingleton(sp => new BotScheduler(
             sp.GetRequiredService<IBotService>(),
             () => sp.GetService<IRuntimeSessionHost>(),
-            channelRuntime: () => sp.GetService<BotChannelRuntime>()));
+            channelRuntime: () => sp.GetService<BotChannelRuntime>(),
+            activeWorkItemCheck: (botId, workItemId) => BotScheduler.BuildWorkItemActivitySnapshot(
+                sp.GetRequiredService<IBotService>(),
+                sp.GetService<IBotGroupService>(),
+                sp.GetService<IRuntimeSessionHost>(),
+                botId,
+                workItemId)));
         services.AddSingleton(sp => new BotChannelRuntime(
             sp.GetRequiredService<IBotService>(),
             sp.GetRequiredService<IBotChannelStore>(),
@@ -326,11 +346,24 @@ public static class HeadlessRuntimeRegistration
             sp.GetRequiredService<MediaModule>(),
             () => sp.GetService<IRuntimeSessionHost>(),
             groups: () => sp.GetService<IBotGroupService>()));
+        services.AddSingleton(sp => new CrossHostBotDelegationService(
+            sp.GetRequiredService<RemoteClientRuntime>(),
+            sp.GetRequiredService<IAppPaths>(),
+            sp.GetRequiredService<IBotService>(),
+            sessionHost: () => sp.GetService<IRuntimeSessionHost>(),
+            time: sp.GetService<TimeProvider>()));
         services.AddSingleton(sp => new BotScheduleMcpServer(
             sp.GetRequiredService<IBotService>(),
             sp.GetRequiredService<BotScheduler>(),
             channelRuntime: () => sp.GetService<BotChannelRuntime>(),
-            sessionHost: () => sp.GetService<IRuntimeSessionHost>()));
+            sessionHost: () => sp.GetService<IRuntimeSessionHost>(),
+            agentCatalog: () => sp.GetService<IAgentCatalog>(),
+            agentScanner: () => sp.GetService<IAgentScanner>(),
+            crossHostDelegation: () => sp.GetService<CrossHostBotDelegationService>())
+        {
+            GroupServiceProvider = () => sp.GetService<IBotGroupService>(),
+            CloudDesktopProvider = () => sp.GetService<Octopus.Runtime.Remote.ICloudDesktopHostService>(),
+        });
 
         // Project-level scheduled tasks
         services.AddSingleton(sp => new HeadlessProjectScheduler(
@@ -374,8 +407,23 @@ public static class HeadlessRuntimeRegistration
             sp.GetService<RelayAccess>(),
             hello: HeadlessHostHello.Build(),
             isDark: static () => true,
-            appNapInhibitor: sp.GetService<IAppNapInhibitor>()));
+            appNapInhibitor: sp.GetService<IAppNapInhibitor>(),
+            connectivityMonitor: sp.GetService<SystemConnectivityMonitor>())
+        {
+            // Resolved at the first offer, not now: the host runtime is made lazily and must not drag the client in.
+            ReverseAccessOffered = (key, description, addresses) =>
+                sp.GetRequiredService<RemoteClientRuntime>().AcceptReverseAccess(key, description, addresses),
+        });
         services.AddSingleton<HeadlessRuntimeBootstrapper>();
+
+        services.TryAddSingleton<IExternalImportService>(sp => new ExternalImportService(
+            sp.GetRequiredService<IProjectService>(),
+            sp.GetRequiredService<ISettingsStore>(),
+            sp.GetRequiredService<IExternalToolPaths>(),
+            sp.GetRequiredService<PathComparer>(),
+            sp.GetService<IGitService>(),
+            sp.GetService<IBotService>(),
+            sp.GetService<TimeProvider>()));
 
         return services;
     }

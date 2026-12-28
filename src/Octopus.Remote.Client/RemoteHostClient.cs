@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
 using Octopus.Remote.Protocol;
+using Octopus.Remote.Relay;
 using Octopus.Remote.Security;
 using Octopus.Remote.Transport;
 using Octopus.Terminal;
@@ -25,8 +26,11 @@ public sealed class RemoteHostClient : IAsyncDisposable
     private readonly ConcurrentDictionary<uint, ClientStreamWindow> _streamWindows = new();
     private readonly ConcurrentDictionary<uint, RemoteLspStream> _lspStreams = new();
     private readonly ConcurrentDictionary<uint, RemoteDesktopStream> _desktopStreams = new();
+    private readonly ConcurrentDictionary<RemoteHostClient, IAsyncDisposable> _desktopLanes = new();
     private FrozenSet<string> _sharedCapabilities = FrozenSet<string>.Empty;
+    private CloudDesktopTransport? _desktopRoute;
     private int _nextChannel;
+    private Task _streamsClosed = Task.CompletedTask;
 
     private RemoteHostClient(RemoteConnection connection, HelloMessage own, bool wasPaired)
     {
@@ -48,6 +52,11 @@ public sealed class RemoteHostClient : IAsyncDisposable
         var client = new RemoteHostClient(new RemoteConnection(channel), hello, channel.WasPaired);
         try
         {
+            if (transport is CloudDesktopTransport route)
+            {
+                await route.ActivateAsync(channel, cancellationToken).ConfigureAwait(false);
+                client._desktopRoute = route;
+            }
             var json = RemoteJsonContext.Default;
             client._connection.On(RemoteMethods.WorkspaceChanged, json.Nothing, _ => client.WorkspaceChanged?.Invoke());
             client._connection.On(RemoteMethods.AgentCatalogChanged, json.Nothing, _ =>
@@ -113,14 +122,18 @@ public sealed class RemoteHostClient : IAsyncDisposable
                 }
             };
             client._connection.Start();
-            _ = client._connection.Completion.ContinueWith(_ =>
+            client._streamsClosed = client._connection.Completion.ContinueWith(async _ =>
             {
                 foreach (var terminal in client._terminals.Values) terminal.OnConnectionLost();
                 foreach (var reader in client._streamReaders.Values) reader.OnConnectionLost();
                 foreach (var lsp in client._lspStreams.Values) lsp.OnConnectionLost();
                 foreach (var desktop in client._desktopStreams.Values) desktop.OnConnectionLost();
                 foreach (var window in client._streamWindows.Values) window.Abort();
-            }, TaskScheduler.Default);
+                if (!client._desktopLanes.IsEmpty)
+                {
+                    await Task.WhenAll(client._desktopLanes.Keys.Select(lane => client.ReleaseDesktopLaneAsync(lane).AsTask())).ConfigureAwait(false);
+                }
+            }, TaskScheduler.Default).Unwrap();
             client.HostHello = await RemoteHello.SendAsync(client._connection, hello, cancellationToken).ConfigureAwait(false);
             client._sharedCapabilities = RemoteHello.Shared(client.OwnHello, client.HostHello).ToFrozenSet(StringComparer.Ordinal);
             if (initialTeamAuth is not null)
@@ -138,9 +151,19 @@ public sealed class RemoteHostClient : IAsyncDisposable
         }
     }
 
+    // The owner can be the connection itself or a team session that also owns its ticket refresh timer.
+    internal Func<CancellationToken, Task<(RemoteHostClient Client, IAsyncDisposable Lifetime)>>? DesktopDialer { get; set; }
+
     /// <summary>The underlying protocol connection.</summary>
     public RemoteConnection Connection => _connection;
-    internal bool CanChangeRoute => _terminals.IsEmpty && _streamReaders.IsEmpty && _streamWindows.IsEmpty && !_connection.HasPendingRequests;
+    internal bool CanChangeRoute =>
+        _terminals.IsEmpty
+        && _streamReaders.IsEmpty
+        && _streamWindows.IsEmpty
+        && _desktopStreams.IsEmpty
+        && _desktopLanes.IsEmpty
+        && _lspStreams.IsEmpty
+        && !_connection.HasPendingRequests;
     /// <summary>The host's device key, proven by the handshake.</summary>
     public DevicePublicKey Host => _connection.Peer;
     public DeviceDescription HostDescription => _connection.PeerDescription;
@@ -305,6 +328,10 @@ public sealed class RemoteHostClient : IAsyncDisposable
     public bool SupportsAcpV2 =>
         SupportsAcpGui && _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpV2);
 
+    /// <summary>The host lists mention targets and reads inline <c>@</c> mentions (<see cref="RemoteMethods.CapabilityAcpMentions"/>).</summary>
+    public bool SupportsAcpMentions =>
+        SupportsAcpGui && _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpMentions);
+
     /// <summary>Both sides support mid-session agent switching (<see cref="RemoteMethods.CapabilityAcpSwitchAgent"/>).</summary>
     public bool SupportsAcpSwitchAgent =>
         SupportsAcpGui && _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpSwitchAgent);
@@ -312,6 +339,18 @@ public sealed class RemoteHostClient : IAsyncDisposable
     /// <summary>Both sides can also switch the account / provider of an agent, with the model and effort, in one request.</summary>
     public bool SupportsAcpSwitchBackend =>
         SupportsAcpSwitchAgent && _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpSwitchBackend);
+
+    /// <summary>The host forks conversations of any agent, from any turn (<see cref="RemoteMethods.CapabilityAcpForkAt"/>).</summary>
+    public bool SupportsAcpForkAt =>
+        SupportsAcpGui && _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpForkAt);
+
+    /// <summary>The host regenerates replies (<see cref="RemoteMethods.CapabilityAcpRetryTurn"/>).</summary>
+    public bool SupportsAcpRetryTurn =>
+        SupportsAcpGui && _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpRetryTurn);
+
+    /// <summary>The host reports subagents and lets them be marked as stopped (<see cref="RemoteMethods.CapabilityAcpStopSubagent"/>).</summary>
+    public bool SupportsAcpStopSubagent =>
+        SupportsAcpGui && _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpStopSubagent);
 
     /// <summary>The host supports branch workspaces (<see cref="RemoteMethods.WorkspaceOptions"/> and <see cref="RemoteMethods.WorkspaceCreate"/>).</summary>
     public bool SupportsWorkspaces =>
@@ -335,6 +374,10 @@ public sealed class RemoteHostClient : IAsyncDisposable
     /// <summary>The host answers <see cref="RemoteMethods.SystemSignalProcess"/>.</summary>
     public bool SupportsSystemSignal =>
         _sharedCapabilities.Contains(RemoteMethods.CapabilitySystemSignal);
+
+    /// <summary>The host answers <see cref="RemoteMethods.PeerReverseAccess"/>.</summary>
+    public bool SupportsPeerReverse =>
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityPeerReverse);
 
     /// <summary>The host answers <see cref="RemoteMethods.ProcessRun"/>.</summary>
     public bool SupportsProcessRun =>
@@ -737,6 +780,95 @@ public sealed class RemoteHostClient : IAsyncDisposable
         return CallAsync(RemoteMethods.BotChannelDetailGet, new BotChannelRefMessage { BotId = botId, BindingId = bindingId }, RemoteJsonContext.Default.BotChannelRefMessage, RemoteJsonContext.Default.BotChannelDetailMessage, cancellationToken);
     }
 
+    public bool SupportsBotDelegation => HostHello.Capabilities.Contains(RemoteMethods.CapabilityBotDelegation);
+
+    public Task<BotDelegationStateMessage> GetBotDelegationStateAsync(
+        string botId,
+        int taskLimit = 10,
+        int auditLimit = 12,
+        CancellationToken cancellationToken = default)
+    {
+        if (!SupportsBotDelegation)
+            throw new RemoteException(RemoteProtocol.MethodNotFound, "Update the host to manage cross-host Bot delegation.");
+        return CallAsync(
+            RemoteMethods.BotDelegationState,
+            new BotDelegationStateRequestMessage { BotId = botId, TaskLimit = taskLimit, AuditLimit = auditLimit },
+            RemoteJsonContext.Default.BotDelegationStateRequestMessage,
+            RemoteJsonContext.Default.BotDelegationStateMessage,
+            cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<BotDelegationDiscoveryItemMessage>> DiscoverBotDelegationTargetsAsync(
+        string botId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!SupportsBotDelegation)
+            throw new RemoteException(RemoteProtocol.MethodNotFound, "Update the host to manage cross-host Bot delegation.");
+        return (await CallAsync(
+            RemoteMethods.BotDelegationDiscover,
+            new BotRefMessage { BotId = botId },
+            RemoteJsonContext.Default.BotRefMessage,
+            RemoteJsonContext.Default.BotDelegationDiscoveryListMessage,
+            cancellationToken).ConfigureAwait(false)).Items;
+    }
+
+    public Task<BotDelegationGrantMessage> GrantBotDelegationAsync(
+        GrantBotDelegationMessage request,
+        CancellationToken cancellationToken = default)
+    {
+        if (!SupportsBotDelegation)
+            throw new RemoteException(RemoteProtocol.MethodNotFound, "Update the host to manage cross-host Bot delegation.");
+        return CallAsync(
+            RemoteMethods.BotDelegationGrant,
+            request,
+            RemoteJsonContext.Default.GrantBotDelegationMessage,
+            RemoteJsonContext.Default.BotDelegationGrantMessage,
+            cancellationToken);
+    }
+
+    public Task<BotDelegationGrantMessage> UpdateBotDelegationGrantAsync(
+        UpdateBotDelegationGrantMessage request,
+        CancellationToken cancellationToken = default)
+    {
+        if (!SupportsBotDelegation)
+            throw new RemoteException(RemoteProtocol.MethodNotFound, "Update the host to manage cross-host Bot delegation.");
+        return CallAsync(
+            RemoteMethods.BotDelegationUpdate,
+            request,
+            RemoteJsonContext.Default.UpdateBotDelegationGrantMessage,
+            RemoteJsonContext.Default.BotDelegationGrantMessage,
+            cancellationToken);
+    }
+
+    public Task RevokeBotDelegationGrantAsync(
+        string grantId,
+        string? reason = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!SupportsBotDelegation)
+            throw new RemoteException(RemoteProtocol.MethodNotFound, "Update the host to manage cross-host Bot delegation.");
+        return CallAsync(
+            RemoteMethods.BotDelegationRevoke,
+            new RevokeBotDelegationGrantMessage { GrantId = grantId, Reason = reason },
+            RemoteJsonContext.Default.RevokeBotDelegationGrantMessage,
+            RemoteJsonContext.Default.Nothing,
+            cancellationToken);
+    }
+
+    public async Task<bool> CancelBotDelegationTaskAsync(
+        string taskId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!SupportsBotDelegation)
+            throw new RemoteException(RemoteProtocol.MethodNotFound, "Update the host to manage cross-host Bot delegation.");
+        return (await CallAsync(
+            RemoteMethods.BotDelegationTaskCancel,
+            new CancelBotDelegationTaskMessage { TaskId = taskId },
+            RemoteJsonContext.Default.CancelBotDelegationTaskMessage,
+            RemoteJsonContext.Default.CancelBotDelegationTaskResultMessage,
+            cancellationToken).ConfigureAwait(false)).Canceled;
+    }
+
     public Task<BotChatMessage> ContinueBotChatInTerminalAsync(string botId, string chatId, CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.BotChatContinueInTerminal, new BotContinueInTerminalMessage { BotId = botId, ChatId = chatId }, RemoteJsonContext.Default.BotContinueInTerminalMessage, RemoteJsonContext.Default.BotChatMessage, cancellationToken);
 
@@ -818,6 +950,9 @@ public sealed class RemoteHostClient : IAsyncDisposable
     public Task<AcpSnapshotMessage> AttachConversationAsync(string itemId, LlmTunnelProviderMessage? tunnelProvider, bool reconnect, CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.AcpAttach, new AcpAttachMessage { ItemId = itemId, TunnelProvider = tunnelProvider, Reconnect = reconnect }, RemoteJsonContext.Default.AcpAttachMessage, RemoteJsonContext.Default.AcpSnapshotMessage, cancellationToken);
 
+    /// <summary>True when the host answers <see cref="ReadConversationHistoryAsync"/>.</summary>
+    public bool SupportsAcpHistory => HostHello.Capabilities.Contains(RemoteMethods.CapabilityAcpHistory);
+
     /// <summary>Reads entries before a cursor without replacing the live conversation subscription.</summary>
     public Task<AcpHistoryMessage> ReadConversationHistoryAsync(string itemId, string? beforeId, int limit = AcpLimits.SnapshotEntries,
         CancellationToken cancellationToken = default) =>
@@ -858,9 +993,23 @@ public sealed class RemoteHostClient : IAsyncDisposable
         CallAsync(RemoteMethods.AcpMentionTargets, new AcpMentionTargetsRequestMessage { ItemId = itemId, Query = query },
             RemoteJsonContext.Default.AcpMentionTargetsRequestMessage, RemoteJsonContext.Default.AcpMentionTargetsMessage, cancellationToken);
 
+    /// <summary>Regenerates the reply at <paramref name="entryId"/> (<see cref="SupportsAcpRetryTurn"/>).</summary>
+    public Task RetryTurnAsync(string itemId, string entryId, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.AcpRetryTurn, new AcpRetryTurnMessage { ItemId = itemId, EntryId = entryId },
+            RemoteJsonContext.Default.AcpRetryTurnMessage, RemoteJsonContext.Default.Nothing, cancellationToken);
+
     public Task<AcpForkResponseMessage> ForkConversationAsync(string itemId, CancellationToken cancellationToken = default) =>
-        CallAsync(RemoteMethods.AcpFork, new AcpRefMessage { ItemId = itemId },
-            RemoteJsonContext.Default.AcpRefMessage, RemoteJsonContext.Default.AcpForkResponseMessage, cancellationToken);
+        ForkConversationAsync(itemId, upToEntryId: null, cancellationToken);
+
+    /// <param name="upToEntryId">The last entry to keep (<see cref="SupportsAcpForkAt"/>); null keeps the whole conversation.</param>
+    public Task<AcpForkResponseMessage> ForkConversationAsync(string itemId, string? upToEntryId, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.AcpFork, new AcpForkRequestMessage { ItemId = itemId, UpToEntryId = upToEntryId },
+            RemoteJsonContext.Default.AcpForkRequestMessage, RemoteJsonContext.Default.AcpForkResponseMessage, cancellationToken);
+
+    /// <summary>Marks one subagent as stopped on the host (<see cref="SupportsAcpStopSubagent"/>).</summary>
+    public Task StopSubagentAsync(string itemId, string subagentId, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.AcpStopSubagent, new AcpStopSubagentMessage { ItemId = itemId, SubagentId = subagentId },
+            RemoteJsonContext.Default.AcpStopSubagentMessage, RemoteJsonContext.Default.Nothing, cancellationToken);
 
     public Task<AcpSessionListMessage> ListConversationSessionsAsync(string itemId, CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.AcpSessionList, new AcpRefMessage { ItemId = itemId },
@@ -1445,6 +1594,13 @@ public sealed class RemoteHostClient : IAsyncDisposable
     public async Task<bool> SignalProcessAsync(int pid, string signal, CancellationToken cancellationToken = default) =>
         (await CallAsync(RemoteMethods.SystemSignalProcess, new SignalProcessMessage { Pid = pid, Signal = signal }, RemoteJsonContext.Default.SignalProcessMessage, RemoteJsonContext.Default.SignalProcessResultMessage, cancellationToken).ConfigureAwait(false)).Ok;
 
+    /// <summary>
+    /// Tells the host where this computer listens, so the host can connect back to it. The caller has already let the
+    /// host's device in on its own list: the host only remembers where to dial.
+    /// </summary>
+    public async Task<bool> OfferReverseAccessAsync(IReadOnlyList<string> addresses, CancellationToken cancellationToken = default) =>
+        (await CallAsync(RemoteMethods.PeerReverseAccess, new ReverseAccessOfferMessage { Addresses = [.. addresses] }, RemoteJsonContext.Default.ReverseAccessOfferMessage, RemoteJsonContext.Default.ReverseAccessResultMessage, cancellationToken).ConfigureAwait(false)).Accepted;
+
     /// <summary>Runs an allowlisted executable on this remote host without a shell.</summary>
     public Task<RemoteProcessRunResultMessage> RunProcessAsync(RemoteProcessRunMessage request, CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.ProcessRun, request, RemoteJsonContext.Default.RemoteProcessRunMessage, RemoteJsonContext.Default.RemoteProcessRunResultMessage, cancellationToken);
@@ -1507,7 +1663,9 @@ public sealed class RemoteHostClient : IAsyncDisposable
         }
     }
 
-    // ---- Cloud Remote Desktop (XFCE4 + Xvnc + Chromium over encrypted RFB stream) ----
+    // ---- Cloud Remote Desktop (ODP v2 or RFB on an encrypted node or relay tunnel) ----
+
+    internal bool IsDesktopDirect => _desktopRoute?.IsDirect == true;
 
     public Task<DesktopStatusMessage> GetDesktopStatusAsync(CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.DesktopStatus, new Nothing(), RemoteJsonContext.Default.Nothing, RemoteJsonContext.Default.DesktopStatusMessage, cancellationToken);
@@ -1531,10 +1689,69 @@ public sealed class RemoteHostClient : IAsyncDisposable
         bool launchChrome = true,
         string? initialUrl = null,
         CancellationToken cancellationToken = default,
-        string? preferredProtocol = "odp2")
+        string? preferredProtocol = "odp2",
+        bool preferDedicatedLane = true)
+    {
+        var lane = preferDedicatedLane
+            ? await OpenDesktopLaneAsync(cancellationToken).ConfigureAwait(false)
+            : null;
+        var client = lane ?? this;
+        try
+        {
+            // Never retry desktop/attach itself: it may already have started Chromium or opened the requested URL.
+            return await client.AttachDesktopCoreAsync(width, height, launchChrome, initialUrl, preferredProtocol,
+                lane is null ? null : this, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (lane is not null) await ReleaseDesktopLaneAsync(lane).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task<RemoteHostClient?> OpenDesktopLaneAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (Completion.IsCompleted) throw new IOException("The host connection has ended.");
+        if (DesktopDialer is not { } dial) return null;
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(6));
+        RemoteHostClient lane;
+        IAsyncDisposable lifetime;
+        try
+        {
+            (lane, lifetime) = await dial(limit.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && !Completion.IsCompleted
+            && ex is OperationCanceledException or TimeoutException or HandshakeException { Failure: HandshakeFailure.Closed }
+                or RelayException { Failure: RelayFailure.Busy or RelayFailure.Unreachable } or (IOException and not RelayException))
+        {
+            // A second seat is an optimization. An unavailable route can use the original authenticated RPC channel;
+            // identity mismatches, revoked permissions and quota failures must propagate instead.
+            return null;
+        }
+
+        if (!Host.Equals(lane.Host))
+        {
+            await lifetime.DisposeAsync().ConfigureAwait(false);
+            throw new HandshakeException(HandshakeFailure.WrongPeer, "The desktop tunnel reached a different host.");
+        }
+        _desktopLanes[lane] = lifetime;
+        if (!Completion.IsCompleted && !cancellationToken.IsCancellationRequested) return lane;
+        await ReleaseDesktopLaneAsync(lane).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        throw new IOException("The host connection ended while opening the desktop.");
+    }
+
+    internal ValueTask ReleaseDesktopLaneAsync(RemoteHostClient lane) =>
+        _desktopLanes.TryRemove(lane, out var lifetime) ? lifetime.DisposeAsync() : ValueTask.CompletedTask;
+
+    private async Task<RemoteDesktopStream> AttachDesktopCoreAsync(
+        int width, int height, bool launchChrome, string? initialUrl, string? preferredProtocol,
+        RemoteHostClient? parent, CancellationToken cancellationToken)
     {
         var channel = AllocateStreamChannel();
-        var stream = new RemoteDesktopStream(this, channel);
+        var stream = new RemoteDesktopStream(this, channel, parent);
         if (!_desktopStreams.TryAdd(channel, stream))
         {
             throw new IOException("Could not allocate a remote desktop stream channel.");
@@ -1709,7 +1926,11 @@ public sealed class RemoteHostClient : IAsyncDisposable
     /// </summary>
     public RemoteTerminalView ViewTerminal(string itemId, bool supportsClipboardWrite = false) => new(this, itemId, supportsClipboardWrite);
 
-    public ValueTask DisposeAsync() => _connection.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        await _connection.DisposeAsync().ConfigureAwait(false);
+        await _streamsClosed.ConfigureAwait(false);
+    }
 
     internal Task<TResult> CallAsync<TParams, TResult>(string method, TParams parameters,
         System.Text.Json.Serialization.Metadata.JsonTypeInfo<TParams> parametersType, System.Text.Json.Serialization.Metadata.JsonTypeInfo<TResult> resultType,
@@ -1967,26 +2188,43 @@ public sealed class RemoteLspStream : IAsyncDisposable
     }
 }
 
-/// <summary>Bidirectional encrypted RFB byte stream to a remote cloud desktop (<c>Xvnc</c> over <see cref="RemoteConnection"/>).</summary>
+/// <summary>Why a <see cref="RemoteDesktopStream"/> stopped delivering frames.</summary>
+public enum DesktopStreamCloseKind
+{
+    None = 0,
+    Local = 1,
+    RemoteStreamEnded = 2,
+    ConnectionLost = 3,
+}
+
+/// <summary>Encrypted ODP or RFB stream. A dedicated lane lives only as long as its parent and this attachment.</summary>
 public sealed class RemoteDesktopStream : IAsyncDisposable
 {
     private readonly record struct PooledChunk(byte[] Buffer, int Length);
 
+    private readonly RemoteHostClient? _parent;
     private readonly RemoteHostClient _client;
     private readonly uint _channel;
     private readonly Channel<PooledChunk> _incoming = Channel.CreateUnbounded<PooledChunk>(new UnboundedChannelOptions { SingleReader = true });
     private readonly InboundStream _input;
     private string? _sessionId;
+    private int _closeKind;
     private int _disposed;
 
-    internal RemoteDesktopStream(RemoteHostClient client, uint channel)
+    internal RemoteDesktopStream(RemoteHostClient client, uint channel, RemoteHostClient? parent)
     {
+        _parent = parent;
         _client = client;
         _channel = channel;
         _input = new InboundStream(_incoming.Reader);
         Output = new OutboundStream(this);
     }
 
+    public bool IsDedicated => _parent is not null;
+    public bool IsDirect => _client.IsDesktopDirect;
+    public DesktopStreamCloseKind CloseKind => (DesktopStreamCloseKind)Volatile.Read(ref _closeKind);
+    public TimeSpan? LastRtt => _client.LastRtt;
+    public Task<TimeSpan> PingAsync(CancellationToken cancellationToken = default) => _client.PingAsync(cancellationToken);
     public string SessionId => _sessionId ?? "";
     public int Width { get; private set; }
     public int Height { get; private set; }
@@ -2018,18 +2256,31 @@ public sealed class RemoteDesktopStream : IAsyncDisposable
         }
         else if (type == FrameType.StreamEnd)
         {
+            Interlocked.CompareExchange(ref _closeKind, (int)DesktopStreamCloseKind.RemoteStreamEnded, (int)DesktopStreamCloseKind.None);
             _incoming.Writer.TryComplete();
         }
     }
 
-    internal void OnConnectionLost() => _incoming.Writer.TryComplete();
+    internal void OnConnectionLost()
+    {
+        Interlocked.CompareExchange(ref _closeKind, (int)DesktopStreamCloseKind.ConnectionLost, (int)DesktopStreamCloseKind.None);
+        _incoming.Writer.TryComplete();
+    }
 
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Interlocked.CompareExchange(ref _closeKind, (int)DesktopStreamCloseKind.Local, (int)DesktopStreamCloseKind.None);
         _incoming.Writer.TryComplete();
         _input.ReturnBufferedChunks();
-        await _client.CloseDesktopStreamAsync(_channel, _sessionId).ConfigureAwait(false);
+        try
+        {
+            await _client.CloseDesktopStreamAsync(_channel, _sessionId).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_parent is not null) await _parent.ReleaseDesktopLaneAsync(_client).ConfigureAwait(false);
+        }
     }
 
     private sealed class InboundStream(ChannelReader<PooledChunk> reader) : Stream

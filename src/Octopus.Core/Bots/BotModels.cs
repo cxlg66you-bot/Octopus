@@ -35,6 +35,10 @@ public sealed class BotDefinition
     public bool IsPaused { get; set; }
     /// <summary>Allows other local Bot chats to start dedicated tasks in this Bot. Off by default.</summary>
     public bool AllowLocalBotDelegation { get; set; }
+    /// <summary>Optional id of the bot that dynamically created this bot via <c>bot_create</c>.</summary>
+    public string? CreatedByBotId { get; set; }
+    /// <summary>Dynamic creation depth (0 for user-created bots; caller depth + 1 for bots created via <c>bot_create</c>).</summary>
+    public int CreationDepth { get; set; }
     /// <summary>Manual unread marker toggled from the Bot's right-click menu.</summary>
     public bool IsUnread { get; set; }
     /// <summary>Permission policy: <c>same_as_chat</c>, <c>ask</c>, <c>read_only</c>, <c>auto</c>.</summary>
@@ -143,6 +147,12 @@ public sealed class BotChat
     public string? ChannelConversationKey { get; set; }
     /// <summary>Id of the chat that delegated this task (kept on <see cref="BotChatKind.Chat"/> rows so the Bot panel can nest them).</summary>
     public string? ParentChatId { get; set; }
+    /// <summary>When this chat was created or reused via cross-bot messaging, the sender bot's id.</summary>
+    public string? DelegatedFromBotId { get; set; }
+    /// <summary>When this chat was created or reused via cross-bot messaging, the sender bot's display name.</summary>
+    public string? DelegatedFromBotName { get; set; }
+    /// <summary>When this chat was created or reused via cross-bot messaging, the sender chat's id.</summary>
+    public string? DelegatedFromChatId { get; set; }
     /// <summary>Optional local project this chat runs in; null follows the bot's working directory or home folder.</summary>
     public string? ProjectId { get; set; }
     /// <summary>Directory captured when this chat was bound to a project (or set explicitly); null follows the bot's own directory.</summary>
@@ -241,7 +251,17 @@ public static class BotScheduleRunStatus
     public const string Missed = "missed";
     /// <summary>The prompt could not be delivered (e.g. the chat's agent cannot be started).</summary>
     public const string Failed = "failed";
+    /// <summary>Skipped a redundant wake-up because the linked work item already has active progress without blockers (#426).</summary>
+    public const string Coalesced = "coalesced";
 }
+
+/// <summary>Live execution snapshot for a tracked work item used to coalesce redundant scheduled follow-ups (#426).</summary>
+public sealed record BotWorkItemActivitySnapshot(
+    bool HasActiveExecution,
+    IReadOnlyList<string> ActiveExecutors,
+    DateTimeOffset? LastActivityAt,
+    bool HasBlocker = false,
+    string? BlockerSummary = null);
 
 /// <summary>One historical run of a <see cref="BotSchedule"/>, shown as a past checkpoint on the Bot calendar.</summary>
 public sealed class BotScheduleRunRecord
@@ -288,6 +308,10 @@ public sealed class BotSchedule
     public int? MaxRuns { get; set; }
     /// <summary>Automatically disable and complete this schedule when its linked work item becomes Done or Canceled.</summary>
     public bool StopWhenWorkItemClosed { get; set; } = true;
+    /// <summary>When true, recurring follow-ups bound to a work item skip redundant wake-ups while active progress runs without blockers (#426).</summary>
+    public bool CoalesceWhenActive { get; set; } = true;
+    /// <summary>Optional inactivity threshold in minutes before an active work item is treated as stale and wakes the bot (defaults to 30).</summary>
+    public int? StaleAfterMinutes { get; set; }
     /// <summary>True once a one-shot run has fired or a recurring schedule reached its end boundary / max runs / closed work item.</summary>
     public bool IsCompleted { get; set; }
     public bool Enabled { get; set; } = true;
@@ -332,11 +356,13 @@ public sealed class BotHomeManifest
     public string Slug { get; set; } = "";
     public string AgentId { get; set; } = "";
     public string? Model { get; set; }
+    public string? BackendRef { get; set; }
     public string HostDeviceKey { get; set; } = "local";
     public string Color { get; set; } = "";
     public bool IsPaused { get; set; }
     public string? HomeChatId { get; set; }
     public List<string> Connectors { get; set; } = [];
+    public List<Channels.BotChannelBinding> Channels { get; set; } = [];
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 }

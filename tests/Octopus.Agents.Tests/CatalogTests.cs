@@ -345,6 +345,47 @@ public class CatalogTests
     }
 
     [Fact]
+    public void Built_in_agent_model_catalogs_include_current_flagship_models()
+    {
+        var agyIds = Builtins.Get("agy").Capabilities.Model!.Options.Select(o => o.Id).ToList();
+        Assert.Contains("gemini-4-neon-high", agyIds);
+        Assert.Contains("gemini-4-carbon-high", agyIds);
+        Assert.Contains("gemini-helium-high", agyIds);
+        Assert.Contains("gemini-pro-orchestrator", agyIds);
+        Assert.DoesNotContain("gemini-4-argon-high", agyIds);
+        Assert.DoesNotContain("gpt-oss-120b-medium", agyIds);
+
+        var codexIds = Builtins.Get("codex").Capabilities.Model!.Options.Select(o => o.Id).ToList();
+        Assert.Contains("gpt-6.3-astra", codexIds);
+        Assert.Contains("gpt-6.2-sol", codexIds);
+        Assert.Contains("gpt-6-sol", codexIds);
+        Assert.Contains("gpt-5.6-sol", codexIds);
+        Assert.Contains("gpt-5.5", codexIds);
+
+        var cursorIds = Builtins.Get("cursor").Capabilities.Model!.Options.Select(o => o.Id).ToList();
+        Assert.Contains("gpt-6.3-astra", cursorIds);
+        Assert.Contains("gemini-4-carbon", cursorIds);
+        Assert.Contains("grok-4.7", cursorIds);
+        Assert.DoesNotContain("gpt-5.3-codex", cursorIds);
+
+        var grokIds = Builtins.Get("grok").Capabilities.Model!.Options.Select(o => o.Id).ToList();
+        Assert.Contains("grok-4.7", grokIds);
+        Assert.Contains("grok-4.7-high-fast", grokIds);
+        Assert.Contains("xhigh", Builtins.Get("grok").Capabilities.Effort!.Options.Select(o => o.Id));
+
+        var geminiIds = Builtins.Get("gemini").Capabilities.Model!.Options.Select(o => o.Id).ToList();
+        Assert.Contains("auto", geminiIds);
+        Assert.Contains("gemini-4-carbon", geminiIds);
+        Assert.Contains("gemini-helium", geminiIds);
+
+        Assert.Contains("fusion", Builtins.Get("copilot").Capabilities.Model!.Options.Select(o => o.Id));
+        Assert.Contains("muse-spark-1.3", Builtins.Get("muse").Capabilities.Model!.Options.Select(o => o.Id));
+        Assert.Contains("kimi-k3.1-pro", Builtins.Get("kimi").Capabilities.Model!.Options.Select(o => o.Id));
+        Assert.Contains("MiniMax-M4", Builtins.Get("minimax").Capabilities.Model!.Options.Select(o => o.Id));
+        Assert.Contains("doubao-seed-2.1-pro", Builtins.Get("doubao").Capabilities.Model!.Options.Select(o => o.Id));
+    }
+
+    [Fact]
     public void Devin_discovers_models_through_native_acp()
     {
         var model = Builtins.Get("devin").Capabilities.Model!;
@@ -468,7 +509,7 @@ public class CatalogTests
         Assert.False(back.Acp.PermissionModes.ContainsKey(PermissionModes.Full));
 
         // Surface resolver enforces hard constraint: non-ACP agents ALWAYS resolve to Terminal.
-        var settings = new Octopus.Core.Settings.AgentSettings { DefaultSurface = AgentSurface.Gui };
+        var settings = new Octopus.Core.Settings.AgentSettings();
         var aider = Builtins.Get("aider");
         var opencode = Builtins.Get("opencode");
         Assert.Equal(AgentSurface.Terminal, AgentSurfaceResolver.Resolve(aider, settings));
@@ -712,7 +753,10 @@ public class CatalogTests
 
         Assert.Equal("DeepSeek Harness", def.Name);
         Assert.Equal(["dsh"], def.Detect.Executables);
-        Assert.Contains(def.Detect.InstallHints, h => h.Kind == "npm" && h.Command.Contains("@deepseek-ai/dsh", StringComparison.Ordinal));
+        // Without a tag npm looks for a stable version, and this package has only published prereleases: ETARGET.
+        var hint = Assert.Single(def.Detect.InstallHints);
+        Assert.StartsWith("npm install -g @deepseek-ai/dsh@latest ", hint.Command, StringComparison.Ordinal);
+        Assert.True(ManagedNodeRuntime.Satisfies(ManagedNodeRuntime.Version, hint.Node!));
 
         Assert.True(def.SupportsAcp);
         Assert.NotNull(def.Acp);

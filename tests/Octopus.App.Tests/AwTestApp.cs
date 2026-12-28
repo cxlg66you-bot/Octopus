@@ -1,8 +1,10 @@
+using System.Runtime.CompilerServices;
 using AwA.Arc;
 using AwA.Arc.Fonts;
 using AwAUI;
 using AwAUI.Desktop;
 using AwAUI.Headless;
+using AwAUI.Localization;
 using AwAUI.Platform;
 using AwAUI.Render;
 using AwAUI.Text;
@@ -26,6 +28,32 @@ namespace Octopus.App.Tests;
 /// </summary>
 public static class AwTestApp
 {
+    [ModuleInitializer]
+    internal static void InitializeProcessSingletons()
+    {
+        // Process-scoped AwAUI / AwA.Arc reactive singletons capture Reactive.CurrentThreadDispatcher or
+        // Reactive.DefaultDispatcher when their State<T> cells are first constructed. If lazy initialization
+        // happens inside a test's Build() pass, those cells permanently pin themselves to that test's
+        // thread-affine HeadlessDispatcher and throw when a subsequent test runs on another ThreadPool thread.
+        // Force initialization while no UI dispatcher is active so each cell resolves Reactive.DefaultDispatcher
+        // dynamically on whichever thread owns the active test session.
+        var previousDefault = Reactive.DefaultDispatcher;
+        var previousCurrent = Reactive.CurrentThreadDispatcher;
+        Reactive.DefaultDispatcher = null;
+        Reactive.CurrentThreadDispatcher = null;
+        try
+        {
+            _ = ArcThemeManager.Peek();
+            _ = LocalizationManager.Default;
+            RuntimeHelpers.RunClassConstructor(typeof(ArcLocalization).TypeHandle);
+        }
+        finally
+        {
+            Reactive.DefaultDispatcher = previousDefault;
+            Reactive.CurrentThreadDispatcher = previousCurrent;
+        }
+    }
+
     public static AwTestSession Fresh() => new();
 }
 
@@ -71,6 +99,14 @@ public sealed class AwTestSession : IDisposable
     public AwPlatformServices PlatformServices { get; }
 
     public AwThemeService ThemeService { get; }
+
+    /// <summary>Puts the theme on the classic layout, whose sizes and colors differ from those of the default one.</summary>
+    public void UseClassicLayout() => Settings.Update(static settings =>
+    {
+        settings.Layout.Preset = WorkbenchLayoutPresets.Classic;
+        settings.Layout.SidebarMode = SidebarLayoutModes.Classic;
+        settings.Layout.ShowActivityBar = true;
+    });
 
     /// <summary>Advances the headless platform by <paramref name="count"/> deterministic 60Hz frames.</summary>
     public void PumpFrames(int count = 2)
@@ -191,7 +227,7 @@ public sealed class AwTestSession : IDisposable
     }
 
     /// <summary>Mounts an arbitrary AwAUI <see cref="Node"/> on a <see cref="HeadlessWindow"/> with ArcTheme attached.</summary>
-    public AwMountedNodeHandle MountNode(Node node, Size? size = null)
+    public AwMountedNodeHandle MountNode(Node node, Size? size = null, Action<UIHost>? beforeMount = null)
     {
         ArgumentNullException.ThrowIfNull(node);
         var window = (HeadlessWindow)Platform.CreateWindow(new WindowOptions
@@ -202,6 +238,7 @@ public sealed class AwTestSession : IDisposable
         var host = new UIHost(window, Renderer, TextEngine, Platform.Dispatcher, Platform.HeadlessSettings);
         host.Root.UseArcFonts();
         ThemeService.Attach(host.Root);
+        beforeMount?.Invoke(host);
         host.Mount(node);
         window.Show();
         host.RequestFrame();

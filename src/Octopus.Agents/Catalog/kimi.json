@@ -5,6 +5,7 @@
   "icon": "kimi",
   "homepage": "https://code.kimi.com",
   "verified": false,
+  "providerTakeover": { "protocols": ["openaiChat", "openaiResponses", "anthropic"] },
   "detect": {
     "executables": ["kimi"],
     "versionArgs": ["--version"],
@@ -12,13 +13,19 @@
     "installHints": [
       { "kind": "script", "command": "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash" },
       { "kind": "npm", "command": "npm i -g @moonshot-ai/kimi-code" }
-    ]
+    ],
+    "latest": { "kind": "npm", "package": "@moonshot-ai/kimi-code" }
   },
   "capabilities": {
     "model": {
       "args": ["-m", "{value}"],
       "allowCustom": true,
-      "options": []
+      "options": [
+        { "id": "kimi-k3.1-pro", "label": "Kimi K3.1 Pro" },
+        { "id": "kimi-k3.1-pro-highspeed", "label": "Kimi K3.1 Pro Highspeed" },
+        { "id": "kimi-k3", "label": "Kimi K3" },
+        { "id": "kimi-for-coding", "label": "Kimi for Coding" }
+      ]
     },
     "permission": {
       "default": "default",

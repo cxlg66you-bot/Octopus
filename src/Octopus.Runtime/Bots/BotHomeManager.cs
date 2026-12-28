@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Octopus.Core.Bots;
+using Octopus.Core.Bots.Channels;
 using Octopus.Storage;
 
 namespace Octopus.App.Bots;
@@ -116,11 +117,13 @@ public sealed class BotHomeManager(
                 Slug = bot.Slug,
                 AgentId = bot.AgentId,
                 Model = bot.Model,
+                BackendRef = bot.BackendRef,
                 HostDeviceKey = bot.HostDeviceKey,
                 Color = bot.Color,
                 IsPaused = bot.IsPaused,
                 HomeChatId = bot.HomeChatId,
                 Connectors = [.. bot.Connectors.Where(c => c.Enabled).Select(c => c.DisplayName)],
+                Channels = [.. bot.Channels],
                 CreatedAt = bot.CreatedAt,
                 UpdatedAt = DateTimeOffset.UtcNow,
             };
@@ -170,17 +173,49 @@ public sealed class BotHomeManager(
                 && string.Equals(existing.Slug, candidate.Slug, StringComparison.Ordinal)
                 && string.Equals(existing.AgentId, candidate.AgentId, StringComparison.Ordinal)
                 && string.Equals(existing.Model, candidate.Model, StringComparison.Ordinal)
+                && string.Equals(existing.BackendRef, candidate.BackendRef, StringComparison.Ordinal)
                 && string.Equals(existing.HostDeviceKey, candidate.HostDeviceKey, StringComparison.Ordinal)
                 && string.Equals(existing.Color, candidate.Color, StringComparison.Ordinal)
                 && existing.IsPaused == candidate.IsPaused
                 && string.Equals(existing.HomeChatId, candidate.HomeChatId, StringComparison.Ordinal)
                 && existing.CreatedAt == candidate.CreatedAt
-                && existing.Connectors.SequenceEqual(candidate.Connectors, StringComparer.Ordinal);
+                && existing.Connectors.SequenceEqual(candidate.Connectors, StringComparer.Ordinal)
+                && AreManifestChannelsEqual(existing.Channels, candidate.Channels);
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
             return false;
         }
+    }
+
+    private static bool AreManifestChannelsEqual(
+        IReadOnlyList<BotChannelBinding>? left,
+        IReadOnlyList<BotChannelBinding>? right)
+    {
+        var leftCount = left?.Count ?? 0;
+        var rightCount = right?.Count ?? 0;
+        if (leftCount != rightCount)
+        {
+            return false;
+        }
+
+        if (leftCount == 0)
+        {
+            return true;
+        }
+
+        var typeInfo = OctopusJsonContext.FileTypeInfo<BotChannelBinding>();
+        for (var i = 0; i < leftCount; i++)
+        {
+            var leftJson = JsonSerializer.Serialize(left![i], typeInfo);
+            var rightJson = JsonSerializer.Serialize(right![i], typeInfo);
+            if (!string.Equals(leftJson, rightJson, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>Synchronizes <c>~/.octopus/bots/&lt;slug&gt;/.mcp.json</c> for CLI agents (never writes plaintext secrets).</summary>
@@ -485,6 +520,9 @@ public sealed class BotHomeManager(
         <!-- Notes, not instructions. One durable fact or preference per line. -->
         """;
 
+    /// <summary>Present only on Octopus Cloud images, which ship the on-demand desktop and browser.</summary>
+    private const string CloudChromeWrapperPath = "/usr/local/bin/octopus-chrome";
+
     private static string BuildAgentsMarkdown(BotDefinition bot, Octopus.Agents.Memory.IProjectMemoryService? projectMemory = null)
     {
         var sb = new StringBuilder();
@@ -521,6 +559,14 @@ public sealed class BotHomeManager(
         sb.AppendLine("When the owner asks you to continuously follow up on a task with a timeline or deadline, pass `start_at`, `due_at`, `depends_on` (for phased tasks), and `follow_up` to `work_item_create`");
         sb.AppendLine("(or link via `schedule_create` with `work_item_id` and `ends_at`) so the task span and checkpoints appear on the Calendar automatically.");
         sb.AppendLine("Update `progress` / `due_at` / `schedule_update` as plans evolve, and call `work_item_set_status` (`done` or `canceled`) once finished so Octopus auto-stops linked follow-ups.");
+        if (File.Exists(CloudChromeWrapperPath))
+        {
+            sb.AppendLine();
+            sb.AppendLine("## Browser (Octopus Cloud)");
+            sb.AppendLine("This machine has a persistent, visible Chromium browser, but it only runs on demand. Before any browser work call `desktop_ensure` of the");
+            sb.AppendLine("`octopus-bot` MCP server, then drive it over CDP as described by the `octopus-desktop` skill. When a page needs a login, QR scan, 2FA or CAPTCHA,");
+            sb.AppendLine("call `desktop_request_takeover`, tell the owner (in the chat or IM channel they are using) to finish it in the Remote Desktop pane, and continue after they reply.");
+        }
         if (bot.Connectors.Any(c => c.Enabled))
         {
             sb.AppendLine();

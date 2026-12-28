@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using AwA.Arc;
 using AwAUI.Platform;
@@ -22,8 +23,12 @@ public static partial class AwSidebarStyles
     public const int MaxCachedIcons = 64;
     public const long MaxCachedIconBytes = 16L * 1024 * 1024;
     private const long MaxSingleIconBytes = 4L * 1024 * 1024;
+    private const long IconPathCacheTtlMs = 15_000;
+    private static IconRoot? s_iconDataDirectory;
+    private const int MaxIconPathCacheEntries = 512;
 
     private static int s_registered;
+    private static readonly ConcurrentDictionary<string, (string? Path, long ExpiryTicks)> IconPathCache = new(StringComparer.Ordinal);
     private static readonly AwBoundedImageCache IconCache = new(
         "sidebar-icon",
         MaxCachedIcons,
@@ -34,7 +39,31 @@ public static partial class AwSidebarStyles
 
     internal static long CachedIconBytes => IconCache.TotalBytes;
 
-    public static void ClearIconCache() => IconCache.Clear();
+    public static void ClearIconCache()
+    {
+        IconCache.Clear();
+        IconPathCache.Clear();
+    }
+
+    private sealed record IconRoot(IAppPaths Paths, string Directory);
+
+    public static void InvalidateIconPathCache(string? entityId = null)
+    {
+        if (string.IsNullOrWhiteSpace(entityId))
+        {
+            IconPathCache.Clear();
+            return;
+        }
+
+        var suffix = "\0" + entityId;
+        foreach (var key in IconPathCache.Keys)
+        {
+            if (key.EndsWith(suffix, StringComparison.Ordinal))
+            {
+                IconPathCache.TryRemove(key, out _);
+            }
+        }
+    }
 
     /// <summary>
     /// Returns true when <paramref name="e"/> represents a right-click or macOS Ctrl+click context-menu trigger
@@ -55,6 +84,35 @@ public static partial class AwSidebarStyles
           <path d="M20 14h2" />
           <path d="M15 13v2" />
           <path d="M9 13v2" />
+        </svg>
+        """);
+
+    /// <summary>Lucide <c>corner-down-right</c> vector icon that leads every row nested under a session.</summary>
+    public static SvgDocument CornerDownRightIcon { get; } = SvgDocument.Parse(
+        """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="m15 10 5 5-5 5" />
+          <path d="M4 4v7a4 4 0 0 0 4 4h12" />
+        </svg>
+        """);
+
+    /// <summary>Lucide <c>arrow-left-right</c> vector icon that marks sessions talking to each other.</summary>
+    public static SvgDocument ArrowLeftRightIcon { get; } = SvgDocument.Parse(
+        """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 3 4 7l4 4" />
+          <path d="M4 7h16" />
+          <path d="m16 21 4-4-4-4" />
+          <path d="M20 17H4" />
+        </svg>
+        """);
+
+    /// <summary>Lucide <c>arrow-down-left</c> vector icon that marks work another session or computer handed over.</summary>
+    public static SvgDocument ArrowDownLeftIcon { get; } = SvgDocument.Parse(
+        """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M17 7 7 17" />
+          <path d="M17 17H7V7" />
         </svg>
         """);
 
@@ -286,9 +344,25 @@ public static partial class AwSidebarStyles
         return string.IsNullOrEmpty(resolvedPath) ? null : IconCache.TryLoad(resolvedPath);
     }
 
+    /// <summary>
+    /// <see cref="IAppPaths.DataDirectory"/> creates the folder on every read, which touches the disk; the rail asks once per icon on
+    /// every rebuild, on the UI thread.
+    /// </summary>
+    private static string? IconDataDirectory()
+    {
+        if (!AwAppHost.IsInitialized || AwAppHost.TryGetExisting<IAppPaths>() is not { } paths) return null;
+        var known = s_iconDataDirectory;
+        if (known is null || !ReferenceEquals(known.Paths, paths))
+        {
+            s_iconDataDirectory = known = new IconRoot(paths, paths.DataDirectory);
+        }
+
+        return known.Directory;
+    }
+
     private static string? ResolveIconFilePath(string? explicitPath, string? entityId)
     {
-        var dataDir = AwAppHost.IsInitialized ? AwAppHost.TryGetExisting<IAppPaths>()?.DataDirectory : null;
+        var dataDir = IconDataDirectory();
 
         if (!string.IsNullOrWhiteSpace(explicitPath))
         {
@@ -305,24 +379,47 @@ public static partial class AwSidebarStyles
 
         if (!string.IsNullOrWhiteSpace(entityId) && !string.IsNullOrWhiteSpace(dataDir))
         {
+            var cacheKey = string.Concat(dataDir, "\0", entityId);
+            var now = Environment.TickCount64;
+            if (IconPathCache.TryGetValue(cacheKey, out var cached) && now < cached.ExpiryTicks)
+            {
+                return cached.Path;
+            }
+
             var iconsDir = Path.Combine(dataDir, "project-icons");
-            var png = Path.Combine(iconsDir, entityId + ".png");
-            if (File.Exists(png))
+            string? resolved = null;
+            if (Directory.Exists(iconsDir))
             {
-                return png;
+                var png = Path.Combine(iconsDir, entityId + ".png");
+                if (File.Exists(png))
+                {
+                    resolved = png;
+                }
+                else
+                {
+                    var jpg = Path.Combine(iconsDir, entityId + ".jpg");
+                    if (File.Exists(jpg))
+                    {
+                        resolved = jpg;
+                    }
+                    else
+                    {
+                        var webp = Path.Combine(iconsDir, entityId + ".webp");
+                        if (File.Exists(webp))
+                        {
+                            resolved = webp;
+                        }
+                    }
+                }
             }
 
-            var jpg = Path.Combine(iconsDir, entityId + ".jpg");
-            if (File.Exists(jpg))
+            if (IconPathCache.Count >= MaxIconPathCacheEntries)
             {
-                return jpg;
+                IconPathCache.Clear();
             }
 
-            var webp = Path.Combine(iconsDir, entityId + ".webp");
-            if (File.Exists(webp))
-            {
-                return webp;
-            }
+            IconPathCache[cacheKey] = (resolved, now + IconPathCacheTtlMs);
+            return resolved;
         }
 
         return null;
@@ -354,6 +451,18 @@ public static partial class AwSidebarStyles
 
     public static bool IsReducedMotion => ArcThemeManager.MotionLevel == ArcMotionLevel.Reduced;
 
+    /// <summary>Frames one row nested under a session, so delegated sessions and subagents line up the same way.</summary>
+    public static Div BuildNestedRow(Node content, string key) => new()
+    {
+        Key = key,
+        Class = "octopus-nested-row",
+        Children =
+        [
+            new Svg(CornerDownRightIcon) { Class = "octopus-nested-row-guide" },
+            new Div { Class = "octopus-nested-row-content", Children = [content] },
+        ],
+    };
+
     public static Div BuildCalmRing(int sizePx = 10)
     {
         var reduced = IsReducedMotion;
@@ -373,6 +482,31 @@ public static partial class AwSidebarStyles
                 },
             ],
         };
+    }
+
+    /// <summary>One entry of the second line of a session row or worktree header: a small icon and a short text.</summary>
+    internal static Div BuildMetaEntry(string slot, string kind, SvgDocument? icon, string text, string? tip = null, int? maxTextWidth = null)
+    {
+        var entry = new Div { Class = "octopus-meta-entry " + kind };
+        entry.Attributes["data-slot"] = slot;
+        if (!string.IsNullOrWhiteSpace(tip))
+        {
+            entry.Attributes["title"] = tip;
+        }
+
+        if (icon is not null)
+        {
+            entry.Children.Add(new Svg(icon) { Class = "octopus-meta-icon" });
+        }
+
+        var label = new Text(text) { Class = "octopus-meta-text" };
+        if (maxTextWidth is { } width)
+        {
+            label.Style = string.Create(CultureInfo.InvariantCulture, $"max-width:{width}px;");
+        }
+
+        entry.Children.Add(label);
+        return entry;
     }
 
     public static Div BuildCalmPulseDot(bool isWaiting = false)

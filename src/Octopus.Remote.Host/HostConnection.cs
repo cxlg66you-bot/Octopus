@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Threading.Channels;
 using Octopus.Remote.Protocol;
 using Octopus.Remote.Security;
@@ -41,6 +42,7 @@ internal sealed class HostConnection : IAsyncDisposable
     private readonly Action<string, string?>? _onPolicyHashObserved;
     private readonly TeamSessionCoordinator? _teamSessions;
     private readonly HostAuditCollector? _auditCollector;
+    private readonly Func<DevicePublicKey, DeviceDescription, IReadOnlyList<string>, bool>? _onReverseAccess;
     private readonly ConcurrentDictionary<string, IDisposable> _sessionPresenceSubs = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, LspSession> _lspBySession = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<uint, LspSession> _lspByChannel = new();
@@ -57,6 +59,7 @@ internal sealed class HostConnection : IAsyncDisposable
     private volatile bool _released;
     private volatile HelloMessage? _theirs;
     private volatile bool _supportsAcpV2;
+    private volatile bool _showsAcpSubagents;
     private volatile TeamConnectionPrincipal? _principal;
 
     public HostConnection(
@@ -70,7 +73,8 @@ internal sealed class HostConnection : IAsyncDisposable
         TeamGatewayLoopbackProxy? teamProxy = null,
         Action<string, string?>? onPolicyHashObserved = null,
         TeamSessionCoordinator? teamSessions = null,
-        HostAuditCollector? auditCollector = null)
+        HostAuditCollector? auditCollector = null,
+        Func<DevicePublicKey, DeviceDescription, IReadOnlyList<string>, bool>? onReverseAccess = null)
     {
         _connection = connection;
         _workspace = workspace;
@@ -83,6 +87,7 @@ internal sealed class HostConnection : IAsyncDisposable
         _onPolicyHashObserved = onPolicyHashObserved;
         _teamSessions = teamSessions;
         _auditCollector = auditCollector;
+        _onReverseAccess = onReverseAccess;
     }
 
     public RemoteConnection Connection => _connection;
@@ -187,7 +192,9 @@ internal sealed class HostConnection : IAsyncDisposable
         RemoteHello.Answer(_connection, _hello, theirs =>
         {
             _theirs = theirs;
-            _supportsAcpV2 = RemoteHello.Shared(_hello, theirs).Contains(RemoteMethods.CapabilityAcpV2);
+            var shared = RemoteHello.Shared(_hello, theirs);
+            _supportsAcpV2 = shared.Contains(RemoteMethods.CapabilityAcpV2);
+            _showsAcpSubagents = shared.Contains(RemoteMethods.CapabilityAcpStopSubagent);
         });
         _connection.Handle(RemoteMethods.HostInfo, json.Nothing, json.HostInfoMessage, (_, _) => Task.FromResult(_workspace.Info));
         _connection.Handle(RemoteMethods.ProjectList, json.Nothing, json.ProjectListMessage, async (_, _) =>
@@ -392,6 +399,8 @@ internal sealed class HostConnection : IAsyncDisposable
             (request, ct) => _workspace.GetSystemMetricsAsync(request, ct));
         _connection.Handle(RemoteMethods.SystemSignalProcess, json.SignalProcessMessage, json.SignalProcessResultMessage,
             async (request, ct) => new SignalProcessResultMessage { Ok = await _workspace.SignalProcessAsync(request, ct).ConfigureAwait(false) });
+        _connection.Handle(RemoteMethods.PeerReverseAccess, json.ReverseAccessOfferMessage, json.ReverseAccessResultMessage,
+            (request, _) => Task.FromResult(new ReverseAccessResultMessage { Accepted = AcceptReverseAccess(request) }));
         _connection.Handle(RemoteMethods.ProcessRun, json.RemoteProcessRunMessage, json.RemoteProcessRunResultMessage,
             async (request, ct) =>
             {
@@ -725,7 +734,7 @@ internal sealed class HostConnection : IAsyncDisposable
             return AttachConversationAsync(request.ItemId, effectiveTunnel, request.Reconnect);
         });
         _connection.Handle(RemoteMethods.AcpHistory, json.AcpHistoryRequestMessage, json.AcpHistoryMessage,
-            (request, _) => _workspace.ReadConversationHistoryAsync(request));
+            (request, _) => ReadConversationHistoryAsync(request));
         _connection.Handle(RemoteMethods.AcpDetach, json.AcpRefMessage, json.Nothing, (request, _) =>
         {
             StopConversation(request.ItemId);
@@ -805,10 +814,20 @@ internal sealed class HostConnection : IAsyncDisposable
             await _workspace.ManageQueueAsync(request).ConfigureAwait(false);
             return new Nothing();
         });
+        _connection.Handle(RemoteMethods.AcpRetryTurn, json.AcpRetryTurnMessage, json.Nothing, async (request, _) =>
+        {
+            await _workspace.RetryConversationTurnAsync(request).ConfigureAwait(false);
+            return new Nothing();
+        });
         _connection.Handle(RemoteMethods.AcpMentionTargets, json.AcpMentionTargetsRequestMessage, json.AcpMentionTargetsMessage,
             (request, _) => _workspace.ListMentionTargetsAsync(request));
-        _connection.Handle(RemoteMethods.AcpFork, json.AcpRefMessage, json.AcpForkResponseMessage,
-            (request, ct) => _workspace.ForkConversationAsync(request.ItemId, ct));
+        _connection.Handle(RemoteMethods.AcpFork, json.AcpForkRequestMessage, json.AcpForkResponseMessage,
+            (request, ct) => _workspace.ForkConversationAsync(request, ct));
+        _connection.Handle(RemoteMethods.AcpStopSubagent, json.AcpStopSubagentMessage, json.Nothing, async (request, _) =>
+        {
+            await _workspace.StopSubagentAsync(request).ConfigureAwait(false);
+            return new Nothing();
+        });
         _connection.Handle(RemoteMethods.AcpSessionList, json.AcpRefMessage, json.AcpSessionListMessage,
             (request, ct) => _workspace.ListConversationSessionsAsync(request.ItemId, ct));
         _connection.Handle(RemoteMethods.AcpSessionLoad, json.AcpSessionLoadRequestMessage, json.Nothing, async (request, ct) =>
@@ -913,6 +932,21 @@ internal sealed class HostConnection : IAsyncDisposable
             (request, ct) => _workspace.DecideBotChannelPairingAsync(request, ct));
         _connection.Handle(RemoteMethods.BotChannelDetailGet, json.BotChannelRefMessage, json.BotChannelDetailMessage,
             (request, ct) => _workspace.GetBotChannelDetailAsync(request, ct));
+        _connection.Handle(RemoteMethods.BotDelegationState, json.BotDelegationStateRequestMessage, json.BotDelegationStateMessage,
+            (request, ct) => _workspace.GetBotDelegationStateAsync(request, ct));
+        _connection.Handle(RemoteMethods.BotDelegationDiscover, json.BotRefMessage, json.BotDelegationDiscoveryListMessage,
+            (request, ct) => _workspace.DiscoverBotDelegationTargetsAsync(request, ct));
+        _connection.Handle(RemoteMethods.BotDelegationGrant, json.GrantBotDelegationMessage, json.BotDelegationGrantMessage,
+            (request, ct) => _workspace.GrantBotDelegationAsync(request, ct));
+        _connection.Handle(RemoteMethods.BotDelegationUpdate, json.UpdateBotDelegationGrantMessage, json.BotDelegationGrantMessage,
+            (request, ct) => _workspace.UpdateBotDelegationGrantAsync(request, ct));
+        _connection.Handle(RemoteMethods.BotDelegationRevoke, json.RevokeBotDelegationGrantMessage, json.Nothing, async (request, ct) =>
+        {
+            await _workspace.RevokeBotDelegationGrantAsync(request, ct).ConfigureAwait(false);
+            return new Nothing();
+        });
+        _connection.Handle(RemoteMethods.BotDelegationTaskCancel, json.CancelBotDelegationTaskMessage, json.CancelBotDelegationTaskResultMessage,
+            (request, ct) => _workspace.CancelBotDelegationTaskAsync(request, ct));
     }
 
     private void RegisterBotGroups(RemoteJsonContext json)
@@ -952,6 +986,23 @@ internal sealed class HostConnection : IAsyncDisposable
             return new Nothing();
         });
     }
+
+    /// <summary>
+    /// Remembers the connected device as a computer this one can dial back. Only a desktop that came in as a paired
+    /// device is taken (team connections are ephemeral and never remembered), and only the few well-formed addresses.
+    /// </summary>
+    private bool AcceptReverseAccess(ReverseAccessOfferMessage offer)
+    {
+        if (_onReverseAccess is null || _teamAuthenticator is not null) return false;
+        if (PeerDescription.Kind != DeviceKind.Desktop) return false;
+        var addresses = offer.Addresses
+            .Take(MaxReverseAddresses)
+            .Where(static text => Uri.TryCreate(text, UriKind.Absolute, out var uri) && uri.Scheme is "ws" or "wss" && !uri.IsLoopback && uri.Host.Length > 0)
+            .ToList();
+        return _onReverseAccess(Peer, PeerDescription, addresses);
+    }
+
+    private const int MaxReverseAddresses = 8;
 
     private void RegisterPlatform(RemoteJsonContext json)
     {
@@ -1035,6 +1086,32 @@ internal sealed class HostConnection : IAsyncDisposable
         return snapshot;
     }
 
+    // A conversation too large for one frame could not be opened at all: it shows fewer entries instead.
+    private static void FitSnapshot(RemoteConnection connection, AcpSnapshotMessage snapshot)
+    {
+        var all = snapshot.Entries;
+        snapshot.Entries = AcpEntryFitter.Fit(all, entries =>
+        {
+            snapshot.Entries = entries;
+            return AcpEntryFitter.FitsInFrame(connection, snapshot, RemoteJsonContext.Default.AcpSnapshotMessage);
+        });
+        if (snapshot.Entries.Count < all.Count) snapshot.HasEarlier = true;
+    }
+
+    private async Task<AcpHistoryMessage> ReadConversationHistoryAsync(AcpHistoryRequestMessage request)
+    {
+        var page = await _workspace.ReadConversationHistoryAsync(request).ConfigureAwait(false);
+        var all = page.Entries;
+        page.Entries = AcpEntryFitter.Fit(all, entries =>
+        {
+            page.Entries = entries;
+            return AcpEntryFitter.FitsInFrame(_connection, page, RemoteJsonContext.Default.AcpHistoryMessage);
+        });
+        // What was left out is the older part, so the next page starts there.
+        if (page.Entries.Count < all.Count) page.HasEarlier = true;
+        return page;
+    }
+
     private void StopConversation(string itemId)
     {
         ConversationSubscriber? subscriber;
@@ -1053,6 +1130,9 @@ internal sealed class HostConnection : IAsyncDisposable
 
     /// <summary>True when both this host and the connected peer negotiated <see cref="RemoteMethods.CapabilityAcpV2"/>.</summary>
     private bool SupportsAcpV2 => _supportsAcpV2;
+
+    /// <summary>A device that does not show subagents is spared their steps and answers.</summary>
+    private bool ShowsAcpSubagents => _showsAcpSubagents;
 
     /// <summary>
     /// What one attached GUI conversation sends to the device: the snapshot as the answer to <c>acp/attach</c>, then
@@ -1083,7 +1163,8 @@ internal sealed class HostConnection : IAsyncDisposable
                 _sequence = seq;
                 disposed = _disposed;
             }
-            var snapshot = AdaptSnapshotForPeer(raw, itemId, seq, supportsV2);
+            var snapshot = AdaptSnapshotForPeer(raw, itemId, seq, supportsV2, owner.ShowsAcpSubagents);
+            FitSnapshot(owner._connection, snapshot);
             if (disposed) attachment.Dispose();
             else _ = Task.Run(SendLoopAsync);
             return snapshot;
@@ -1112,23 +1193,19 @@ internal sealed class HostConnection : IAsyncDisposable
             try
             {
                 var supportsV2 = owner.SupportsAcpV2;
+                var showsSubagents = owner.ShowsAcpSubagents;
                 await foreach (var update in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
                 {
                     long sequence;
                     lock (_gate)
                     {
                         if (_disposed) break;
-                        sequence = ++_sequence;
+                        // A skipped number is a gap, and a gap makes the device attach again.
+                        _sequence += update.Resync ? 2 : 1;
+                        sequence = _sequence;
                     }
-                    var numbered = AdaptUpdateForPeer(update, itemId, sequence, supportsV2);
-                    try
-                    {
-                        await owner._connection.NotifyAsync(RemoteMethods.AcpUpdate, numbered, RemoteJsonContext.Default.AcpUpdateMessage).ConfigureAwait(false);
-                    }
-                    catch (RemoteException e) when (e.Code == RemoteProtocol.MessageTooLarge)
-                    {
-                        // One update too large for the link is dropped; the ones after it still go.
-                    }
+                    var numbered = AdaptUpdateForPeer(update, itemId, sequence, supportsV2, showsSubagents);
+                    await SendAsync(numbered).ConfigureAwait(false);
                 }
             }
             catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException)
@@ -1137,7 +1214,26 @@ internal sealed class HostConnection : IAsyncDisposable
             }
         }
 
-        private static AcpSnapshotMessage AdaptSnapshotForPeer(AcpSnapshotMessage raw, string itemId, long sequence, bool supportsV2) => new()
+        private async Task SendAsync(AcpUpdateMessage update)
+        {
+            var entries = update.Upserts;
+            for (var level = 0; ; level++)
+            {
+                try
+                {
+                    await owner._connection.NotifyAsync(RemoteMethods.AcpUpdate, update, RemoteJsonContext.Default.AcpUpdateMessage).ConfigureAwait(false);
+                    return;
+                }
+                catch (RemoteException e) when (e.Code == RemoteProtocol.MessageTooLarge)
+                {
+                    // Too large even at its shortest: this one is dropped; the ones after it still go.
+                    if (entries.Count == 0 || level == AcpEntryFitter.TrimLevels) return;
+                    update.Upserts = AcpEntryFitter.Trim(entries, level);
+                }
+            }
+        }
+
+        private static AcpSnapshotMessage AdaptSnapshotForPeer(AcpSnapshotMessage raw, string itemId, long sequence, bool supportsV2, bool showsSubagents) => new()
         {
             ItemId = itemId,
             ProtocolVersion = supportsV2 ? AcpProtocolVersions.V2 : AcpProtocolVersions.V1,
@@ -1155,10 +1251,13 @@ internal sealed class HostConnection : IAsyncDisposable
             QueuedPrompts = raw.QueuedPrompts,
             Composer = raw.Composer,
             Tasks = raw.Tasks,
-            Subagents = raw.Subagents,
+            Subagents = showsSubagents ? raw.Subagents : null,
+            Telemetry = raw.Telemetry,
+            CanFork = raw.CanFork,
+            CanListSessions = raw.CanListSessions,
         };
 
-        private static AcpUpdateMessage AdaptUpdateForPeer(AcpUpdateMessage update, string itemId, long sequence, bool supportsV2)
+        private static AcpUpdateMessage AdaptUpdateForPeer(AcpUpdateMessage update, string itemId, long sequence, bool supportsV2, bool showsSubagents)
         {
             if (supportsV2)
             {
@@ -1180,7 +1279,8 @@ internal sealed class HostConnection : IAsyncDisposable
                     QueuedPrompts = update.QueuedPrompts,
                     Composer = update.Composer,
                     Tasks = update.Tasks,
-                    Subagents = update.Subagents,
+                    Subagents = showsSubagents ? update.Subagents : null,
+                    Telemetry = update.Telemetry,
                 };
             }
 
@@ -1221,7 +1321,8 @@ internal sealed class HostConnection : IAsyncDisposable
                 QueuedPrompts = update.QueuedPrompts,
                 Composer = update.Composer,
                 Tasks = update.Tasks,
-                Subagents = update.Subagents,
+                Subagents = showsSubagents ? update.Subagents : null,
+                Telemetry = update.Telemetry,
             };
         }
 
@@ -1348,6 +1449,7 @@ internal sealed class HostConnection : IAsyncDisposable
                 _onUserInput?.Invoke();
                 if (!desktop.EnqueueInput(payload.Span))
                 {
+                    Trace.TraceWarning($"[remote-host] Desktop input queue overflow on channel {header.Channel} (session {desktop.SessionId}); closing desktop stream.");
                     if (_desktopByChannel.TryRemove(header.Channel, out var overflowed))
                     {
                         _desktopBySession.TryRemove(overflowed.SessionId, out _);
@@ -2686,8 +2788,9 @@ internal sealed class HostConnection : IAsyncDisposable
                     }
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                Trace.TraceWarning($"[remote-host] Desktop input drain failed on channel {channel} (session {sessionId}): {ex.GetType().Name}: {ex.Message}");
                 owner._desktopBySession.TryRemove(sessionId, out _);
                 owner._desktopByChannel.TryRemove(channel, out _);
                 await DisposeAsync().ConfigureAwait(false);

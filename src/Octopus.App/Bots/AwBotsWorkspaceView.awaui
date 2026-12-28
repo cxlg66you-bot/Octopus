@@ -4,6 +4,7 @@
 @using global::Octopus.App.Bots.Live
 @using global::Octopus.App.Bots.Remote
 @using global::Octopus.Core.Bots
+@using global::Octopus.Runtime
 
 @{
     var bots = EffectiveBots;
@@ -74,7 +75,7 @@
                 <AwBotGroupRoomView Bridge="@Bridge"
                                     Group="@grp"
                                     Members="@ResolveGroupMembers(bots, grp)"
-                                    AvailableBots="@bots"
+                                    AvailableBots="@(Bridge?.BuildGroupCandidates() ?? bots)"
                                     OnGroupDeleted="@(_ => { SelectedGroupId = ""; ActiveMode = "bot"; Revision++; })" />
             }
             else
@@ -157,7 +158,7 @@
                     <AwNewBotDialogView OnCreated="OnBotCreated" OnClose="@(() => ActiveModal = "")" />
                     break;
                 case "new-group":
-                    <AwBotGroupDialogView Bridge="@Bridge" AvailableBots="@bots" OnCreated="OnGroupCreated" OnClose="@(() => ActiveModal = "")" />
+                    <AwBotGroupDialogView Bridge="@Bridge" AvailableBots="@(Bridge?.BuildGroupCandidates() ?? bots)" OnCreated="OnGroupCreated" OnClose="@(() => ActiveModal = "")" />
                     break;
                 case "work-item":
                     <AwBotWorkItemDialogView Bridge="@Bridge" BotId="@selectedBot?.Id" OnSaved="OnWorkItemCreated" OnClose="@(() => ActiveModal = "")" />
@@ -225,7 +226,12 @@
 
     private IReadOnlyList<BotDefinition> EffectiveBots => Bridge is not null ? Bridge.Bots : _bots;
     private IReadOnlyList<AwBotGroupEntry> EffectiveGroups => Bridge is not null ? Bridge.Groups : _groups;
-    private IReadOnlyList<AwBotChannelEntry> EffectiveChannels => Bridge is not null ? Bridge.Channels : _channels;
+    private IReadOnlyList<AwBotChannelEntry> EffectiveChannels =>
+        Bridge is not null
+            ? (SelectedBot is { } bot ? Bridge.GetChannelsForBot(bot) : [])
+            : (SelectedBot is { } localBot
+                ? [.. _channels.Where(c => string.IsNullOrEmpty(c.BotId) || string.Equals(c.BotId, localBot.Id, StringComparison.Ordinal))]
+                : []);
     private string EffectiveSelectedBotId => !string.IsNullOrEmpty(SelectedBotId) ? SelectedBotId : Bridge?.SelectedBotId ?? EffectiveBots.FirstOrDefault()?.Id ?? "";
     private string EffectiveSelectedGroupId => !string.IsNullOrEmpty(SelectedGroupId) ? SelectedGroupId : Bridge?.SelectedGroupId ?? EffectiveGroups.FirstOrDefault()?.Id ?? "";
     private string EffectiveSelectedChatId => !string.IsNullOrEmpty(SelectedChatId) ? SelectedChatId : Bridge?.SelectedChatId ?? SelectedBot?.ActiveChatId ?? "";
@@ -457,8 +463,8 @@
         ActiveMode = "channel";
     }
 
-    private static IReadOnlyList<BotDefinition> ResolveGroupMembers(IReadOnlyList<BotDefinition> bots, AwBotGroupEntry grp) =>
-        [.. bots.Where(b => grp.MemberBotIds.Contains(b.Id, StringComparer.Ordinal))];
+    private IReadOnlyList<BotDefinition> ResolveGroupMembers(IReadOnlyList<BotDefinition> bots, AwBotGroupEntry grp) =>
+        Bridge?.ResolveGroupMembers(grp) ?? [.. bots.Where(b => grp.MemberBotIds.Contains(b.Id, StringComparer.Ordinal))];
 
     private static IReadOnlyCollection<string> GetSelectedBotConnectorAppIds(BotDefinition? bot) =>
         bot is null
@@ -518,6 +524,12 @@
     {
         if (Bridge is not null)
         {
+            if (Bridge.IsRemoteBot(botId))
+            {
+                _ = DeleteRemoteBotAsync(Bridge, botId);
+                return;
+            }
+
             Bridge.DeleteBot(botId);
             SelectedBotId = Bridge.SelectedBotId ?? "";
         }
@@ -528,6 +540,27 @@
         }
 
         Revision++;
+    }
+
+    private async Task DeleteRemoteBotAsync(AwBotRuntimeBridge bridge, string botId)
+    {
+        try
+        {
+            var deleted = await bridge.DeleteBotAsync(botId).ConfigureAwait(false);
+            if (!deleted)
+            {
+                return;
+            }
+
+            await HostDispatcher.InvokeAsync(() =>
+            {
+                SelectedBotId = bridge.SelectedBotId ?? "";
+                Revision++;
+            }).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private void OnBotCreated(BotDefinition bot)
@@ -603,7 +636,8 @@
         {
             if (Bridge is not null)
             {
-                if (!bot.Items.Any(i => string.Equals(i.Id, item.Id, StringComparison.Ordinal)))
+                // A remote item is created on its host by the dialog and only appears once it is read back.
+                if (!AwBotUiHelpers.IsRemote(bot) && !bot.Items.Any(i => string.Equals(i.Id, item.Id, StringComparison.Ordinal)))
                 {
                     Bridge.AddWorkItem(
                         bot.Id,

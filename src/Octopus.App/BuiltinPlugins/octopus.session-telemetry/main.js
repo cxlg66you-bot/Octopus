@@ -272,6 +272,11 @@ function buildTooltip(s) {
   return lines.join('\n');
 }
 
+/** A remote host reports session totals only, so its last turn is unknown rather than zero. */
+function fmtLastTurn(s, tokens) {
+  return s.lastTotalTokens > 0 ? fmtCount(tokens) : '—';
+}
+
 function refreshStatusBar() {
   if (!barItem) return;
   const s = latest;
@@ -356,13 +361,106 @@ function metricRow(label, value, color) {
   ]);
 }
 
+function minTotalError(reportedTotal, promptInput, output, thought) {
+  const withSeparateThought = Math.abs(reportedTotal - (promptInput + output + thought));
+  if (thought <= 0 || thought > output) return withSeparateThought;
+  const withEmbeddedThought = Math.abs(reportedTotal - (promptInput + output));
+  return Math.min(withSeparateThought, withEmbeddedThought);
+}
+
+function decomposeTokens(s) {
+  const rawIn = Math.max(0, s.totalInputTokens ?? 0);
+  const cacheRead = Math.max(0, s.totalCachedReadTokens ?? 0);
+  const cacheWrite = Math.max(0, s.totalCachedWriteTokens ?? 0);
+  const rawOut = Math.max(0, s.totalOutputTokens ?? 0);
+  const thought = Math.max(0, s.totalThoughtTokens ?? 0);
+  const reportedTotal = Math.max(0, s.totalTokens ?? 0);
+
+  let promptInput = rawIn;
+  let includesRead = false;
+  let includesWrite = false;
+
+  if (rawIn === 0) {
+    promptInput = cacheRead + cacheWrite;
+  } else if (cacheRead === 0 && cacheWrite === 0) {
+    promptInput = rawIn;
+    includesRead = true;
+    includesWrite = true;
+  } else if (cacheRead > rawIn) {
+    promptInput = rawIn + cacheRead + cacheWrite;
+  } else {
+    const canBeFullyInclusive = cacheRead + cacheWrite <= rawIn;
+    const exclusivePrompt = rawIn + cacheRead + cacheWrite;
+    if (reportedTotal > 0) {
+      const exclusiveErr = minTotalError(reportedTotal, exclusivePrompt, rawOut, thought);
+      const exclusiveTol = Math.max(64, exclusivePrompt / 20);
+      if (canBeFullyInclusive) {
+        let bestPrompt = rawIn;
+        let bestErr = minTotalError(reportedTotal, rawIn, rawOut, thought);
+        includesRead = true;
+        includesWrite = true;
+        if (cacheRead > 0 && cacheWrite > 0) {
+          const hybridPrompt = rawIn + cacheWrite;
+          const hybridErr = minTotalError(reportedTotal, hybridPrompt, rawOut, thought);
+          if (hybridErr < bestErr && hybridErr <= Math.max(64, hybridPrompt / 20)) {
+            bestPrompt = hybridPrompt;
+            bestErr = hybridErr;
+            includesRead = true;
+            includesWrite = false;
+          }
+        }
+        if (exclusiveErr < bestErr && exclusiveErr <= exclusiveTol) {
+          bestPrompt = exclusivePrompt;
+          includesRead = false;
+          includesWrite = false;
+        }
+        promptInput = bestPrompt;
+      } else if (cacheRead > 0 && cacheWrite > 0) {
+        const hybridPrompt = rawIn + cacheWrite;
+        const hybridErr = minTotalError(reportedTotal, hybridPrompt, rawOut, thought);
+        if (hybridErr < exclusiveErr && hybridErr <= Math.max(64, hybridPrompt / 20)) {
+          promptInput = hybridPrompt;
+          includesRead = true;
+          includesWrite = false;
+        } else {
+          promptInput = exclusivePrompt;
+        }
+      } else {
+        promptInput = exclusivePrompt;
+      }
+    } else if (canBeFullyInclusive) {
+      promptInput = rawIn;
+      includesRead = true;
+      includesWrite = true;
+    } else {
+      promptInput = exclusivePrompt;
+    }
+  }
+
+  const uncachedIn = includesRead
+    ? Math.max(0, rawIn - cacheRead - (includesWrite ? cacheWrite : 0))
+    : rawIn;
+
+  let visibleOut = rawOut;
+  if (thought > 0 && thought <= rawOut && reportedTotal > 0) {
+    const embeddedErr = Math.abs(reportedTotal - (promptInput + rawOut));
+    const separateErr = Math.abs(reportedTotal - (promptInput + rawOut + thought));
+    if (embeddedErr < separateErr) {
+      visibleOut = Math.max(0, rawOut - thought);
+    }
+  }
+
+  return { uncachedIn, cacheRead, cacheWrite, visibleOut, thought };
+}
+
 function tokenCompositionBar(s) {
+  const parts = decomposeTokens(s);
   const segments = [
-    { key: 'input', label: t('输入', 'In'), value: s.totalInputTokens ?? 0, color: '#3B82F6' },
-    { key: 'cacheRead', label: t('缓存读', 'Cache R'), value: s.totalCachedReadTokens ?? 0, color: '#22C55E' },
-    { key: 'cacheWrite', label: t('缓存写', 'Cache W'), value: s.totalCachedWriteTokens ?? 0, color: '#F59E0B' },
-    { key: 'output', label: t('输出', 'Out'), value: s.totalOutputTokens ?? 0, color: '#8B5CF6' },
-    { key: 'thought', label: t('思考', 'Think'), value: s.totalThoughtTokens ?? 0, color: '#06B6D4' },
+    { key: 'input', label: t('输入', 'In'), value: parts.uncachedIn, color: '#3B82F6' },
+    { key: 'cacheRead', label: t('缓存读', 'Cache R'), value: parts.cacheRead, color: '#22C55E' },
+    { key: 'cacheWrite', label: t('缓存写', 'Cache W'), value: parts.cacheWrite, color: '#F59E0B' },
+    { key: 'output', label: t('输出', 'Out'), value: parts.visibleOut, color: '#8B5CF6' },
+    { key: 'thought', label: t('思考', 'Think'), value: parts.thought, color: '#06B6D4' },
   ].filter(seg => seg.value > 0);
 
   const total = segments.reduce((acc, seg) => acc + seg.value, 0);
@@ -523,15 +621,15 @@ function renderTelemetryPopover() {
   }
   detailRows.push(
     ui.text(t('Token 明细（累计 / 上轮）', 'Tokens (Total / Last Turn)'), { variant: 'caption', color: 'muted' }),
-    metricRow(t('输入 Input', 'Input'), `${fmtCount(s.totalInputTokens)} / ${fmtCount(s.lastInputTokens)}`),
-    metricRow(t('缓存读取 Cache Read', 'Cache Read'), `${fmtCount(s.totalCachedReadTokens)} / ${fmtCount(s.lastCachedReadTokens)}`, s.totalCachedReadTokens > 0 ? 'success' : 'muted')
+    metricRow(t('输入 Input', 'Input'), `${fmtCount(s.totalInputTokens)} / ${fmtLastTurn(s, s.lastInputTokens)}`),
+    metricRow(t('缓存读取 Cache Read', 'Cache Read'), `${fmtCount(s.totalCachedReadTokens)} / ${fmtLastTurn(s, s.lastCachedReadTokens)}`, s.totalCachedReadTokens > 0 ? 'success' : 'muted')
   );
   if (s.totalCachedWriteTokens > 0 || s.lastCachedWriteTokens > 0) {
-    detailRows.push(metricRow(t('缓存写入 Cache Write', 'Cache Write'), `${fmtCount(s.totalCachedWriteTokens)} / ${fmtCount(s.lastCachedWriteTokens)}`));
+    detailRows.push(metricRow(t('缓存写入 Cache Write', 'Cache Write'), `${fmtCount(s.totalCachedWriteTokens)} / ${fmtLastTurn(s, s.lastCachedWriteTokens)}`));
   }
-  detailRows.push(metricRow(t('输出 Output', 'Output'), `${fmtCount(s.totalOutputTokens)} / ${fmtCount(s.lastOutputTokens)}`));
+  detailRows.push(metricRow(t('输出 Output', 'Output'), `${fmtCount(s.totalOutputTokens)} / ${fmtLastTurn(s, s.lastOutputTokens)}`));
   if (s.totalThoughtTokens > 0 || s.lastThoughtTokens > 0) {
-    detailRows.push(metricRow(t('思考 Thought', 'Thought'), `${fmtCount(s.totalThoughtTokens)} / ${fmtCount(s.lastThoughtTokens)}`));
+    detailRows.push(metricRow(t('思考 Thought', 'Thought'), `${fmtCount(s.totalThoughtTokens)} / ${fmtLastTurn(s, s.lastThoughtTokens)}`));
   }
   if (s.lastTurnDurationSeconds > 0) {
     detailRows.push(metricRow(t('上轮耗时', 'Last Turn Duration'), `${s.lastTurnDurationSeconds.toFixed(2)}s`));

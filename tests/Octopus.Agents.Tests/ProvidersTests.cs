@@ -418,6 +418,35 @@ public sealed class ProvidersTests : IDisposable
         Assert.Equal("https://oc.example/v1", doc.RootElement.GetProperty("provider").GetProperty("octopus").GetProperty("options").GetProperty("baseURL").GetString());
     }
 
+    [Theory]
+    [InlineData("http://127.0.0.1:5103", "http://127.0.0.1:5103/v1")]
+    [InlineData("https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1")]
+    [InlineData("https://gw.example/v1", "https://gw.example/v1")]
+    [InlineData("https://gw.example/v1/", "https://gw.example/v1")]
+    public void Materialize_opencode_anthropic_ensures_v1_base_url(string inputBaseUrl, string expectedBaseUrl)
+    {
+        var opencode = _catalog.Find("opencode")!;
+        var provider = new ModelProviderRecord
+        {
+            Id = "oc-anthropic",
+            Name = "OpenCode Anthropic",
+            Protocol = ProviderProtocol.Anthropic,
+            BaseUrl = inputBaseUrl,
+            Models =
+            [
+                new ManagedModelSpec { Id = "claude-sonnet-4-6", DisplayName = "Claude Sonnet", Enabled = true },
+            ],
+        };
+
+        var result = _materializer.Materialize(opencode, provider, "sk-ant-secret");
+        Assert.True(result.Environment.TryGetValue("OPENCODE_CONFIG_CONTENT", out var providerJson));
+
+        using var doc = JsonDocument.Parse(providerJson!);
+        var octopus = doc.RootElement.GetProperty("provider").GetProperty("octopus");
+        Assert.Equal("@ai-sdk/anthropic", octopus.GetProperty("npm").GetString());
+        Assert.Equal(expectedBaseUrl, octopus.GetProperty("options").GetProperty("baseURL").GetString());
+    }
+
     [Fact]
     public void Materialize_tunnel_points_to_loopback_with_placeholder_token_and_zero_real_keys()
     {
@@ -566,8 +595,8 @@ public sealed class ProvidersTests : IDisposable
             new AgentProfile(),
             launch: new AgentLaunchOptions { BackendRef = AgentBackendRefs.Provider(custom.Id) });
         Assert.Equal(custom.Id, resolved.Provider!.Id);
-        Assert.Equal("https://gateway.example", resolved.Environment!["ANTHROPIC_BASE_URL"]);
-        Assert.Equal("sk-custom", resolved.Environment["ANTHROPIC_AUTH_TOKEN"]);
+        Assert.StartsWith("http://127.0.0.1:", resolved.Environment!["ANTHROPIC_BASE_URL"], StringComparison.Ordinal);
+        Assert.StartsWith("oct-local-", resolved.Environment["ANTHROPIC_AUTH_TOKEN"], StringComparison.Ordinal);
     }
 
     [Fact]
@@ -812,7 +841,7 @@ public sealed class ProvidersTests : IDisposable
             using var doc = JsonDocument.Parse(text);
             var oct = doc.RootElement.GetProperty("providers").GetProperty("octopus");
             Assert.Equal("openai-completions", oct.GetProperty("api").GetString());
-            Assert.Equal("$OCTOPUS_PROVIDER_KEY", oct.GetProperty("apiKey").GetString());
+            Assert.Equal("OCTOPUS_PROVIDER_KEY", oct.GetProperty("apiKey").GetString());
             Assert.Equal("https://gw.example/v1", oct.GetProperty("baseUrl").GetString());
         }
 
@@ -1357,7 +1386,7 @@ public sealed class ProvidersTests : IDisposable
     [Fact]
     public void Claude_5_6_presets_and_inference_use_1m_context_and_adaptive_thinking()
     {
-        foreach (var presetId in new[] { "anthropic-official", "custom-anthropic" })
+        foreach (var presetId in new[] { "anthropic-official" })
         {
             var preset = Assert.Single(ProviderPresets.All, p => p.Id == presetId);
             var opus = Assert.Single(preset.DefaultModels, m => m.Id == "claude-opus-5-6");
@@ -1423,8 +1452,41 @@ public sealed class ProvidersTests : IDisposable
         Assert.Equal(200_000, ModelEffortInference.InferContextWindow("claude-opus-5-5", ProviderProtocol.Anthropic));
         Assert.Equal(200_000, ModelEffortInference.InferContextWindow("claude-sonnet-5-5", ProviderProtocol.Anthropic));
         Assert.Equal(200_000, ModelEffortInference.InferContextWindow("claude-haiku-5-5", ProviderProtocol.Anthropic));
+        Assert.Equal(1_000_000, ModelEffortInference.InferContextWindow("claude-fable-5-2", ProviderProtocol.Anthropic));
         Assert.Equal(1_000_000, ModelEffortInference.InferContextWindow("claude-opus-5-5[1m]", ProviderProtocol.Anthropic));
         Assert.Equal(["low", "medium", "high", "xhigh", "max"], ModelEffortInference.InferEfforts("claude-opus-5-5[1m]", ProviderProtocol.Anthropic));
+    }
+
+    [Fact]
+    public void Provider_presets_and_inference_cover_current_generation_models()
+    {
+        var openAi = Assert.Single(ProviderPresets.All, p => p.Id == "openai-official");
+        Assert.Contains(openAi.DefaultModels, m => m.Id == "gpt-6.3-astra");
+        Assert.Contains(openAi.DefaultModels, m => m.Id == "gpt-6.2-sol");
+        Assert.Contains(openAi.DefaultModels, m => m.Id == "gpt-6-luna");
+
+        var google = Assert.Single(ProviderPresets.All, p => p.Id == "google-ai-studio");
+        Assert.Equal(["gemini-4-carbon", "gemini-4-neon", "gemini-helium"], google.DefaultModels.Select(m => m.Id));
+
+        var zhipu = Assert.Single(ProviderPresets.All, p => p.Id == "zhipu-anthropic");
+        Assert.Equal(["glm-5.4", "glm-5.3", "glm-5.3-flash"], zhipu.DefaultModels.Select(m => m.Id));
+
+        var kimi = Assert.Single(ProviderPresets.All, p => p.Id == "kimi-anthropic");
+        Assert.Contains(kimi.DefaultModels, m => m.Id == "kimi-k3.1-pro");
+
+        var minimax = Assert.Single(ProviderPresets.All, p => p.Id == "minimax-anthropic");
+        Assert.Contains(minimax.DefaultModels, m => m.Id == "MiniMax-M4");
+
+        var qwen = Assert.Single(ProviderPresets.All, p => p.Id == "dashscope-qwen");
+        Assert.Contains(qwen.DefaultModels, m => m.Id == "qwen4-max");
+
+        Assert.Equal(["low", "medium", "high", "xhigh"], ModelEffortInference.InferEfforts("gemini-helium", ProviderProtocol.Gemini));
+        Assert.Equal(["low", "medium", "high", "xhigh"], ModelEffortInference.InferEfforts("grok-4.7", ProviderProtocol.OpenAIChat));
+        Assert.Equal(500_000, ModelEffortInference.InferContextWindow("grok-4.7", ProviderProtocol.OpenAIChat));
+        Assert.Equal(1_000_000, ModelEffortInference.InferContextWindow("kimi-k3.1-pro", ProviderProtocol.Anthropic));
+        Assert.Equal(1_000_000, ModelEffortInference.InferContextWindow("glm-5.4", ProviderProtocol.Anthropic));
+        Assert.Equal(1_000_000, ModelEffortInference.InferContextWindow("deepseek-v4-pro", ProviderProtocol.OpenAIChat));
+        Assert.Equal(1_000_000, ModelEffortInference.InferContextWindow("qwen4-max", ProviderProtocol.OpenAIChat));
     }
 
     [Fact]
@@ -1555,6 +1617,176 @@ public sealed class ProvidersTests : IDisposable
         {
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
+    }
+
+    [Fact]
+    public void Materialize_codex_promotes_selected_model_to_first_catalog_priority()
+    {
+        var provider = new ModelProviderRecord
+        {
+            Id = "hd2y-sub2api",
+            Name = "hd2y-sub2api",
+            Protocol = ProviderProtocol.OpenAIResponses,
+            BaseUrl = "https://hd2y.example/v1",
+            Models =
+            [
+                new ManagedModelSpec { Id = "gpt-5.4-mini", DisplayName = "5.4 mini", Enabled = true },
+                new ManagedModelSpec { Id = "gpt-5.6-luna", DisplayName = "5.6 Luna", Enabled = true },
+                new ManagedModelSpec { Id = "gpt-5.6-sol", DisplayName = "5.6 Sol", Enabled = true },
+            ],
+        };
+
+        var result = _materializer.Materialize(
+            _catalog.Find("codex")!,
+            provider,
+            "sk-hd2y-secret",
+            selectedModelId: "gpt-5.6-sol");
+
+        var codexHome = result.Environment["CODEX_HOME"];
+        var configToml = File.ReadAllText(Path.Combine(codexHome, "config.toml"));
+        Assert.Contains("model = \"gpt-5.6-sol\"", configToml);
+
+        using var catalogDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(codexHome, "catalog.json")));
+        var models = catalogDoc.RootElement.GetProperty("models");
+        Assert.Equal(3, models.GetArrayLength());
+        Assert.Equal("gpt-5.6-sol", models[0].GetProperty("slug").GetString());
+        Assert.Equal(1, models[0].GetProperty("priority").GetInt32());
+        Assert.Equal("gpt-5.4-mini", models[1].GetProperty("slug").GetString());
+        Assert.Equal(2, models[1].GetProperty("priority").GetInt32());
+    }
+
+    [Fact]
+    public async Task ModelProviderService_Find_matches_case_insensitively_when_exact_case_differs()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dir = Path.Combine(Path.GetTempPath(), "octopus-provider-find-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var paths = new TestAppPaths(dir);
+            var store = new JsonProviderStore(paths);
+            var secrets = new InMemorySecretStore();
+            var service = new ModelProviderService(store, secrets);
+
+            await service.SaveAsync(new ModelProviderRecord
+            {
+                Id = "Hd2y-Sub2Api",
+                Name = "hd2y-sub2api",
+                Protocol = ProviderProtocol.OpenAIResponses,
+                BaseUrl = "https://hd2y.example/v1",
+                Enabled = true,
+            }, newApiKey: "sk-hd2y", cancellationToken: ct);
+
+            var exact = service.Find("Hd2y-Sub2Api");
+            var caseInsensitive = service.Find("hd2y-sub2api");
+            Assert.NotNull(exact);
+            Assert.NotNull(caseInsensitive);
+            Assert.Equal("Hd2y-Sub2Api", caseInsensitive!.Id);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public async Task MultiProtocol_provider_matches_multiple_agents_with_one_key_and_migrates_legacy_cowork()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var multi = await _service.SaveAsync(new ModelProviderRecord
+        {
+            Id = "ds-multi",
+            Name = "DeepSeek",
+            Endpoints =
+            [
+                new ProviderProtocolEndpoint { Protocol = ProviderProtocol.Anthropic, BaseUrl = "https://api.deepseek.com/anthropic", Enabled = true, AuthEnvPreference = "ANTHROPIC_AUTH_TOKEN" },
+                new ProviderProtocolEndpoint { Protocol = ProviderProtocol.OpenAIChat, BaseUrl = "https://api.deepseek.com/v1", Enabled = true },
+            ],
+            Models =
+            [
+                new ManagedModelSpec { Id = "deepseek-v4-pro", Enabled = true, Tier = ModelSlotTier.Flagship },
+            ],
+        }, "sk-shared-key", ct);
+
+        var claude = _catalog.Find("claude")!;
+        var opencode = _catalog.Find("opencode")!;
+        var codex = _catalog.Find("codex")!;
+
+        Assert.Contains(_service.ListCompatibleProviders(claude), p => p.Id == multi.Id);
+        Assert.Contains(_service.ListCompatibleProviders(opencode), p => p.Id == multi.Id);
+        Assert.DoesNotContain(_service.ListCompatibleProviders(codex), p => p.Id == multi.Id);
+
+        Assert.True(ManagedClientConfiguration.TryResolveProtocol(claude, multi, out var claudeProto));
+        Assert.Equal(ProviderProtocol.Anthropic, claudeProto);
+        var claudeView = multi.WithProtocolView(claudeProto);
+        Assert.Equal("https://api.deepseek.com/anthropic", claudeView.BaseUrl);
+
+        // Migrate legacy v2 split CoWork records into one unified CoWork record.
+        var doc = new ProvidersDocument
+        {
+            Version = 2,
+            Providers =
+            [
+                new ModelProviderRecord
+                {
+                    Id = CoWorkProviderIds.Anthropic,
+                    Name = "CoWork (Anthropic)",
+                    Protocol = ProviderProtocol.Anthropic,
+                    BaseUrl = "http://127.0.0.1:50001",
+                    Models = [new ManagedModelSpec { Id = "claude-opus-5-6", Enabled = true, Tier = ModelSlotTier.Flagship }],
+                },
+                new ModelProviderRecord
+                {
+                    Id = CoWorkProviderIds.OpenAIResponses,
+                    Name = "CoWork (OpenAI Responses)",
+                    Protocol = ProviderProtocol.OpenAIResponses,
+                    BaseUrl = "http://127.0.0.1:50001/v1",
+                    Models = [new ManagedModelSpec { Id = "gpt-6.3-astra", Enabled = true }],
+                },
+            ],
+            PinnedPresets =
+            [
+                new PinnedLaunchPreset { Id = "p1", AgentId = "claude", BackendRef = AgentBackendRefs.Provider(CoWorkProviderIds.Anthropic) },
+            ],
+        };
+
+        ModelProviderService.MigrateToMultiProtocolV3(doc);
+        var unified = Assert.Single(doc.Providers);
+        Assert.Equal(CoWorkProviderIds.Unified, unified.Id);
+        Assert.Equal("CoWork", unified.Name);
+        Assert.True(unified.SupportsProtocol(ProviderProtocol.Anthropic));
+        Assert.True(unified.SupportsProtocol(ProviderProtocol.OpenAIResponses));
+        Assert.Equal(AgentBackendRefs.Provider(CoWorkProviderIds.Unified), doc.PinnedPresets[0].BackendRef);
+        Assert.True(unified.Models.Single(m => m.Id == "claude-opus-5-6").SupportsProtocol(ProviderProtocol.Anthropic));
+        Assert.False(unified.Models.Single(m => m.Id == "claude-opus-5-6").SupportsProtocol(ProviderProtocol.OpenAIResponses));
+        Assert.True(unified.Models.Single(m => m.Id == "gpt-6.3-astra").SupportsProtocol(ProviderProtocol.OpenAIResponses));
+    }
+
+    [Fact]
+    public void ShareUri_preserves_multi_protocol_endpoints_on_roundtrip()
+    {
+        var original = new ModelProviderRecord
+        {
+            Id = "corp-multi",
+            Name = "Corp Multi",
+            Endpoints =
+            [
+                new ProviderProtocolEndpoint { Protocol = ProviderProtocol.Anthropic, BaseUrl = "https://gw.corp.example", Enabled = true, AuthEnvPreference = "ANTHROPIC_AUTH_TOKEN" },
+                new ProviderProtocolEndpoint { Protocol = ProviderProtocol.OpenAIResponses, BaseUrl = "https://gw.corp.example/v1", Enabled = true },
+                new ProviderProtocolEndpoint { Protocol = ProviderProtocol.OpenAIChat, BaseUrl = "https://gw.corp.example/v1", Enabled = false },
+            ],
+            Models = [new ManagedModelSpec { Id = "claude-opus-5-6", Enabled = true }],
+        };
+        original.SyncLegacyFieldsFromEndpoints();
+
+        var uri = ProviderImportLink.BuildShareUri(original, compress: true);
+        Assert.True(ProviderImportLink.TryParseString(uri, out var payload, out var error), error);
+        var item = Assert.Single(payload!.Items);
+        Assert.Equal("Corp Multi", item.Name);
+        Assert.Equal(3, item.Endpoints.Count);
+        Assert.Equal("https://gw.corp.example", item.Endpoints.Single(e => e.Protocol == ProviderProtocol.Anthropic).BaseUrl);
+        Assert.True(item.Endpoints.Single(e => e.Protocol == ProviderProtocol.OpenAIResponses).Enabled);
+        Assert.False(item.Endpoints.Single(e => e.Protocol == ProviderProtocol.OpenAIChat).Enabled);
     }
 
     private sealed class FakeCoWorkBridge(bool signedIn) : ICoWorkProviderBridge

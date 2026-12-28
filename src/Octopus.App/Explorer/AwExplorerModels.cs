@@ -1,8 +1,13 @@
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Globalization;
+using AwA.Arc;
 using CommunityToolkit.Mvvm.ComponentModel;
+using Octopus.Agents.Sessions;
+using Octopus.App.Common;
+using Octopus.App.Localization;
 using Octopus.App.RunConfigs;
+using Octopus.Core.Bots;
 using Octopus.Core.Projects;
 using Octopus.Git;
 
@@ -19,6 +24,7 @@ public enum AwExplorerTabKind
     Sessions,
     Collab,
     Schedules,
+    Subagent,
 }
 
 public enum AwExplorerSearchMode
@@ -144,7 +150,7 @@ public sealed partial class AwGitCommitEntry : ObservableObject
             commit.ShortHash,
             commit.Subject,
             commit.Author,
-            relativeTime ?? FormatRelativeTime(commit.Date),
+            relativeTime ?? AwRelativeTime.Format(commit.Date, DateTimeOffset.UtcNow),
             commit.Date)
     {
     }
@@ -168,37 +174,6 @@ public sealed partial class AwGitCommitEntry : ObservableObject
     public partial bool IsLoadingFiles { get; set; }
 
     public ObservableCollection<AwGitChangeEntry> ChangedFiles { get; } = [];
-
-    internal static string FormatRelativeTime(DateTimeOffset date)
-    {
-        var elapsed = DateTimeOffset.UtcNow - date;
-        if (elapsed.TotalSeconds < 60)
-        {
-            return "now";
-        }
-
-        if (elapsed.TotalMinutes < 60)
-        {
-            return string.Create(CultureInfo.InvariantCulture, $"{(int)elapsed.TotalMinutes}m");
-        }
-
-        if (elapsed.TotalHours < 24)
-        {
-            return string.Create(CultureInfo.InvariantCulture, $"{(int)elapsed.TotalHours}h");
-        }
-
-        if (elapsed.TotalDays < 30)
-        {
-            return string.Create(CultureInfo.InvariantCulture, $"{(int)elapsed.TotalDays}d");
-        }
-
-        if (elapsed.TotalDays < 365)
-        {
-            return string.Create(CultureInfo.InvariantCulture, $"{(int)(elapsed.TotalDays / 30)}mo");
-        }
-
-        return string.Create(CultureInfo.InvariantCulture, $"{(int)(elapsed.TotalDays / 365)}y");
-    }
 }
 
 /// <summary>One repository group displayed simultaneously in <see cref="AwGitRepositoriesView"/> (#362).</summary>
@@ -271,6 +246,16 @@ public sealed partial class AwGitRepositoryGroup : ObservableObject
     public partial string? BranchGraphSummary { get; set; }
 
     [ObservableProperty]
+    public partial bool IsLoadingBranchGraph { get; set; }
+
+    [ObservableProperty]
+    public partial bool CanLoadMoreBranchGraph { get; set; }
+
+    /// <summary>Commits of the branch graph, newest first. Replaced as a whole, so views can cache the layout by reference.</summary>
+    [ObservableProperty]
+    public partial IReadOnlyList<GitGraphCommit> BranchGraphCommits { get; set; } = [];
+
+    [ObservableProperty]
     public partial AwGitPullRequestSummary? ActivePullRequest { get; set; }
 
     public string? LastStatusMessage
@@ -289,9 +274,17 @@ public sealed partial class AwGitRepositoryGroup : ObservableObject
 
     public ObservableCollection<AwGitCommitEntry> CommitEntries { get; } = [];
 
-    public ObservableCollection<GitGraphCommit> BranchGraphCommits { get; } = [];
-
     public int TotalChangeCount => StagedChanges.Count + UnstagedChanges.Count;
+
+    private int _branchGraphLoad;
+
+    /// <summary>How many commits the branch graph should show. Kept apart from what is loaded, so a refresh cannot undo "load more".</summary>
+    internal int WantedBranchGraphCommits { get; set; }
+
+    /// <summary>Starts a load of the branch graph and makes every earlier one stale.</summary>
+    internal int BeginBranchGraphLoad() => Interlocked.Increment(ref _branchGraphLoad);
+
+    internal bool IsCurrentBranchGraphLoad(int load) => Volatile.Read(ref _branchGraphLoad) == load;
 
     public bool StageChange(string relativePath)
     {
@@ -478,30 +471,6 @@ public sealed record AwSearchResultGroup(
     string RelativePath,
     IReadOnlyList<AwSearchResultMatch> Matches);
 
-public sealed partial class AwTunnelRow : ObservableObject
-{
-    public AwTunnelRow(TunnelSpec spec, bool isRunning = false, string? statusText = null)
-    {
-        Spec = spec;
-        IsRunning = isRunning;
-        StatusText = statusText ?? (isRunning ? "Connected" : "Stopped");
-    }
-
-    public TunnelSpec Spec { get; }
-
-    [ObservableProperty]
-    public partial bool IsRunning { get; set; }
-
-    [ObservableProperty]
-    public partial string StatusText { get; set; }
-
-    public string MappingLabel => $"{Spec.BindAddress}:{Spec.ListenPort} -> {Spec.TargetHost}:{Spec.TargetPort}";
-
-    public string? LocalPreviewUrl => Spec.Kind == TunnelKind.Local && Spec.ListenPort > 0
-        ? $"http://127.0.0.1:{Spec.ListenPort}"
-        : null;
-}
-
 /// <summary>One saved session row displayed inside <see cref="AwSessionsPanelView"/>.</summary>
 public sealed record AwSessionItemRow(
     string SessionId,
@@ -512,7 +481,10 @@ public sealed record AwSessionItemRow(
     string AccountLabel = "default",
     string? WorkspaceLabel = null,
     bool IsWorktree = false,
-    bool IsLive = false);
+    bool IsLive = false,
+    AgentSessionInfo? SourceInfo = null,
+    string? WorkspaceId = null,
+    string? WorkspacePath = null);
 
 /// <summary>One agent summary row displayed inside <see cref="AwSessionsPanelView"/>.</summary>
 public sealed record AwSessionAgentRow(
@@ -644,13 +616,17 @@ public sealed partial class AwCollabPanelState : ObservableObject
         || IsDiagnosticsExpanded;
 }
 
-/// <summary>One recent execution row for a scheduled task.</summary>
+/// <summary>One recent execution row; the session is a project item, or a bot chat when <see cref="BotId"/> is set.</summary>
 public sealed record AwScheduleRunRow(
     string RunId,
     string StatusLabel,
     string TimeText,
     string? DetailText = null,
-    bool CanOpenSession = false);
+    string? SessionItemId = null,
+    string? BotId = null)
+{
+    public bool CanOpenSession => !string.IsNullOrWhiteSpace(SessionItemId);
+}
 
 /// <summary>One scheduled task card displayed inside <see cref="AwSchedulesPanelView"/>.</summary>
 public sealed partial class AwScheduleRow : ObservableObject
@@ -665,7 +641,9 @@ public sealed partial class AwScheduleRow : ObservableObject
         bool isEnabled = true,
         string? modelLabel = null,
         string? timeZoneLabel = null,
-        string? lastStatusLabel = null)
+        string? lastStatusLabel = null,
+        AwScheduleFormSeed? formSeed = null,
+        bool canEdit = true)
     {
         Id = id;
         Title = title;
@@ -677,6 +655,8 @@ public sealed partial class AwScheduleRow : ObservableObject
         ModelLabel = modelLabel;
         TimeZoneLabel = timeZoneLabel;
         LastStatusLabel = lastStatusLabel;
+        FormSeed = formSeed;
+        CanEdit = canEdit;
     }
 
     public string Id { get; }
@@ -697,6 +677,12 @@ public sealed partial class AwScheduleRow : ObservableObject
 
     public string? LastStatusLabel { get; }
 
+    /// <summary>Stored values the editor is filled with; the other members are display text.</summary>
+    public AwScheduleFormSeed? FormSeed { get; }
+
+    /// <summary>False for built-in bot automations, which are controlled by the bot settings.</summary>
+    public bool CanEdit { get; }
+
     [ObservableProperty]
     public partial bool IsEnabled { get; set; }
 
@@ -709,6 +695,8 @@ public sealed partial class AwScheduleRow : ObservableObject
 /// <summary>State backing the Explorer Schedules tab (<see cref="AwSchedulesPanelView"/>).</summary>
 public sealed partial class AwSchedulesPanelState : ObservableObject
 {
+    private const string FallbackAgentId = "claude";
+
     [ObservableProperty]
     public partial bool IsEditing { get; set; }
 
@@ -719,90 +707,167 @@ public sealed partial class AwSchedulesPanelState : ObservableObject
     public partial string FormTitle { get; set; } = string.Empty;
 
     [ObservableProperty]
-    public partial string FormAgentId { get; set; } = "claude";
+    public partial string FormAgentId { get; set; } = FallbackAgentId;
 
     [ObservableProperty]
-    public partial string FormKind { get; set; } = "daily";
+    public partial string FormModel { get; set; } = string.Empty;
 
     [ObservableProperty]
-    public partial string FormScheduleExpr { get; set; } = "09:00";
+    public partial string FormEffort { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string FormKind { get; set; } = AwScheduleFormValues.KindDaily;
+
+    [ObservableProperty]
+    public partial string FormRunAt { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string FormTimeOfDay { get; set; } = AwScheduleFormValues.DefaultTimeOfDay;
+
+    [ObservableProperty]
+    public partial string FormDaysOfWeek { get; set; } = AwScheduleFormValues.DefaultDaysOfWeek;
+
+    [ObservableProperty]
+    public partial string FormCron { get; set; } = AwScheduleFormValues.DefaultCron;
+
+    [ObservableProperty]
+    public partial string FormTimeZoneId { get; set; } = TimeZoneInfo.Local.Id;
+
+    [ObservableProperty]
+    public partial string FormMisfirePolicy { get; set; } = AwScheduleFormValues.MisfireSkip;
 
     [ObservableProperty]
     public partial string FormPrompt { get; set; } = string.Empty;
 
+    [ObservableProperty]
+    public partial string? FormError { get; set; }
+
+    /// <summary>Bot schedules run in the bot's own chat, so agent, model, time zone and misfire policy do not apply.</summary>
+    [ObservableProperty]
+    public partial bool IsBotSchedule { get; private set; }
+
+    public bool IsEditExisting => !string.IsNullOrWhiteSpace(EditingId);
+
     public ObservableCollection<AwScheduleRow> Schedules { get; } = [];
 
-    public AwScheduleRow? LastSavedSchedule { get; private set; }
+    /// <summary>Agents offered by the editor, installed ones first.</summary>
+    public IReadOnlyList<SelectOption> AgentOptions { get; set; } = [];
 
     public void BeginCreate()
     {
+        var agentId = AgentOptions.Count > 0 ? AgentOptions[0].Value : FallbackAgentId;
         EditingId = null;
-        FormTitle = string.Empty;
-        FormAgentId = "claude";
-        FormKind = "daily";
-        FormScheduleExpr = "09:00";
-        FormPrompt = string.Empty;
-        IsEditing = true;
+        LoadForm(AwScheduleFormSeed.CreateDefault(agentId, DateTimeOffset.UtcNow));
     }
 
     public void BeginEdit(AwScheduleRow row)
     {
+        ArgumentNullException.ThrowIfNull(row);
+        if (!row.CanEdit || row.FormSeed is not { } seed)
+        {
+            return;
+        }
+
         EditingId = row.Id;
-        FormTitle = row.Title;
-        FormAgentId = row.AgentLabel;
-        FormScheduleExpr = row.TriggerSummary;
-        FormPrompt = row.PromptPreview;
-        IsEditing = true;
+        LoadForm(seed);
     }
 
     public void CancelEdit()
     {
         IsEditing = false;
         EditingId = null;
+        FormError = null;
     }
 
-    public bool SaveForm()
+    /// <summary>Validates the editor fields; sets <see cref="FormError"/> and returns null when one is invalid.</summary>
+    public AwScheduleFormResult? TryReadForm()
     {
-        var title = FormTitle.Trim();
-        var prompt = FormPrompt.Trim();
-        if (title.Length == 0)
+        FormError = null;
+        if (!IsBotSchedule && string.IsNullOrWhiteSpace(FormAgentId))
         {
-            return false;
+            return Fail(AppLangResourceKind.SchedulesErrAgentRequired);
         }
 
-        var id = EditingId ?? Guid.NewGuid().ToString("N")[..8];
-        var existingIndex = -1;
-        for (var i = 0; i < Schedules.Count; i++)
+        if (string.IsNullOrWhiteSpace(FormPrompt))
         {
-            if (string.Equals(Schedules[i].Id, id, StringComparison.Ordinal))
-            {
-                existingIndex = i;
-                break;
-            }
+            return Fail(AppLangResourceKind.SchedulesErrPromptRequired);
         }
 
-        var trigger = string.IsNullOrWhiteSpace(FormScheduleExpr) ? FormKind : $"{FormKind} · {FormScheduleExpr.Trim()}";
-        var row = new AwScheduleRow(
-            id,
-            title,
-            string.IsNullOrWhiteSpace(FormAgentId) ? "claude" : FormAgentId.Trim(),
-            trigger,
-            string.Empty,
-            prompt);
-
-        if (existingIndex >= 0)
+        var timeZoneId = string.IsNullOrWhiteSpace(FormTimeZoneId) ? TimeZoneInfo.Local.Id : FormTimeZoneId.Trim();
+        if (!ProjectScheduleCalculator.TryResolveTimeZone(timeZoneId, out var timeZone))
         {
-            Schedules[existingIndex] = row;
-        }
-        else
-        {
-            Schedules.Insert(0, row);
+            FormError = AppLangResources.Format(AppLangResourceKind.SchedulesErrTimeZoneInvalid, timeZoneId);
+            return null;
         }
 
-        LastSavedSchedule = row;
-        IsEditing = false;
-        EditingId = null;
-        return true;
+        var result = new AwScheduleFormResult(
+            Title: AwScheduleFormValues.DeriveTitle(FormTitle, FormPrompt),
+            AgentId: FormAgentId.Trim(),
+            Prompt: FormPrompt.Trim(),
+            Kind: ProjectScheduleKind.Daily,
+            RunAt: null,
+            TimeOfDay: null,
+            DaysOfWeek: null,
+            Cron: null,
+            TimeZoneId: timeZoneId,
+            MisfirePolicy: string.Equals(FormMisfirePolicy, AwScheduleFormValues.MisfireRunOnce, StringComparison.OrdinalIgnoreCase)
+                ? ProjectScheduleMisfirePolicy.RunOnce
+                : ProjectScheduleMisfirePolicy.Skip,
+            Model: string.IsNullOrWhiteSpace(FormModel) ? null : FormModel.Trim(),
+            Effort: string.IsNullOrWhiteSpace(FormEffort) ? null : FormEffort.Trim());
+
+        switch (FormKind)
+        {
+            case AwScheduleFormValues.KindOnce:
+                return ProjectScheduleCalculator.TryParseRunAt(FormRunAt, timeZone, out var runAt)
+                    ? result with { Kind = ProjectScheduleKind.Once, RunAt = runAt }
+                    : Fail(AppLangResourceKind.SchedulesErrRunAtInvalid);
+
+            case AwScheduleFormValues.KindCron:
+                return CronExpression.TryParse(FormCron, out _)
+                    ? result with { Kind = ProjectScheduleKind.Cron, Cron = FormCron.Trim() }
+                    : Fail(AppLangResourceKind.SchedulesErrCronInvalid);
+        }
+
+        if (!ProjectScheduleCalculator.TryParseTimeOfDay(FormTimeOfDay, out var hour, out var minute))
+        {
+            return Fail(AppLangResourceKind.SchedulesErrTimeInvalid);
+        }
+
+        result = result with { TimeOfDay = string.Create(CultureInfo.InvariantCulture, $"{hour:00}:{minute:00}") };
+        if (FormKind != AwScheduleFormValues.KindWeekly)
+        {
+            return result;
+        }
+
+        return ProjectScheduleCalculator.TryParseDaysOfWeek(FormDaysOfWeek, out var days)
+            ? result with { Kind = ProjectScheduleKind.Weekly, DaysOfWeek = days }
+            : Fail(AppLangResourceKind.SchedulesErrDaysInvalid);
+    }
+
+    private AwScheduleFormResult? Fail(AppLangResourceKind error)
+    {
+        FormError = AppLangResources.Get(error);
+        return null;
+    }
+
+    private void LoadForm(AwScheduleFormSeed seed)
+    {
+        FormTitle = seed.Title;
+        FormAgentId = seed.AgentId;
+        FormModel = seed.Model;
+        FormEffort = seed.Effort;
+        FormKind = seed.Kind;
+        FormRunAt = seed.RunAt;
+        FormTimeOfDay = seed.TimeOfDay;
+        FormDaysOfWeek = seed.DaysOfWeek;
+        FormCron = seed.Cron;
+        FormTimeZoneId = seed.TimeZoneId;
+        FormMisfirePolicy = seed.MisfirePolicy;
+        FormPrompt = seed.Prompt;
+        FormError = null;
+        IsBotSchedule = seed.IsBotSchedule;
+        IsEditing = true;
     }
 }
 
@@ -815,11 +880,42 @@ public sealed partial class AwExplorerPanelState : ObservableObject
 {
     private const double OuterChromeWidth = 16.0;
     private const double OverflowButtonReserve = 32.0;
+    private int _batchUpdateDepth;
 
     public AwExplorerPanelState(string? projectPath = null)
     {
         ProjectPath = projectPath ?? string.Empty;
         RunConfigs = new AwRunConfigsState(projectPath);
+    }
+
+    public bool IsBatchUpdating { get; private set; }
+
+    public event EventHandler? BatchCommitted;
+
+    /// <summary>
+    /// Ref-counted batching scope that marks <see cref="IsBatchUpdating"/> while active and raises
+    /// <see cref="BatchCommitted"/> once when the outermost scope disposes.
+    /// </summary>
+    public IDisposable BeginBatchUpdate()
+    {
+        _batchUpdateDepth++;
+        IsBatchUpdating = true;
+        return new BatchUpdateScope(this);
+    }
+
+    private void EndBatchUpdate()
+    {
+        if (_batchUpdateDepth <= 0)
+        {
+            return;
+        }
+
+        _batchUpdateDepth--;
+        if (_batchUpdateDepth == 0)
+        {
+            IsBatchUpdating = false;
+            BatchCommitted?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     [ObservableProperty]
@@ -842,6 +938,9 @@ public sealed partial class AwExplorerPanelState : ObservableObject
 
     [ObservableProperty]
     public partial string? RemoteHostLabel { get; set; }
+
+    [ObservableProperty]
+    public partial string? SshHost { get; set; }
 
     [ObservableProperty]
     public partial AwExplorerTabKind ActiveTab { get; set; } = AwExplorerTabKind.Files;
@@ -925,9 +1024,46 @@ public sealed partial class AwExplorerPanelState : ObservableObject
 
     public ObservableCollection<AwFileTreeNode> RootFiles { get; } = [];
 
-    public ObservableCollection<AwFileTreeNode> NameSearchResults { get; } = [];
+    internal bool CanSearchLocalFiles => !IsRemoteWorkspace && !IsCloudWorkspace && !string.IsNullOrWhiteSpace(ProjectPath);
+
+    [ObservableProperty]
+    public partial IReadOnlyList<AwFileTreeNode> NameSearchResults { get; internal set; } = [];
 
     public ObservableCollection<AwGitRepositoryGroup> GitRepositories { get; } = [];
+
+    /// <summary>Repositories whose branch graph was open when they left the list, by <see cref="AwGitRepositoryGroup.RepoId"/>.</summary>
+    private readonly Dictionary<string, AwGitRepositoryGroup> _openBranchGraphs = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Swaps in freshly read repositories. Every file change reads them again, so an open branch graph carries over; without
+    /// that it would close under the reader each time an agent saves a file.
+    /// </summary>
+    public void ReplaceGitRepositories(IReadOnlyList<AwGitRepositoryGroup> repositories)
+    {
+        ArgumentNullException.ThrowIfNull(repositories);
+        foreach (var old in GitRepositories)
+        {
+            if (old.IsBranchGraphVisible)
+            {
+                _openBranchGraphs[old.RepoId] = old;
+            }
+        }
+
+        GitRepositories.Clear();
+        foreach (var repo in repositories)
+        {
+            if (_openBranchGraphs.Remove(repo.RepoId, out var old))
+            {
+                repo.IsBranchGraphVisible = true;
+                repo.BranchGraphCommits = old.BranchGraphCommits;
+                repo.BranchGraphSummary = old.BranchGraphSummary;
+                repo.CanLoadMoreBranchGraph = old.CanLoadMoreBranchGraph;
+                repo.WantedBranchGraphCommits = old.WantedBranchGraphCommits;
+            }
+
+            GitRepositories.Add(repo);
+        }
+    }
 
     public ObservableCollection<AwSearchResultGroup> SearchResults { get; } = [];
 
@@ -947,6 +1083,10 @@ public sealed partial class AwExplorerPanelState : ObservableObject
     public AwCollabPanelState Collab { get; } = new();
 
     public AwSchedulesPanelState Schedules { get; } = new();
+
+    public AwSubagentPanelState Subagent { get; } = new();
+
+    private AwExplorerTabKind _lastNonSubagentTab = AwExplorerTabKind.Files;
 
     public bool HasGitRepositories => GitRepositories.Count > 0;
 
@@ -1018,10 +1158,23 @@ public sealed partial class AwExplorerPanelState : ObservableObject
 
     public void SelectBuiltInTab(AwExplorerTabKind tab)
     {
+        if (tab != AwExplorerTabKind.Subagent && tab != AwExplorerTabKind.Plugin)
+        {
+            _lastNonSubagentTab = tab;
+        }
+
         ActiveTab = tab;
         if (tab != AwExplorerTabKind.Plugin)
         {
             ActivePluginPanelId = null;
+        }
+    }
+
+    public void RestoreTabAfterSubagentClose()
+    {
+        if (ActiveTab == AwExplorerTabKind.Subagent)
+        {
+            ActiveTab = _lastNonSubagentTab;
         }
     }
 
@@ -1082,5 +1235,16 @@ public sealed partial class AwExplorerPanelState : ObservableObject
         }
 
         return (ordered.Take(inlineCount).ToList(), ordered.Skip(inlineCount).ToList());
+    }
+
+    private sealed class BatchUpdateScope(AwExplorerPanelState owner) : IDisposable
+    {
+        private AwExplorerPanelState? _owner = owner;
+
+        public void Dispose()
+        {
+            var target = Interlocked.Exchange(ref _owner, null);
+            target?.EndBatchUpdate();
+        }
     }
 }

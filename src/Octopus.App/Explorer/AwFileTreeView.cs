@@ -1,4 +1,6 @@
+using System.Text;
 using AwA.Arc;
+using AwAUI;
 using AwAUI.Platform;
 using AwAUI.UI;
 using Octopus.App.Common.Icons;
@@ -19,8 +21,20 @@ namespace Octopus.App.Explorer;
 public sealed class AwFileTreeView : Component
 {
     private const string RootDropKey = "__root__";
+    private const float DragThreshold = 5f;
+    private const string InternalDragMime = "application/x-octopus-explorer-item";
 
     private string? _activeDropTargetKey;
+    private (AwFileTreeNode Node, Point StartPosition)? _pendingDrag;
+    private bool _startingDrag;
+    private bool _draggingItem;
+    private string? _suppressNextClickPath;
+
+    public int RenderVersion { get; set; }
+
+    public bool IsRemote { get; set; }
+
+    internal Func<Element, DataTransfer, DragDropEffects, Task<DragDropEffects>>? StartDragOverride { get; set; }
 
     public IReadOnlyList<AwFileTreeNode> RootNodes { get; set; } = [];
 
@@ -165,6 +179,10 @@ public sealed class AwFileTreeView : Component
     protected override void OnUnmount()
     {
         _activeDropTargetKey = null;
+        _pendingDrag = null;
+        _startingDrag = false;
+        _draggingItem = false;
+        _suppressNextClickPath = null;
     }
 
     protected override Node Build()
@@ -187,6 +205,8 @@ public sealed class AwFileTreeView : Component
                 ["data-loading"] = IsLoading ? "true" : "false",
             },
             Style = "display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0;",
+            OnPointerMove = HandleTreePointerMove,
+            OnPointerUp = _ => _pendingDrag = null,
             Children =
             {
                 BuildHeaderRow(),
@@ -196,11 +216,44 @@ public sealed class AwFileTreeView : Component
         };
     }
 
-    protected override bool PropsEqual(Component other) => false;
+    protected override bool PropsEqual(Component other) =>
+        other is AwFileTreeView o
+        && RenderVersion == o.RenderVersion
+        && IsRemote == o.IsRemote
+        && ReferenceEquals(RootNodes, o.RootNodes)
+        && ReferenceEquals(NameSearchResults, o.NameSearchResults)
+        && string.Equals(ProjectName, o.ProjectName, StringComparison.Ordinal)
+        && string.Equals(ProjectPath, o.ProjectPath, StringComparison.Ordinal)
+        && IsGitRepository == o.IsGitRepository
+        && IsLoading == o.IsLoading
+        && IsSearching == o.IsSearching
+        && ShowGitStatus == o.ShowGitStatus
+        && ShowHiddenFiles == o.ShowHiddenFiles
+        && CanLocateActiveFile == o.CanLocateActiveFile
+        && SearchMode == o.SearchMode
+        && string.Equals(FilterText, o.FilterText, StringComparison.Ordinal)
+        && string.Equals(ContentQuery, o.ContentQuery, StringComparison.Ordinal)
+        && string.Equals(ContentIncludeGlob, o.ContentIncludeGlob, StringComparison.Ordinal)
+        && string.Equals(ContentExcludeGlob, o.ContentExcludeGlob, StringComparison.Ordinal)
+        && string.Equals(ContentReplaceText, o.ContentReplaceText, StringComparison.Ordinal)
+        && ContentCaseSensitive == o.ContentCaseSensitive
+        && ContentWholeWord == o.ContentWholeWord
+        && ContentUseRegex == o.ContentUseRegex
+        && ShowContentFilters == o.ShowContentFilters
+        && ShowContentReplace == o.ShowContentReplace
+        && ReferenceEquals(ContentResults, o.ContentResults)
+        && string.Equals(ContentSearchError, o.ContentSearchError, StringComparison.Ordinal)
+        && IsContentSearchTruncated == o.IsContentSearchTruncated
+        && CanUndoLastReplace == o.CanUndoLastReplace
+        && string.Equals(LastReplaceSummary, o.LastReplaceSummary, StringComparison.Ordinal)
+        && string.Equals(SelectedPath, o.SelectedPath, StringComparison.Ordinal);
 
     protected override void AdoptProps(Component other)
     {
         var o = (AwFileTreeView)other;
+        RenderVersion = o.RenderVersion;
+        IsRemote = o.IsRemote;
+        StartDragOverride = o.StartDragOverride;
         RootNodes = o.RootNodes;
         NameSearchResults = o.NameSearchResults;
         ProjectName = o.ProjectName;
@@ -720,6 +773,7 @@ public sealed class AwFileTreeView : Component
 
     private Node BuildInlineContentResults() => new AwSearchPanelView
     {
+        RenderVersion = RenderVersion,
         ResultsOnly = true,
         IsSearching = IsSearching,
         SearchError = ContentSearchError,
@@ -770,9 +824,14 @@ public sealed class AwFileTreeView : Component
         }
 
         var flatRows = new List<AwFileTreeNode>();
-        if (isNameSearchActive && NameSearchResults is { Count: > 0 })
+        // Only fall back to filtering loaded nodes when workspace search is unavailable.
+        if (isNameSearchActive && NameSearchResults is not null)
         {
-            flatRows.AddRange(NameSearchResults);
+            foreach (var node in NameSearchResults)
+            {
+                if (!ShowHiddenFiles && (node.RelativePath.StartsWith('.') || node.RelativePath.Contains("/.", StringComparison.Ordinal))) continue;
+                flatRows.Add(node);
+            }
         }
         else
         {
@@ -1068,11 +1127,17 @@ public sealed class AwFileTreeView : Component
             {
                 ["data-slot"] = "file-tree-row",
                 ["data-path"] = node.RelativePath,
-                ["data-draggable"] = "true",
+                ["data-draggable"] = IsRemote ? "false" : "true",
                 ["data-kind"] = node.IsDirectory ? "dir" : "file",
             },
             OnClick = _ =>
             {
+                if (string.Equals(_suppressNextClickPath, node.FullPath, StringComparison.Ordinal))
+                {
+                    _suppressNextClickPath = null;
+                    return;
+                }
+
                 SelectedPath = node.FullPath;
                 OnNodeSelected?.Invoke(node);
                 if (node.IsDirectory)
@@ -1096,14 +1161,17 @@ public sealed class AwFileTreeView : Component
             },
             OnPointerDown = e =>
             {
-                _ = e;
-                if (OnDragToSession is not null)
+                _pendingDrag = null;
+                _suppressNextClickPath = null;
+                if (!IsRemote
+                    && e.Button == PointerButtons.Left
+                    && !string.IsNullOrWhiteSpace(node.FullPath))
                 {
-                    var payload = new AwFileDragPayload(node.FullPath, node.RelativePath, node.IsDirectory);
-                    OnNodeSelected?.Invoke(node);
-                    _ = payload;
+                    _pendingDrag = (node, e.Position);
                 }
             },
+            OnPointerMove = HandleTreePointerMove,
+            OnPointerUp = _ => _pendingDrag = null,
             Children = rowChildren,
         };
 
@@ -1250,9 +1318,89 @@ public sealed class AwFileTreeView : Component
         return badge;
     }
 
+    private void HandleTreePointerMove(PointerEvent e)
+    {
+        if (_pendingDrag is not { } pending || _startingDrag || _draggingItem)
+        {
+            return;
+        }
+
+        if ((e.Buttons & PointerButtons.Left) == 0)
+        {
+            _pendingDrag = null;
+            return;
+        }
+
+        var dx = e.Position.X - pending.StartPosition.X;
+        var dy = e.Position.Y - pending.StartPosition.Y;
+        if (MathF.Abs(dx) < DragThreshold && MathF.Abs(dy) < DragThreshold)
+        {
+            return;
+        }
+
+        _pendingDrag = null;
+        if (IsRemote || string.IsNullOrWhiteSpace(pending.Node.FullPath))
+        {
+            return;
+        }
+
+        var target = e.CurrentTarget;
+        if (target is null)
+        {
+            return;
+        }
+
+        _ = StartNodeDragAsync(target, pending.Node);
+    }
+
+    private async Task StartNodeDragAsync(Element target, AwFileTreeNode node)
+    {
+        var data = CreateFileDragData(node.FullPath);
+        _startingDrag = true;
+        _draggingItem = true;
+        _suppressNextClickPath = node.FullPath;
+        try
+        {
+            var startDrag = StartDragOverride;
+            var task = startDrag is not null
+                ? startDrag(target, data, DragDropEffects.Copy)
+                : target.StartDragAsync(data, DragDropEffects.Copy);
+            _ = await task;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or InvalidOperationException)
+        {
+        }
+        finally
+        {
+            _startingDrag = false;
+            _draggingItem = false;
+        }
+    }
+
+    internal static DataTransfer CreateFileDragData(string fullPath)
+    {
+        var normalized = Path.GetFullPath(fullPath);
+        var data = new DataTransfer
+        {
+            Text = normalized,
+            Files = [new LocalPathStorageFile(normalized)],
+        };
+
+        if (Uri.TryCreate(normalized, UriKind.Absolute, out var fileUri) && fileUri.IsFile)
+        {
+            data.Uris = [fileUri];
+        }
+
+        data.Custom[InternalDragMime] = Encoding.UTF8.GetBytes(normalized);
+        return data;
+    }
+
+    private bool IsInternalTreeDrag(DataTransfer? data) =>
+        _draggingItem || (data?.Custom.ContainsKey(InternalDragMime) == true);
+
     private void HandleDragEnter(DragEvent e, string dropKey, bool isRoot)
     {
-        if (!HasDroppableFiles(e.Data))
+        if (IsInternalTreeDrag(e.Data) || !HasDroppableFiles(e.Data))
         {
             return;
         }
@@ -1273,7 +1421,7 @@ public sealed class AwFileTreeView : Component
 
     private void HandleDragOver(DragEvent e, string dropKey, bool isRoot)
     {
-        if (!HasDroppableFiles(e.Data))
+        if (IsInternalTreeDrag(e.Data) || !HasDroppableFiles(e.Data))
         {
             return;
         }
@@ -1306,6 +1454,16 @@ public sealed class AwFileTreeView : Component
     {
         var wasHighlighted = _activeDropTargetKey is not null;
         _activeDropTargetKey = null;
+
+        if (IsInternalTreeDrag(e.Data))
+        {
+            if (wasHighlighted)
+            {
+                Invalidate();
+            }
+
+            return;
+        }
 
         var droppedPaths = ExtractDroppedFilePaths(e.Data);
         if (droppedPaths.Count == 0)
@@ -1630,5 +1788,32 @@ public sealed class AwFileTreeView : Component
                 }
             }
         }
+    }
+
+    private sealed class LocalPathStorageFile : StorageFile
+    {
+        private readonly string _path;
+        private readonly string _name;
+
+        public LocalPathStorageFile(string fullPath)
+        {
+            _path = fullPath;
+            var trimmed = fullPath.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+            var candidate = System.IO.Path.GetFileName(trimmed);
+            _name = string.IsNullOrWhiteSpace(candidate) ? fullPath : candidate;
+        }
+
+        public override string Name => _name;
+
+        public override string Path => _path;
+
+        public override Task<Stream> OpenReadAsync() =>
+            Task.FromResult<Stream>(File.OpenRead(_path));
+
+        public override Task<Stream> OpenWriteAsync() =>
+            Task.FromResult<Stream>(File.Create(_path));
+
+        public override Task<long> GetSizeAsync() =>
+            Task.FromResult(File.Exists(_path) ? new FileInfo(_path).Length : -1L);
     }
 }

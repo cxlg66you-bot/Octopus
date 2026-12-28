@@ -15,7 +15,7 @@ public sealed record LayoutToggleItem(string Id, string Title, bool IsVisible, b
 
 /// <summary>
 /// Observable state model for <see cref="LayoutCustomizerPanel"/> backed by <see cref="WorkbenchLayoutSettings"/>.
-/// Supports presets (<c>classic</c>, <c>codex</c>, <c>focus</c>), sidebar styles, slot toggles,
+/// Supports presets (<c>inset</c>, <c>classic</c>, <c>codex</c>, <c>focus</c>), sidebar styles, slot toggles,
 /// section ordering, and JSON preview without reflection (NativeAOT-safe).
 /// </summary>
 public sealed partial class LayoutCustomizerState : ObservableObject
@@ -31,13 +31,13 @@ public sealed partial class LayoutCustomizerState : ObservableObject
     private bool _isOpen;
 
     [ObservableProperty]
-    private string _activePreset = WorkbenchLayoutPresets.Classic;
+    private string _activePreset = WorkbenchLayoutPresets.Inset;
 
     [ObservableProperty]
-    private string _sidebarMode = SidebarLayoutModes.Classic;
+    private string _sidebarMode = SidebarLayoutModes.Inset;
 
     [ObservableProperty]
-    private bool _showActivityBar = true;
+    private bool _showActivityBar;
 
     [ObservableProperty]
     private bool _showPrimarySidebar = true;
@@ -99,49 +99,94 @@ public sealed partial class LayoutCustomizerState : ObservableObject
                 ShowSecondarySidebar = false;
                 ShowStatusBar = false;
                 break;
-            default:
-                ActivePreset = WorkbenchLayoutPresets.Classic;
+            case WorkbenchLayoutPresets.Classic:
                 ShowActivityBar = true;
                 ShowPrimarySidebar = true;
                 SidebarMode = SidebarLayoutModes.Classic;
+                break;
+            default:
+                ActivePreset = WorkbenchLayoutPresets.Inset;
+                ShowActivityBar = false;
+                ShowPrimarySidebar = true;
+                SidebarMode = SidebarLayoutModes.Inset;
                 break;
         }
 
         PersistAndNotify();
     }
 
+    /// <summary>Whether the inset single sidebar is active; it replaces the project rail.</summary>
+    public bool IsInset => string.Equals(SidebarMode, SidebarLayoutModes.Inset, StringComparison.OrdinalIgnoreCase);
+
     public void SetSidebarMode(string mode)
     {
+        var wasInset = IsInset;
         SidebarMode = mode;
+        if (IsInset)
+        {
+            ShowActivityBar = false;
+        }
+        else if (wasInset && string.Equals(mode, SidebarLayoutModes.Classic, StringComparison.OrdinalIgnoreCase))
+        {
+            // The classic panel lists one project only, so without the rail there would be no way to switch projects.
+            ShowActivityBar = true;
+        }
+
         ActivePreset = WorkbenchLayoutPresets.Custom;
         PersistAndNotify();
     }
 
-    public void ToggleActivityBar()
+    public void SetShowActivityBar(bool visible)
     {
-        ShowActivityBar = !ShowActivityBar;
-        ActivePreset = WorkbenchLayoutPresets.Custom;
+        if (ShowActivityBar == visible)
+        {
+            return;
+        }
+
+        ShowActivityBar = visible;
         PersistAndNotify();
     }
 
-    public void TogglePrimarySidebar()
+    public void SetShowPrimarySidebar(bool visible)
     {
-        ShowPrimarySidebar = !ShowPrimarySidebar;
-        ActivePreset = WorkbenchLayoutPresets.Custom;
+        if (ShowPrimarySidebar == visible)
+        {
+            return;
+        }
+
+        ShowPrimarySidebar = visible;
         PersistAndNotify();
     }
 
-    public void ToggleSecondarySidebar()
+    public void SetShowSecondarySidebar(bool visible)
     {
-        ShowSecondarySidebar = !ShowSecondarySidebar;
+        if (ShowSecondarySidebar == visible)
+        {
+            return;
+        }
+
+        ShowSecondarySidebar = visible;
         PersistAndNotify();
     }
 
-    public void ToggleStatusBar()
+    public void SetShowStatusBar(bool visible)
     {
-        ShowStatusBar = !ShowStatusBar;
+        if (ShowStatusBar == visible)
+        {
+            return;
+        }
+
+        ShowStatusBar = visible;
         PersistAndNotify();
     }
+
+    public void ToggleActivityBar() => SetShowActivityBar(!ShowActivityBar);
+
+    public void TogglePrimarySidebar() => SetShowPrimarySidebar(!ShowPrimarySidebar);
+
+    public void ToggleSecondarySidebar() => SetShowSecondarySidebar(!ShowSecondarySidebar);
+
+    public void ToggleStatusBar() => SetShowStatusBar(!ShowStatusBar);
 
     public void ToggleSectionVisibility(string sectionId)
     {
@@ -205,9 +250,9 @@ public sealed partial class LayoutCustomizerState : ObservableObject
 
     public void ResetToDefault()
     {
-        ActivePreset = WorkbenchLayoutPresets.Classic;
-        SidebarMode = SidebarLayoutModes.Classic;
-        ShowActivityBar = true;
+        ActivePreset = WorkbenchLayoutPresets.Inset;
+        SidebarMode = SidebarLayoutModes.Inset;
+        ShowActivityBar = false;
         ShowPrimarySidebar = true;
         ShowSecondarySidebar = false;
         ShowStatusBar = false;
@@ -245,8 +290,8 @@ public sealed partial class LayoutCustomizerState : ObservableObject
         var layout = _settings?.Current.Layout;
         if (layout is not null)
         {
-            ActivePreset = string.IsNullOrWhiteSpace(layout.Preset) ? WorkbenchLayoutPresets.Classic : layout.Preset;
-            SidebarMode = string.IsNullOrWhiteSpace(layout.SidebarMode) ? SidebarLayoutModes.Classic : layout.SidebarMode;
+            ActivePreset = string.IsNullOrWhiteSpace(layout.Preset) ? WorkbenchLayoutPresets.Inset : layout.Preset;
+            SidebarMode = string.IsNullOrWhiteSpace(layout.SidebarMode) ? SidebarLayoutModes.Inset : layout.SidebarMode;
             ShowActivityBar = layout.ShowActivityBar;
             ShowPrimarySidebar = layout.ShowPrimarySidebar;
             ShowStatusBar = layout.ShowStatusBar;
@@ -380,6 +425,7 @@ public sealed class LayoutCustomizerPanel : Component
             Style = "display:flex;flex-direction:row;gap:6px;",
             Children =
             [
+                BuildPresetButton(state, WorkbenchLayoutPresets.Inset, AppLangResources.Get(AppLangResourceKind.AppearanceLayoutPresetInset)),
                 BuildPresetButton(state, WorkbenchLayoutPresets.Classic, isZh ? "经典模式" : "Classic"),
                 BuildPresetButton(state, WorkbenchLayoutPresets.Codex, "Codex"),
                 BuildPresetButton(state, WorkbenchLayoutPresets.Focus, isZh ? "专注模式" : "Focus"),
@@ -391,6 +437,7 @@ public sealed class LayoutCustomizerPanel : Component
             Style = "display:flex;flex-direction:row;gap:6px;",
             Children =
             [
+                BuildModeButton(state, SidebarLayoutModes.Inset, AppLangResources.Get(AppLangResourceKind.AppearanceSidebarStyleInset)),
                 BuildModeButton(state, SidebarLayoutModes.Classic, isZh ? "经典侧栏" : "Classic Sidebar"),
                 BuildModeButton(state, SidebarLayoutModes.CodexTree, isZh ? "树形侧栏" : "Codex Tree"),
             ],
@@ -427,6 +474,7 @@ public sealed class LayoutCustomizerPanel : Component
                         [
                             new ArcButton
                             {
+                                Key = $"sec-up:{sec.Id}",
                                 Variant = ButtonVariant.Ghost,
                                 Size = ControlSize.Small,
                                 Disabled = !canUp,
@@ -435,6 +483,7 @@ public sealed class LayoutCustomizerPanel : Component
                             },
                             new ArcButton
                             {
+                                Key = $"sec-down:{sec.Id}",
                                 Variant = ButtonVariant.Ghost,
                                 Size = ControlSize.Small,
                                 Disabled = !canDown,

@@ -5,6 +5,7 @@
   "icon": "opencode",
   "homepage": "https://opencode.ai",
   "verified": true,
+  "providerTakeover": { "protocols": ["openaiChat", "openaiResponses", "anthropic", "gemini", "geminiOfficialKey"] },
   "detect": {
     "executables": ["opencode", "opencode-cli"],
     "versionArgs": ["--version"],
@@ -13,7 +14,8 @@
     "installHints": [
       { "kind": "script", "command": "curl -fsSL https://opencode.ai/install | bash" },
       { "kind": "npm", "command": "npm i -g opencode-ai" }
-    ]
+    ],
+    "latest": { "kind": "github", "package": "anomalyco/opencode" }
   },
   "capabilities": {
     "model": {

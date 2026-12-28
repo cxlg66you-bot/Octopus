@@ -172,7 +172,7 @@ public sealed class AcpSnapshotMessage
     public List<AcpSwitchableAgentMessage>? SwitchableAgents { get; set; }
     /// <summary>Active pending context handoff banner text when staged for the next prompt; null/empty when none.</summary>
     public string? PendingHandoffBanner { get; set; }
-    /// <summary>The latest entries in order, oldest first (at most <see cref="AcpLimits.SnapshotEntries"/>).</summary>
+    /// <summary>The latest entries in order, oldest first: <see cref="AcpLimits.SnapshotEntries"/> of them, more when the reply still being written is older, fewer when they do not fit in a frame.</summary>
     public List<AcpEntryMessage> Entries { get; set; } = [];
     /// <summary>True when older entries were left out.</summary>
     public bool HasEarlier { get; set; }
@@ -212,6 +212,12 @@ public sealed class AcpUpdateMessage
     /// </summary>
     [JsonIgnore]
     public List<AcpEntryMessage>? LegacyFallbackUpserts { get; set; }
+    /// <summary>
+    /// In-process only: what this view shows can no longer follow the conversation. <c>HostConnection</c> then skips a
+    /// sequence number, and a device that sees a gap attaches again. Nothing new goes over the wire.
+    /// </summary>
+    [JsonIgnore]
+    public bool Resync { get; set; }
     /// <summary>Ids of entries that left the timeline.</summary>
     public List<string> Removed { get; set; } = [];
     /// <summary>Set when it changed; null when it did not.</summary>
@@ -784,6 +790,13 @@ public sealed class AcpQueuedPromptMessage
     public List<string>? Attachments { get; set; }
 }
 
+public sealed class AcpRetryTurnMessage
+{
+    public string ItemId { get; set; } = "";
+    /// <summary>The reply to regenerate, or the prompt itself.</summary>
+    public string EntryId { get; set; } = "";
+}
+
 /// <summary>Management actions supported by <c>acp/queueAction</c>.</summary>
 public static class AcpQueueActions
 {
@@ -831,6 +844,21 @@ public sealed class AcpTelemetryMessage
     public string? AgentName { get; set; }
 }
 
+/// <summary>Parameters for <see cref="RemoteMethods.AcpFork"/>; wire-compatible with <see cref="AcpRefMessage"/>.</summary>
+public sealed class AcpForkRequestMessage
+{
+    public string ItemId { get; set; } = "";
+    /// <summary>The last entry the fork keeps; null keeps all. Needs <see cref="RemoteMethods.CapabilityAcpForkAt"/>, older hosts ignore it.</summary>
+    public string? UpToEntryId { get; set; }
+}
+
+/// <summary>Parameters for <see cref="RemoteMethods.AcpStopSubagent"/>.</summary>
+public sealed class AcpStopSubagentMessage
+{
+    public string ItemId { get; set; } = "";
+    public string SubagentId { get; set; } = "";
+}
+
 /// <summary>Result of forking an active ACP conversation on the host.</summary>
 public sealed class AcpForkResponseMessage
 {
@@ -865,6 +893,13 @@ public sealed class AcpSessionLoadRequestMessage
 }
 
 /// <summary>How much of a conversation goes over the wire.</summary>
+/// <summary>Status lines a host sends in English and a device may recognize, to show its own words for them.</summary>
+public static class AcpStatusLines
+{
+    /// <summary>The desktop app has the session now. Older hosts send the same text: do not change it.</summary>
+    public const string ContinuedOnDesktop = "This session continued in the desktop app.";
+}
+
 public static class AcpLimits
 {
     public const int SnapshotEntries = 40;

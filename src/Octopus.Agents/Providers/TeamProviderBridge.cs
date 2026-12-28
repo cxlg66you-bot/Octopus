@@ -84,6 +84,8 @@ public sealed class TeamGatewayProxy : IDisposable
         {
             _upstreamHttp = new HttpClient(new SocketsHttpHandler
             {
+                AllowAutoRedirect = false,
+                UseCookies = false,
                 PooledConnectionLifetime = TimeSpan.FromMinutes(5),
                 AutomaticDecompression = DecompressionMethods.None,
                 UseProxy = true,
@@ -409,9 +411,7 @@ public sealed class TeamGatewayProxy : IDisposable
         CancellationToken cancellationToken)
     {
         var rawPathAndQuery = req.RawUrl ?? "/";
-        var normalizedPath = rawPathAndQuery.StartsWith('/') ? rawPathAndQuery : "/" + rawPathAndQuery;
-        var baseStr = upstream.GatewayBaseUrl.AbsoluteUri.TrimEnd('/');
-        var targetUri = new Uri(baseStr + normalizedPath);
+        var targetUri = CoWorkGatewayProxy.BuildTargetUri(upstream.GatewayBaseUrl, rawPathAndQuery);
 
         using var outbound = new HttpRequestMessage(new HttpMethod(req.HttpMethod), targetUri);
         outbound.Headers.Authorization = new AuthenticationHeaderValue("Bearer", upstream.AccessToken.Trim());

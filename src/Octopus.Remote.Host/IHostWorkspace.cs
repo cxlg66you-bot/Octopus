@@ -203,9 +203,17 @@ public interface IHostWorkspace
     Task SwitchConversationAgentAsync(AcpSwitchAgentMessage request) => throw NoConversations();
     /// <summary>Manages queued follow-up prompts (send now, reorder, remove, clear).</summary>
     Task ManageQueueAsync(AcpQueueActionMessage action) => throw NoConversations();
+    /// <summary>Regenerates a reply (<see cref="RemoteMethods.AcpRetryTurn"/>).</summary>
+    Task RetryConversationTurnAsync(AcpRetryTurnMessage request) => throw NoConversations();
     /// <summary>Sessions and agents a prompt of the conversation may @-mention (<see cref="RemoteMethods.AcpMentionTargets"/>).</summary>
     Task<AcpMentionTargetsMessage> ListMentionTargetsAsync(AcpMentionTargetsRequestMessage request) => throw NoConversations();
     /// <summary>Forks the active ACP conversation into a new conversation/chat.</summary>
+    /// <summary>Forks up to <see cref="AcpForkRequestMessage.UpToEntryId"/>. A host that only forks whole conversations refuses the rest.</summary>
+    Task<AcpForkResponseMessage> ForkConversationAsync(AcpForkRequestMessage request, CancellationToken cancellationToken = default) =>
+        request.UpToEntryId is null ? ForkConversationAsync(request.ItemId, cancellationToken) : throw NoConversations();
+
+    Task StopSubagentAsync(AcpStopSubagentMessage request) => throw NoConversations();
+
     Task<AcpForkResponseMessage> ForkConversationAsync(string itemId, CancellationToken cancellationToken = default) =>
         throw new RemoteException(RemoteProtocol.MethodNotFound, "Session fork is not supported by this host.");
     /// <summary>Lists historical ACP sessions available to load in this conversation.</summary>
@@ -348,6 +356,24 @@ public interface IHostWorkspace
 
     private static RemoteException NoBotChannels() =>
         new(RemoteProtocol.MethodNotFound, "Bot channels are not supported by this host.");
+
+    // Cross-host Bot delegation management (bot/delegation/*).
+    bool SupportsBotDelegation => false;
+    Task<BotDelegationStateMessage> GetBotDelegationStateAsync(BotDelegationStateRequestMessage request, CancellationToken cancellationToken = default) =>
+        throw NoBotDelegation();
+    Task<BotDelegationDiscoveryListMessage> DiscoverBotDelegationTargetsAsync(BotRefMessage request, CancellationToken cancellationToken = default) =>
+        throw NoBotDelegation();
+    Task<BotDelegationGrantMessage> GrantBotDelegationAsync(GrantBotDelegationMessage request, CancellationToken cancellationToken = default) =>
+        throw NoBotDelegation();
+    Task<BotDelegationGrantMessage> UpdateBotDelegationGrantAsync(UpdateBotDelegationGrantMessage request, CancellationToken cancellationToken = default) =>
+        throw NoBotDelegation();
+    Task RevokeBotDelegationGrantAsync(RevokeBotDelegationGrantMessage request, CancellationToken cancellationToken = default) =>
+        throw NoBotDelegation();
+    Task<CancelBotDelegationTaskResultMessage> CancelBotDelegationTaskAsync(CancelBotDelegationTaskMessage request, CancellationToken cancellationToken = default) =>
+        throw NoBotDelegation();
+
+    private static RemoteException NoBotDelegation() =>
+        new(RemoteProtocol.MethodNotFound, "Cross-host Bot delegation management is not supported by this host.");
 
     // Bot Groups (multi-bot collaborative rooms, BotGroupMessages.cs).
     bool SupportsBotGroups => false;

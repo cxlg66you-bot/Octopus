@@ -21,7 +21,7 @@ using Xunit;
 
 namespace Octopus.App.Tests;
 
-public sealed class ShellWorkspaceTests
+public sealed partial class ShellWorkspaceTests
 {
     [Fact]
     public void Full_shell_mounts_titlebar_rail_sidebar_workspace_and_toggles_layout_slots()
@@ -49,7 +49,7 @@ public sealed class ShellWorkspaceTests
                 Assert.NotNull(FindByAttr(root, "data-slot", "octopus-codex-sidebar"));
                 Assert.Null(FindByAttr(root, "data-slot", "octopus-rail"));
 
-                // Switch back to Classic and open layout customizer modal
+                // Back to the default layout, with the layout customizer open
                 shellRef.LayoutState.ResetToDefault();
                 shellRef.LayoutState.ToggleStatusBar();
                 shellRef.LayoutState.Open();
@@ -61,6 +61,7 @@ public sealed class ShellWorkspaceTests
             shellFactory: theme =>
             {
                 shellRef = new OctopusAwShell { ThemeService = theme };
+                shellRef.LayoutState.ApplyPreset(WorkbenchLayoutPresets.Classic);
                 return shellRef;
             });
 
@@ -119,6 +120,7 @@ public sealed class ShellWorkspaceTests
             ThemeService = session.ThemeService,
             SidebarState = sidebar,
         };
+        shell.LayoutState.ApplyPreset(WorkbenchLayoutPresets.Classic);
         using var mounted = session.MountNode(shell, new Size(1280, 760));
         var root = mounted.Root.RootElement;
 
@@ -224,23 +226,44 @@ public sealed class ShellWorkspaceTests
         session.PumpFrames(2);
         Assert.Equal(2, dock.GroupCount);
 
-        // Close confirmation protects tabs with unsaved changes
+        // Closing an agent top tab only hides the tab (keeps the project item and detaches view without confirmation)
         var handle2 = Assert.IsType<AwTabContentHandle>(registry.Find(agent2.Id));
-        handle2.HasUnsavedChangesCallback = () => Task.FromResult(true);
+        handle2.HasRunningChildCallback = () => Task.FromResult(true);
+        Assert.True(await dock.CloseTabAsync(agent2.Id).WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.False(dialogs.IsOpen);
+        Assert.Equal(2, dock.PaneCount);
+        Assert.False(warmDocking.Contains(agent2.Id));
+        Assert.True(agent2.TabClosed);
+        Assert.Contains(project.Items, i => string.Equals(i.Id, agent2.Id, StringComparison.Ordinal));
+        Assert.False(handle2.IsReleased);
+        Assert.Equal(1, registry.DetachedCount);
 
-        var closeTask = dock.CloseTabAsync(agent2.Id);
+        // Close confirmation still protects non-session file tabs with unsaved changes
+        var file1 = new ProjectItem
+        {
+            Id = "file-1",
+            Kind = ProjectItemKind.File,
+            Title = "Program.cs",
+            FilePath = "/workspace/Octopus/Program.cs",
+        };
+        dock.OpenItem(file1, activate: true);
+        var fileHandle = Assert.IsType<AwTabContentHandle>(registry.Find(file1.Id));
+        fileHandle.HasUnsavedChangesCallback = () => Task.FromResult(true);
+
+        var closeTask = dock.CloseTabAsync(file1.Id);
         Assert.True(dialogs.IsOpen);
         Assert.Equal(AwDialogKind.Confirm, dialogs.ActiveKind);
         dialogs.Cancel();
         Assert.False(await closeTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
         Assert.Equal(3, dock.PaneCount);
 
-        // Confirm close removes the pane cleanly
-        var confirmTask = dock.CloseTabAsync(agent2.Id);
+        // Confirm close removes the file pane and releases its handle cleanly
+        var confirmTask = dock.CloseTabAsync(file1.Id);
         dialogs.Complete(true);
         Assert.True(await confirmTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
         Assert.Equal(2, dock.PaneCount);
-        Assert.False(warmDocking.Contains(agent2.Id));
+        Assert.True(fileHandle.IsReleased);
+        Assert.DoesNotContain(project.Items, i => string.Equals(i.Id, file1.Id, StringComparison.Ordinal));
 
         // Verify LRU eviction when warm hidden views exceed MaxWarmHiddenViews (2)
         var warmTest = new AwWarmAgentDocking(maxWarmHiddenViews: 2);
@@ -257,6 +280,21 @@ public sealed class ShellWorkspaceTests
         Assert.False(warmTest.Contains("a1"));
         Assert.True(warmTest.Contains("a2"));
         Assert.True(warmTest.Contains("a3"));
+    }
+
+    [Fact]
+    public void QuickJumpPalette_lists_branch_picker_rows_with_empty_query()
+    {
+        var state = new QuickJumpPaletteState();
+        state.SetItems(
+        [
+            new QuickJumpItem("git-branch:/r:main", "main", "local", "Switch Branch", QuickJumpItemKind.Branch, Badge: "Current"),
+            new QuickJumpItem("git-branch:/r:dev", "dev", "local", "Switch Branch", QuickJumpItemKind.Branch),
+        ]);
+
+        state.Open(commandMode: false);
+
+        Assert.Equal(["main", "dev"], state.Results.Select(static r => r.Title).Order(StringComparer.Ordinal).Reverse());
     }
 
     [Fact]
@@ -587,26 +625,52 @@ public sealed class ShellWorkspaceTests
         Assert.True(macNoneChrome.ShowCustomCaptionButtons);
         Assert.True(macNoneChrome.ShowResizeGrips);
 
-        // 3. Windows / Linux WindowDecorations.None: frameless, 0 left inset, custom top-right Min/Max/Close, 8-edge resize grips
-        var winWindow = new Window(new WindowOptions
+        // 3. Windows ExtendClientArea (#534): frameless with native WS_OVERLAPPEDWINDOW Aero Snap & 8-edge resize, 0 left inset, custom top-right Min/Max/Close
+        Assert.Equal(WindowDecorations.ExtendClientArea, AwWindowChromeController.GetPreferredFramelessDecorations(WindowCaptionStyle.Windows, isWindows: true));
+        Assert.Equal(WindowDecorations.None, AwWindowChromeController.GetPreferredFramelessDecorations(WindowCaptionStyle.Windows, isWindows: false));
+
+        var winExtendedWindow = new Window(new WindowOptions
         {
-            Title = "Win Test",
+            Title = "Win Extended Test",
             Size = new Size(1280, 800),
             Decorations = WindowDecorations.System,
         });
-        using var winChrome = new AwWindowChromeController(captionStyleOverride: WindowCaptionStyle.Windows);
-        winChrome.Attach(winWindow, borderless: true);
+        using var winExtendedChrome = new AwWindowChromeController(
+            captionStyleOverride: WindowCaptionStyle.Windows,
+            preferExtendedClientAreaOverride: true,
+            usesClientResizeGripsOverride: true);
+        winExtendedChrome.Attach(winExtendedWindow, borderless: true);
 
-        Assert.Equal(WindowDecorations.None, winWindow.Decorations);
-        Assert.True(winChrome.IsFrameless);
-        Assert.Equal(0.0, winChrome.LeftTrafficLightInset);
-        Assert.True(winChrome.ShowCustomCaptionButtons);
-        Assert.True(winChrome.ShowResizeGrips);
+        Assert.Equal(WindowDecorations.ExtendClientArea, winExtendedWindow.Decorations);
+        Assert.True(winExtendedChrome.IsFrameless);
+        Assert.Equal(0.0, winExtendedChrome.LeftTrafficLightInset);
+        Assert.True(winExtendedChrome.ShowCustomCaptionButtons);
+        Assert.False(winExtendedChrome.ShowResizeGrips);
+        Assert.Equal(WindowHitTestKind.ResizeNorthWest, winExtendedChrome.HitTest(new Point(2f, 2f)));
+        Assert.Equal(WindowHitTestKind.Caption, winExtendedChrome.HitTest(new Point(200f, 16f)));
 
-        winWindow.WindowState = WindowState.Maximized;
-        Assert.False(winChrome.ShowResizeGrips);
+        // 4. Linux / explicit WindowDecorations.None: frameless, 0 left inset, custom top-right Min/Max/Close, 8-edge resize grips
+        var linuxWindow = new Window(new WindowOptions
+        {
+            Title = "Linux None Test",
+            Size = new Size(1280, 800),
+            Decorations = WindowDecorations.System,
+        });
+        using var linuxChrome = new AwWindowChromeController(
+            captionStyleOverride: WindowCaptionStyle.Windows,
+            preferExtendedClientAreaOverride: false);
+        linuxChrome.Attach(linuxWindow, borderless: true);
 
-        // 4. Detached session window uses frameless decorations + NonClientHitTest
+        Assert.Equal(WindowDecorations.None, linuxWindow.Decorations);
+        Assert.True(linuxChrome.IsFrameless);
+        Assert.Equal(0.0, linuxChrome.LeftTrafficLightInset);
+        Assert.True(linuxChrome.ShowCustomCaptionButtons);
+        Assert.True(linuxChrome.ShowResizeGrips);
+
+        linuxWindow.WindowState = WindowState.Maximized;
+        Assert.False(linuxChrome.ShowResizeGrips);
+
+        // 5. Detached session window uses frameless decorations + NonClientHitTest
         var detachedModel = new DetachedSessionWindowModel("det-1", DetachedSessionKind.ProjectAgent, "Claude", "Octopus", agentId: "claude");
         var detachedWindow = DetachedSessionWindowHost.CreateDetachedWindow(detachedModel, new Div());
         Assert.Equal(AwWindowChromeController.PreferredFramelessDecorations, detachedWindow.Decorations);
@@ -624,7 +688,9 @@ public sealed class ShellWorkspaceTests
             Decorations = WindowDecorations.None,
             Resizable = true,
         });
-        using var winChrome = new AwWindowChromeController(captionStyleOverride: WindowCaptionStyle.Windows);
+        using var winChrome = new AwWindowChromeController(
+            captionStyleOverride: WindowCaptionStyle.Windows,
+            usesClientResizeGripsOverride: false);
         winChrome.Attach(winWindow, WindowDecorations.None);
 
         Assert.Equal(WindowHitTestKind.ResizeNorthWest, winChrome.HitTest(new Point(2f, 2f)));
@@ -638,10 +704,23 @@ public sealed class ShellWorkspaceTests
         Assert.Equal(WindowHitTestKind.Caption, winChrome.HitTest(new Point(600f, 20f)));
         Assert.Equal(WindowHitTestKind.Client, winChrome.HitTest(new Point(600f, 120f)));
 
+        // Windows borderless (WS_POPUP without WS_THICKFRAME): perimeter edges must hit Client so mounted
+        // .octopus-resize-grip-* overlays show resize cursors and drive BeginDragResize (#531).
+        using var winClientGripChrome = new AwWindowChromeController(
+            captionStyleOverride: WindowCaptionStyle.Windows,
+            usesClientResizeGripsOverride: true);
+        winClientGripChrome.Attach(winWindow, WindowDecorations.None);
+        Assert.Equal(WindowHitTestKind.Client, winClientGripChrome.HitTest(new Point(2f, 2f)));
+        Assert.Equal(WindowHitTestKind.Client, winClientGripChrome.HitTest(new Point(1198f, 798f)));
+        Assert.Equal(WindowHitTestKind.Client, winClientGripChrome.HitTest(new Point(600f, 2f)));
+        Assert.Equal(WindowHitTestKind.Client, winClientGripChrome.HitTest(new Point(2f, 400f)));
+        Assert.Equal(WindowHitTestKind.Caption, winClientGripChrome.HitTest(new Point(600f, 20f)));
+
         // Maximized window disables edge resize borders
         winWindow.WindowState = WindowState.Maximized;
         Assert.Equal(WindowHitTestKind.Caption, winChrome.HitTest(new Point(600f, 2f)));
         Assert.Equal(WindowHitTestKind.Client, winChrome.HitTest(new Point(2f, 400f)));
+        Assert.Equal(WindowHitTestKind.Caption, winClientGripChrome.HitTest(new Point(600f, 2f)));
 
         // macOS ExtendClientArea keeps native traffic-light safe zone as Client and drag strip as Caption
         var macWindow = new Window(new WindowOptions
@@ -704,6 +783,7 @@ public sealed class ShellWorkspaceTests
             ThemeService = session.ThemeService,
             SidebarState = emptySidebar,
         };
+        emptyShell.LayoutState.ApplyPreset(WorkbenchLayoutPresets.Classic);
         Assert.False(emptySidebar.IsBotMode);
 
         using (var mountedEmpty = session.MountNode(emptyShell, new Size(1280, 800)))
@@ -726,6 +806,7 @@ public sealed class ShellWorkspaceTests
         {
             ThemeService = session.ThemeService,
         };
+        botShell.LayoutState.ApplyPreset(WorkbenchLayoutPresets.Classic);
         botShell.LayoutState.ToggleSecondarySidebar();
         botShell.SidebarState.EnterBotMode();
 
@@ -921,14 +1002,15 @@ public sealed class ShellWorkspaceTests
 
         // 1. Seasonal / Theme overlays mounted in shell root
         Assert.NotNull(FindByAttr(root, "data-overlay", "ambient-grid"));
-        Assert.NotNull(FindByAttr(root, "data-overlay", "composer-snow"));
-        Assert.NotNull(FindByAttr(root, "data-overlay", "mascot"));
+        Assert.NotNull(FindByAttr(root, "data-overlay", "plugin-workspace"));
 
-        // 2. AwThemeInputGlowOverlay mounted inside AwAgentComposerView
+        // 2. Composer effects belong to the composer card: they are drawn relative to its edges, not the window's.
         var composer = new AwAgentComposerView { State = new AwComposerState(), EffectsState = shell.EffectsState };
         using (var mountedComposer = session.MountNode(composer, new Size(640, 240)))
         {
             Assert.NotNull(FindByAttr(mountedComposer.Root.RootElement, "data-overlay", "input-glow"));
+            Assert.NotNull(FindByAttr(mountedComposer.Root.RootElement, "data-overlay", "composer-snow"));
+            Assert.NotNull(FindByAttr(mountedComposer.Root.RootElement, "data-overlay", "mascot"));
         }
 
         // 3. AccountMenu -> SignIn opens AwAccountSignInOverlay
@@ -2287,6 +2369,198 @@ public sealed class ShellWorkspaceTests
     }
 
     [Fact]
+    public void DockLayoutView_tab_drag_animates_sibling_slide_ghost_lift_split_mode_and_flip_settle()
+    {
+        using var session = AwTestApp.Fresh();
+        var clock = new ManualUIClock();
+        var motionLevel = ArcMotionLevel.Full;
+
+        var paneA = new DockPane("a", "Alpha Tab", new Div { Children = [new Text("Alpha")] }) { CanMove = true };
+        var paneB = new DockPane("b", "Beta Tab", new Div { Children = [new Text("Beta")] }) { CanMove = true };
+        var paneC = new DockPane("c", "Gamma Tab", new Div { Children = [new Text("Gamma")] }) { CanMove = true };
+        var group = new DockGroup(DockGroupKind.Document, paneA, paneB, paneC);
+        var workspace = new DockWorkspace
+        {
+            Root = new DockDocumentArea(group),
+        };
+        workspace.ActivatePane(paneA);
+
+        var dockView = new AwDockLayoutView
+        {
+            Workspace = workspace,
+            ClockOverride = clock,
+            MotionLevelOverride = () => motionLevel,
+        };
+        using var mounted = session.MountNode(dockView, new Size(800, 500));
+        session.PumpFrames(2);
+
+        var root = mounted.Root.RootElement;
+        var tabA = Assert.IsType<Element>(FindByAttr(root, "data-pane-id", "a"));
+        var tabB = Assert.IsType<Element>(FindByAttr(root, "data-pane-id", "b"));
+        var bodyEl = Assert.IsType<Element>(FindByAttr(root, "data-slot", "octopus-dock-body"));
+
+        var rectA = tabA.GetBoundingRect();
+        var rectB = tabB.GetBoundingRect();
+        var bodyRect = bodyEl.GetBoundingRect();
+        var startPt = new Point((float)(rectA.X + (rectA.Width * 0.5)), (float)(rectA.Y + (rectA.Height * 0.5)));
+        var overBRight = new Point((float)(rectB.Right - 4.0), (float)(rectB.Y + (rectB.Height * 0.5)));
+
+        // Drag tab A over tab B's right half -> ghost lifts with spring scale and tab B smoothly slides left.
+        var down = new RawPointerEvent(
+            RawPointerEventType.Down,
+            PointerType.Mouse,
+            pointerId: 11,
+            startPt,
+            PointerButtons.Left,
+            PointerButtons.Left,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(10));
+        var moveToB = new RawPointerEvent(
+            RawPointerEventType.Move,
+            PointerType.Mouse,
+            pointerId: 11,
+            overBRight,
+            PointerButtons.None,
+            PointerButtons.Left,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(20));
+        mounted.Window.SendPointer(in down);
+        mounted.Window.SendPointer(in moveToB);
+        session.PumpFrames(2);
+
+        Assert.True(dockView.IsDraggingTab);
+        var ghost = Assert.IsType<Element>(FindByAttr(root, "data-slot", "dock-drag-ghost"));
+        Assert.Equal("reorder", ghost.GetAttribute("data-drag-mode"));
+
+        // Mid-flight spring check: ghost scale lifts above 1.0 and sibling tab B slides left toward slot 0.
+        for (var i = 0; i < 6; i++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(16));
+        }
+
+        session.PumpFrames(1);
+        Assert.InRange(dockView.DragGhostScale, 1.005, 1.045);
+        var midOffsetB = dockView.GetTabDragOffsetX("b");
+        Assert.True(midOffsetB < -10.0, $"Expected sibling tab B to slide left mid-spring, got {midOffsetB}.");
+
+        // Settle spring while hovering B -> B lands near -(rectA.Width + gap).
+        for (var i = 0; i < 40; i++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(16));
+        }
+
+        session.PumpFrames(1);
+        var settledOffsetB = dockView.GetTabDragOffsetX("b");
+        Assert.InRange(settledOffsetB, -(rectA.Width + 10.0), -(rectA.Width - 2.0));
+
+        // Move down into body right edge -> ghost enters split mode and displaced sibling B springs back toward 0.
+        var overBodyRight = new Point((float)(bodyRect.Right - 20.0), (float)(bodyRect.Y + (bodyRect.Height * 0.5)));
+        var moveBody = new RawPointerEvent(
+            RawPointerEventType.Move,
+            PointerType.Mouse,
+            pointerId: 11,
+            overBodyRight,
+            PointerButtons.None,
+            PointerButtons.Left,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(40));
+        mounted.Window.SendPointer(in moveBody);
+        session.PumpFrames(2);
+
+        ghost = Assert.IsType<Element>(FindByAttr(root, "data-slot", "dock-drag-ghost"));
+        Assert.Equal("split", ghost.GetAttribute("data-drag-mode"));
+
+        for (var i = 0; i < 40; i++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(16));
+        }
+
+        session.PumpFrames(1);
+        Assert.InRange(dockView.GetTabDragOffsetX("b"), -1.0, 1.0);
+
+        // Return to tab B's right half and drop -> commits immediately and plays FLIP settle spring.
+        var moveBackToB = new RawPointerEvent(
+            RawPointerEventType.Move,
+            PointerType.Mouse,
+            pointerId: 11,
+            overBRight,
+            PointerButtons.None,
+            PointerButtons.Left,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(60));
+        var upOnB = new RawPointerEvent(
+            RawPointerEventType.Up,
+            PointerType.Mouse,
+            pointerId: 11,
+            overBRight,
+            PointerButtons.Left,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(70));
+        mounted.Window.SendPointer(in moveBackToB);
+        session.PumpFrames(1);
+        mounted.Window.SendPointer(in upOnB);
+        session.PumpFrames(2);
+
+        Assert.False(dockView.IsDraggingTab);
+        Assert.Equal(["b", "a", "c"], group.Panes.Select(static p => p.Id).ToArray());
+        Assert.True(dockView.IsSettlingTabDrop);
+
+        for (var i = 0; i < 45; i++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(16));
+        }
+
+        session.PumpFrames(1);
+        Assert.False(dockView.IsSettlingTabDrop);
+
+        // Under ArcMotionLevel.Off, drops snap immediately without starting settle animations.
+        motionLevel = ArcMotionLevel.Off;
+        var tabBAfter = Assert.IsType<Element>(FindByAttr(root, "data-pane-id", "b"));
+        var tabCAfter = Assert.IsType<Element>(FindByAttr(root, "data-pane-id", "c"));
+        var rBAfter = tabBAfter.GetBoundingRect();
+        var rCAfter = tabCAfter.GetBoundingRect();
+        var startB = new Point((float)(rBAfter.X + (rBAfter.Width * 0.5)), (float)(rBAfter.Y + (rBAfter.Height * 0.5)));
+        var overCRight = new Point((float)(rCAfter.Right - 4.0), (float)(rCAfter.Y + (rCAfter.Height * 0.5)));
+
+        var downOff = new RawPointerEvent(
+            RawPointerEventType.Down,
+            PointerType.Mouse,
+            pointerId: 12,
+            startB,
+            PointerButtons.Left,
+            PointerButtons.Left,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(100));
+        var moveOff = new RawPointerEvent(
+            RawPointerEventType.Move,
+            PointerType.Mouse,
+            pointerId: 12,
+            overCRight,
+            PointerButtons.None,
+            PointerButtons.Left,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(110));
+        var upOff = new RawPointerEvent(
+            RawPointerEventType.Up,
+            PointerType.Mouse,
+            pointerId: 12,
+            overCRight,
+            PointerButtons.Left,
+            PointerButtons.None,
+            KeyModifiers.None,
+            TimeSpan.FromMilliseconds(120));
+        mounted.Window.SendPointer(in downOff);
+        mounted.Window.SendPointer(in moveOff);
+        session.PumpFrames(1);
+        mounted.Window.SendPointer(in upOff);
+        session.PumpFrames(2);
+
+        Assert.Equal(["a", "c", "b"], group.Panes.Select(static p => p.Id).ToArray());
+        Assert.False(dockView.IsSettlingTabDrop);
+    }
+
+    [Fact]
     public void Shell_isolates_bot_docks_per_bot_id_when_switching_bots()
     {
         using var session = AwTestApp.Fresh();
@@ -2467,6 +2741,7 @@ public sealed class ShellWorkspaceTests
             ProjectDock = dock,
             ThemeService = session.ThemeService,
         };
+        shell.LayoutState.ApplyPreset(WorkbenchLayoutPresets.Classic);
 
         using var handle = session.MountNode(shell, new Size(1280, 800));
         var root = handle.Root.RootElement;
@@ -2518,6 +2793,7 @@ public sealed class ShellWorkspaceTests
             ThemeService = session.ThemeService,
             SidebarState = sidebar,
         };
+        shell.LayoutState.ApplyPreset(WorkbenchLayoutPresets.Classic);
 
         using var mounted = session.MountNode(shell, new Size(1280, 800));
         session.PumpFrames(2);
@@ -2997,7 +3273,52 @@ public sealed class ShellWorkspaceTests
         return null;
     }
 
-    private sealed class MountCountingProbeComponent(string id) : Component
+    [Fact]
+    public async Task Project_dock_close_keeps_workspace_active_pane_aligned_with_visible_group_tab()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var project = new Project { Id = "proj-close-align", Name = "Close Align", Path = "/tmp/close-align" };
+        var registry = new AwTabContentRegistry(
+            static (_, item) => new AwTabContentHandle(item.Id, item.Kind, new Text(item.Title)));
+
+        using var dock = new AwProjectDockController(project, registry);
+        var itemA = new ProjectItem { Id = "a", Kind = ProjectItemKind.Agent, Title = "A" };
+        var itemB = new ProjectItem { Id = "b", Kind = ProjectItemKind.Agent, Title = "B" };
+        var itemC = new ProjectItem { Id = "c", Kind = ProjectItemKind.Agent, Title = "C" };
+
+        dock.OpenItem(itemA, activate: true);
+        dock.OpenItem(itemB, activate: true);
+        dock.OpenItem(itemC, activate: true);
+
+        // MRU becomes [C, A, B]; closing C reveals adjacent tab B inside the group.
+        Assert.True(dock.ActivateTab(itemA.Id));
+        Assert.True(dock.ActivateTab(itemC.Id));
+
+        var emittedActiveIds = new List<string?>();
+        dock.ActivePaneChanged += (_, pane) => emittedActiveIds.Add(pane?.Id);
+
+        Assert.True(await dock.CloseTabAsync(itemC.Id).WaitAsync(TimeSpan.FromSeconds(5), ct));
+        var group = Assert.Single(dock.Workspace.AllGroups());
+        Assert.Equal(itemB.Id, group.ActivePane?.Id);
+        Assert.Equal(itemB.Id, dock.ActivePane?.Id);
+        Assert.Equal(itemB.Id, project.ActiveItemId);
+        Assert.DoesNotContain(itemA.Id, emittedActiveIds);
+
+        // Also guard direct Workspace.ClosePane calls that bypass CloseTabAsync.
+        dock.OpenItem(itemC, activate: true);
+        Assert.True(dock.ActivateTab(itemA.Id));
+        Assert.True(dock.ActivateTab(itemC.Id));
+        emittedActiveIds.Clear();
+
+        Assert.True(dock.Workspace.ClosePane(itemC.Id, force: true));
+        group = Assert.Single(dock.Workspace.AllGroups());
+        Assert.Equal(itemB.Id, group.ActivePane?.Id);
+        Assert.Equal(itemB.Id, dock.ActivePane?.Id);
+        Assert.Equal(itemB.Id, project.ActiveItemId);
+        Assert.DoesNotContain(itemA.Id, emittedActiveIds);
+    }
+
+    private sealed partial class MountCountingProbeComponent(string id) : Component
     {
         public int MountCount { get; private set; }
 

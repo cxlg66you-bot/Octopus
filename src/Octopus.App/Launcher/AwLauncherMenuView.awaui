@@ -1,5 +1,6 @@
 @namespace Octopus.App.AgentLauncher
 @using Octopus.Agents
+@using Octopus.App.Common
 @using Octopus.App.Plugins
 @using Octopus.App.Services
 @using Octopus.App.Shell
@@ -8,9 +9,10 @@
 @using Octopus.Core.Settings
 @using Octopus.Storage
 
-<div class="@(PanelOnLeft ? "octopus-launcher-popover panel-left" : "octopus-launcher-popover")"
+<div class="@PopoverClass"
      data-slot="launcher-menu-view"
-     data-panel-on-left="@(PanelOnLeft ? "true" : "false")">
+     data-panel-on-left="@(PanelOnLeft ? "true" : "false")"
+     data-opens-upward="@(OpensUpward ? "true" : "false")">
     <div class="octopus-launcher-first" data-slot="launcher-first-level">
         @if (!string.IsNullOrWhiteSpace(WorkspaceScopeText))
         {
@@ -223,9 +225,15 @@
         </div>
     </div>
 
-    @if (ExpandedAgent is { } activeSubAgent)
-    {
-        <div class="octopus-launcher-sub" data-slot="launcher-sub-panel">
+    <AwArcPopupSurface @key="@("launcher-sub-panel")"
+                       Present="@(ExpandedAgent is not null)"
+                       Class="octopus-launcher-sub"
+                       Side="@SubPanelSide"
+                       Origin="@SubPanelOrigin"
+                       Style="@SubPanelStyle"
+                       Slot="launcher-sub-panel">
+        @if (ExpandedAgent is { } activeSubAgent)
+        {
             <AwAgentLaunchPanel @key="@activeSubAgent.Id"
                                 SelectedAgentId="@activeSubAgent.Id"
                                 SelectedAgentName="@activeSubAgent.Name"
@@ -243,8 +251,8 @@
                                 OnOpenMcpSettings="@OnOpenMcpSettings"
                                 OnPinPreset="@OnPinPreset"
                                 OnLaunchSpecRequested="@HandleSubPanelLaunchSpec" />
-        </div>
-    }
+        }
+    </AwArcPopupSurface>
 </div>
 
 @code {
@@ -285,6 +293,10 @@
     public bool CanOpenOnboarding { get; set; }
 
     public bool PanelOnLeft { get; set; }
+
+    public bool OpensUpward { get; set; }
+
+    public double? SubPanelMaxHeight { get; set; }
 
     public Action? OnOpenOnboarding { get; set; }
 
@@ -347,6 +359,28 @@
             : EffectiveAgents.FirstOrDefault(a => string.Equals(a.Id, ExpandedAgentId, StringComparison.OrdinalIgnoreCase));
 
     private static string NewTerminalHint => OperatingSystem.IsMacOS() ? "⌘T" : "Ctrl+T";
+
+    private string PopoverClass => (PanelOnLeft, OpensUpward) switch
+    {
+        (true, true) => "octopus-launcher-popover panel-left opens-upward",
+        (true, false) => "octopus-launcher-popover panel-left",
+        (false, true) => "octopus-launcher-popover opens-upward",
+        (false, false) => "octopus-launcher-popover",
+    };
+
+    private string SubPanelSide => PanelOnLeft ? "left" : "right";
+
+    private string SubPanelOrigin => (OpensUpward, PanelOnLeft) switch
+    {
+        (true, true) => "bottom right",
+        (true, false) => "bottom left",
+        (false, true) => "top right",
+        (false, false) => "top left",
+    };
+
+    private string? SubPanelStyle => SubPanelMaxHeight is { } maxHeight
+        ? FormattableString.Invariant($"max-height: {maxHeight:0.##}px;")
+        : null;
 
     protected override void OnMount()
     {

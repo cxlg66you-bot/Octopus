@@ -91,46 +91,74 @@
                                 }
 
                                 <div class="aw-queue-actions">
-                                    <span class="aw-queue-send-now-chip"
-                                          title="@AppLangResources.Get(AppLangResourceKind.AgentGuiQueueSendNowItemTip)"
-                                          @onclick="@(_ => OnSendNow?.Invoke(item))">
-                                        <Icon Document="@ArcIcons.Zap" Size="11px" />
-                                        <text>@AppLangResources.Get(AppLangResourceKind.AgentGuiSendNow)</text>
-                                    </span>
+                                    @{
+                                        var sendNowTip = AppLangResources.Get(AppLangResourceKind.AgentGuiQueueSendNowItemTip);
+                                        var moveUpTip = AppLangResources.Get(AppLangResourceKind.AgentGuiQueueMoveUpTip);
+                                        var moveDownTip = AppLangResources.Get(AppLangResourceKind.AgentGuiQueueMoveDownTip);
+                                        var editQueueTip = AppLangResources.Get(AppLangResourceKind.AgentGuiQueueEditItemTip);
+                                        var removeQueueTip = AppLangResources.Get(AppLangResourceKind.AgentGuiQueueRemoveItemTip);
+                                    }
+                                    <Tooltip Content="@sendNowTip"
+                                             Side="global::AwAUI.Controls.Primitives.Side.Top"
+                                             SideOffset="6f">
+                                        <span class="aw-queue-send-now-chip"
+                                              title="@sendNowTip"
+                                              aria-label="@sendNowTip"
+                                              @onclick="@(_ => OnSendNow?.Invoke(item))">
+                                            <Icon Document="@ArcIcons.Zap" Size="11px" />
+                                            <text>@AppLangResources.Get(AppLangResourceKind.AgentGuiSendNow)</text>
+                                        </span>
+                                    </Tooltip>
                                     @if (canMoveUp)
                                     {
-                                        <span title="@AppLangResources.Get(AppLangResourceKind.AgentGuiQueueMoveUpTip)">
-                                            <ArcButton Variant="ButtonVariant.Ghost"
-                                                       Size="ControlSize.Small"
-                                                       OnClick="@(_ => HandleMoveUp(item.Id))">
-                                                <Icon Document="@ArcIcons.ArrowUp" Size="11px" />
-                                            </ArcButton>
-                                        </span>
+                                        <Tooltip Content="@moveUpTip"
+                                                 Side="global::AwAUI.Controls.Primitives.Side.Top"
+                                                 SideOffset="6f">
+                                            <span title="@moveUpTip" aria-label="@moveUpTip">
+                                                <ArcButton Variant="ButtonVariant.Ghost"
+                                                           Size="ControlSize.Small"
+                                                           OnClick="@(_ => HandleMoveUp(item.Id))">
+                                                    <Icon Document="@ArcIcons.ArrowUp" Size="11px" />
+                                                </ArcButton>
+                                            </span>
+                                        </Tooltip>
                                     }
                                     @if (canMoveDown)
                                     {
-                                        <span title="@AppLangResources.Get(AppLangResourceKind.AgentGuiQueueMoveDownTip)">
+                                        <Tooltip Content="@moveDownTip"
+                                                 Side="global::AwAUI.Controls.Primitives.Side.Top"
+                                                 SideOffset="6f">
+                                            <span title="@moveDownTip" aria-label="@moveDownTip">
+                                                <ArcButton Variant="ButtonVariant.Ghost"
+                                                           Size="ControlSize.Small"
+                                                           OnClick="@(_ => HandleMoveDown(item.Id))">
+                                                    <Icon Document="@ArcIcons.ArrowDown" Size="11px" />
+                                                </ArcButton>
+                                            </span>
+                                        </Tooltip>
+                                    }
+                                    <Tooltip Content="@editQueueTip"
+                                             Side="global::AwAUI.Controls.Primitives.Side.Top"
+                                             SideOffset="6f">
+                                        <span title="@editQueueTip" aria-label="@editQueueTip">
                                             <ArcButton Variant="ButtonVariant.Ghost"
                                                        Size="ControlSize.Small"
-                                                       OnClick="@(_ => HandleMoveDown(item.Id))">
-                                                <Icon Document="@ArcIcons.ArrowDown" Size="11px" />
+                                                       OnClick="@(_ => OnEditItem?.Invoke(item))">
+                                                <Icon Document="@ArcIcons.Pencil" Size="11px" />
                                             </ArcButton>
                                         </span>
-                                    }
-                                    <span title="@AppLangResources.Get(AppLangResourceKind.AgentGuiQueueEditItemTip)">
-                                        <ArcButton Variant="ButtonVariant.Ghost"
-                                                   Size="ControlSize.Small"
-                                                   OnClick="@(_ => OnEditItem?.Invoke(item))">
-                                            <Icon Document="@ArcIcons.Pencil" Size="11px" />
-                                        </ArcButton>
-                                    </span>
-                                    <span title="@AppLangResources.Get(AppLangResourceKind.AgentGuiQueueRemoveItemTip)">
-                                        <ArcButton Variant="ButtonVariant.Ghost"
-                                                   Size="ControlSize.Small"
-                                                   OnClick="@(_ => HandleRemove(item.Id))">
-                                            <Icon Document="@ArcIcons.X" Size="11px" />
-                                        </ArcButton>
-                                    </span>
+                                    </Tooltip>
+                                    <Tooltip Content="@removeQueueTip"
+                                             Side="global::AwAUI.Controls.Primitives.Side.Top"
+                                             SideOffset="6f">
+                                        <span title="@removeQueueTip" aria-label="@removeQueueTip">
+                                            <ArcButton Variant="ButtonVariant.Ghost"
+                                                       Size="ControlSize.Small"
+                                                       OnClick="@(_ => HandleRemove(item.Id))">
+                                                <Icon Document="@ArcIcons.X" Size="11px" />
+                                            </ArcButton>
+                                        </span>
+                                    </Tooltip>
                                 </div>
                             </div>
                     }
@@ -145,6 +173,8 @@
 
     public bool CanResume { get; set; } = true;
 
+    public bool IsHostVisible { get; set; } = true;
+
     public Action? OnResume { get; set; }
 
     public Action? OnClear { get; set; }
@@ -155,7 +185,13 @@
 
     public Action<string>? OnRemoveItem { get; set; }
 
+    /// <summary>The prompt was moved one place; true is towards the front. For queues that are kept elsewhere.</summary>
+    public Action<string, bool>? OnMoveItem { get; set; }
+
     private AwQueuedPromptsState? _subscribedState;
+    private bool _dirtyWhileHidden;
+
+    private bool EffectiveHostVisible => IsHostVisible && State.IsHostVisible;
 
     private string TrayClass => State.IsQueuePaused ? "aw-queue-tray paused" : "aw-queue-tray";
 
@@ -170,18 +206,39 @@
         UnsubscribeState();
     }
 
+    protected override bool PropsEqual(global::AwAUI.UI.Component other) =>
+        other is AwAgentQueuedPromptsTrayView next
+        && ReferenceEquals(State, next.State)
+        && CanResume == next.CanResume
+        && IsHostVisible == next.IsHostVisible
+        && (OnResume is not null) == (next.OnResume is not null)
+        && (OnClear is not null) == (next.OnClear is not null)
+        && (OnSendNow is not null) == (next.OnSendNow is not null)
+        && (OnEditItem is not null) == (next.OnEditItem is not null)
+        && (OnRemoveItem is not null) == (next.OnRemoveItem is not null)
+        && (OnMoveItem is not null) == (next.OnMoveItem is not null);
+
     protected override void AdoptProps(global::AwAUI.UI.Component other)
     {
         var next = (AwAgentQueuedPromptsTrayView)other;
+        var wasEffectiveVisible = EffectiveHostVisible;
         State = next.State;
+        CanResume = next.CanResume;
+        IsHostVisible = next.IsHostVisible;
         OnResume = next.OnResume;
         OnClear = next.OnClear;
         OnSendNow = next.OnSendNow;
         OnEditItem = next.OnEditItem;
         OnRemoveItem = next.OnRemoveItem;
+        OnMoveItem = next.OnMoveItem;
         if (IsMounted)
         {
             SyncStateSubscription();
+            if (!wasEffectiveVisible && EffectiveHostVisible && _dirtyWhileHidden)
+            {
+                _dirtyWhileHidden = false;
+                Invalidate();
+            }
         }
     }
 
@@ -195,6 +252,7 @@
         UnsubscribeState();
         _subscribedState = State;
         _subscribedState.PropertyChanged += HandleStateChanged;
+        _subscribedState.HostVisibilityChanged += HandleHostVisibilityChanged;
         _subscribedState.QueuedPrompts.CollectionChanged += HandleCollectionChanged;
     }
 
@@ -206,17 +264,49 @@
         }
 
         _subscribedState.PropertyChanged -= HandleStateChanged;
+        _subscribedState.HostVisibilityChanged -= HandleHostVisibilityChanged;
         _subscribedState.QueuedPrompts.CollectionChanged -= HandleCollectionChanged;
         _subscribedState = null;
     }
 
+    private void HandleHostVisibilityChanged(object? sender, bool visible)
+    {
+        if (!IsMounted || !EffectiveHostVisible)
+        {
+            return;
+        }
+
+        if (_dirtyWhileHidden)
+        {
+            _dirtyWhileHidden = false;
+            Invalidate();
+        }
+    }
+
     private void HandleStateChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (string.Equals(e.PropertyName, nameof(AwQueuedPromptsState.IsHostVisible), StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (!EffectiveHostVisible)
+        {
+            _dirtyWhileHidden = true;
+            return;
+        }
+
         Invalidate();
     }
 
     private void HandleCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        if (!EffectiveHostVisible)
+        {
+            _dirtyWhileHidden = true;
+            return;
+        }
+
         Invalidate();
     }
 
@@ -243,12 +333,14 @@
     private void HandleMoveUp(string id)
     {
         State.MoveUp(id);
+        OnMoveItem?.Invoke(id, true);
         Invalidate();
     }
 
     private void HandleMoveDown(string id)
     {
         State.MoveDown(id);
+        OnMoveItem?.Invoke(id, false);
         Invalidate();
     }
 

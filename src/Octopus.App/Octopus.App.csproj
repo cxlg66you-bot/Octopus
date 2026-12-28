@@ -42,7 +42,7 @@
          silently falling back to CPU software rasterization. -->
     <ItemGroup Condition="'$(PublishAot)' == 'true'">
         <RuntimeHostConfigurationOption Include="AwAUI.Diagnostics.Enabled" Value="false" Trim="true" />
-        <RuntimeHostConfigurationOption Include="AwAUI.UI.DesignMode.Enabled" Value="false" Trim="true" />
+        <RuntimeHostConfigurationOption Include="AwAUI.UI.DesignMode" Value="false" Trim="true" />
     </ItemGroup>
 
     <!-- Keep DevTools/Diagnostics available for local dev runs, but exclude them from packaged NativeAOT builds
@@ -71,7 +71,6 @@
         <PackageReference Include="AwAUI.DevTools" Condition="'$(PublishAot)' != 'true'" />
         <PackageReference Include="AwAUI.Imaging" />
         <PackageReference Include="AwAUI.Svg" />
-        <PackageReference Include="AwAUI.Charts" />
         <PackageReference Include="AwAUI.WebView" />
         <PackageReference Include="AwAUI.WebView.Desktop" />
         <PackageReference Include="AwAUI.WebView.MacOS" Condition="$([MSBuild]::IsOSPlatform('OSX')) Or $(RuntimeIdentifier.StartsWith('osx'))" />
@@ -89,10 +88,12 @@
         <PackageReference Include="AwAUI.Arc.Themes.Corners" />
         <PackageReference Include="AwAUI.Arc.Fonts" />
         <PackageReference Include="AwAUI.Arc.Dock" />
+        <PackageReference Include="AwAUI.Arc.Charts" />
         <PackageReference Include="AwAUI.Arc.Markdown" />
         <PackageReference Include="AwAUI.Arc.StreamMark" />
         <PackageReference Include="AwAUI.Arc.StreamMark.Mermaid" />
         <PackageReference Include="AwAUI.Arc.StreamMark.RaTeX" />
+        <PackageReference Include="AwAUI.Arc.RichTextEditor" />
         <PackageReference Include="AwAUI.Arc.Editor.Controls" />
         <PackageReference Include="AwAUI.Arc.Editor.Controls.Lsp" />
         <PackageReference Include="AwAUI.Arc.Terminal" />
@@ -148,6 +149,8 @@
                           LogicalName="Octopus.App.Assets.AgentLogos.%(Filename)%(Extension)" />
         <EmbeddedResource Include="Assets/PixelIcons/pixel-icons.json"
                           LogicalName="Octopus.App.Assets.PixelIcons.pixel-icons.json" />
+        <EmbeddedResource Include="Assets/LucideIcons/lucide-icons.txt"
+                          LogicalName="Octopus.App.Assets.LucideIcons.lucide-icons.txt" />
         <EmbeddedResource Include="Assets/FileIcons/file-icons.json"
                           LogicalName="Octopus.App.Assets.FileIcons.file-icons.json" />
         <EmbeddedResource Include="Assets/ModelIcons/model-icons.json"
@@ -163,6 +166,12 @@
         <None Include="BuiltinPlugins/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
         <!-- Built-in plugin authoring Skill bundle for offline fallback & atomic overwrite installation. -->
         <None Include="BuiltinSkills/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+        <!-- Windows toast notification IconUri needs a standalone icon file beside Octopus.exe. -->
+        <None Include="Assets/Icon/octopus.ico"
+              Link="octopus.ico"
+              CopyToOutputDirectory="PreserveNewest"
+              CopyToPublishDirectory="PreserveNewest"
+              Condition="$([MSBuild]::IsOSPlatform('Windows')) Or $(RuntimeIdentifier.StartsWith('win'))" />
     </ItemGroup>
 
     <Target Name="CopySignalForwarder" AfterTargets="Build">

@@ -61,8 +61,8 @@
         <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsIdleDisconnectDuration)"
                        Tip="@AppLangResources.Get(AppLangResourceKind.SettingsAutoDisconnectIdleAgentsHint)">
             <div style="width: 160px;">
-                <AwA.Arc.Select Value="@IdleDisconnectAgentsDays"
-                                ValueChanged="OnIdleDisconnectAgentsDaysChanged"
+                <AwA.Arc.Select Value="@IdleDisconnectAgentsMinutes"
+                                ValueChanged="OnIdleDisconnectAgentsMinutesChanged"
                                 Options="@IdleDisconnectDurationOptions"
                                 Disabled="@(!AutoDisconnectIdleAgents)"
                                 Size="ControlSize.Small" />
@@ -401,7 +401,7 @@
     private bool _autoDisconnectIdleAgents = true;
 
     [State]
-    private string _idleDisconnectAgentsDays = "7";
+    private string _idleDisconnectAgentsMinutes = "60";
 
     [State]
     private bool _notifyPlaySound = true;
@@ -432,6 +432,7 @@
     private BackupRestoreResult? _lastRestoreResult;
     private Project? _teamExportProject;
     private TeamConfigExportPreview? _teamExportPreview;
+    private ISettingsStore? _subscribedSettings;
     private bool _mounted;
 
     private ISettingsStore? EffectiveSettings => AwSettingsServices.Resolve(Settings);
@@ -496,10 +497,14 @@
 
     private IReadOnlyList<SelectOption> IdleDisconnectDurationOptions =>
     [
-        new("3", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectDaysFormat, 3)),
-        new("7", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectDaysFormat, 7)),
-        new("14", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectDaysFormat, 14)),
-        new("30", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectDaysFormat, 30)),
+        new("30", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectMinutesFormat, 30)),
+        new("60", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectHoursFormat, 1)),
+        new("240", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectHoursFormat, 4)),
+        new("1440", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectHoursFormat, 24)),
+        new("4320", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectDaysFormat, 3)),
+        new("10080", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectDaysFormat, 7)),
+        new("20160", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectDaysFormat, 14)),
+        new("43200", AppLangResources.Format(AppLangResourceKind.SettingsIdleDisconnectDaysFormat, 30)),
         new("0", AppLangResources.Get(AppLangResourceKind.SettingsIdleDisconnectNever)),
     ];
 
@@ -507,6 +512,12 @@
     {
         _mounted = true;
         AwSettingsStyles.EnsureRegistered();
+        _subscribedSettings = EffectiveSettings;
+        if (_subscribedSettings is not null)
+        {
+            _subscribedSettings.Changed += OnExternalSettingsChanged;
+        }
+
         SyncFromStore();
         RefreshCacheUsage();
         AppLangResources.LanguageChanged += HandleGlobalLanguageChanged;
@@ -516,7 +527,24 @@
     {
         _mounted = false;
         AppLangResources.LanguageChanged -= HandleGlobalLanguageChanged;
+        if (_subscribedSettings is not null)
+        {
+            _subscribedSettings.Changed -= OnExternalSettingsChanged;
+            _subscribedSettings = null;
+        }
     }
+
+    private void OnExternalSettingsChanged(object? sender, EventArgs e) =>
+        AwSettingsUiThread.Post(() =>
+        {
+            if (!_mounted || EffectiveSettings is not { } store)
+            {
+                return;
+            }
+
+            TrayEnabled = store.Current.Tray.Enabled;
+            CloseAction = store.Current.Tray.EffectiveCloseAction();
+        });
 
     public void SetLanguage(string language) => OnLanguageSelected(language);
 
@@ -546,8 +574,7 @@
         ResumeAgentsOnRestart = current.Terminal.ResumeAgentsOnRestart;
         AutoResumeInterruptedTurns = current.Terminal.AutoResumeInterruptedTurns;
         AutoDisconnectIdleAgents = current.Terminal.AutoDisconnectIdleAgents;
-        IdleDisconnectAgentsDays = TerminalSettings.NormalizeIdleDisconnectDays(current.Terminal.IdleDisconnectAgentsDays)
-            .ToString(CultureInfo.InvariantCulture);
+        IdleDisconnectAgentsMinutes = current.Terminal.EffectiveIdleDisconnectMinutes().ToString(CultureInfo.InvariantCulture);
         PreventSleep = current.Power.EffectivePreventSleep();
         TrayEnabled = current.Tray.Enabled;
         CloseAction = current.Tray.EffectiveCloseAction();
@@ -658,16 +685,16 @@
         EffectiveSettings?.Update(s => s.Terminal.AutoDisconnectIdleAgents = value);
     }
 
-    private void OnIdleDisconnectAgentsDaysChanged(string value)
+    private void OnIdleDisconnectAgentsMinutesChanged(string value)
     {
         if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
         {
             return;
         }
 
-        var normalized = TerminalSettings.NormalizeIdleDisconnectDays(parsed);
-        IdleDisconnectAgentsDays = normalized.ToString(CultureInfo.InvariantCulture);
-        EffectiveSettings?.Update(s => s.Terminal.IdleDisconnectAgentsDays = normalized);
+        var normalized = TerminalSettings.NormalizeIdleDisconnectMinutes(parsed);
+        IdleDisconnectAgentsMinutes = normalized.ToString(CultureInfo.InvariantCulture);
+        EffectiveSettings?.Update(s => s.Terminal.IdleDisconnectAgentsMinutes = normalized);
     }
 
     private void OnPreventSleepChanged(string value)

@@ -23,6 +23,14 @@ public sealed partial class HeadlessAcpConversation
 
     public string ItemId => _item.Id;
     public string AgentId => _definition.Id;
+    internal string AgentName => _definition.Name;
+    public string? SessionId
+    {
+        get
+        {
+            lock (_gate) { return _session?.SessionId ?? _resumeSessionId; }
+        }
+    }
     public string DisplayTitle
     {
         get
@@ -38,6 +46,25 @@ public sealed partial class HeadlessAcpConversation
         get
         {
             lock (_gate) { return _isTurnActive || _queuedPrompts.Count > 0; }
+        }
+    }
+
+    /// <summary>
+    /// True while a prompt turn is active, prompts are queued, or an initial/reconnect handshake is in flight.
+    /// Used when handing an idle headless session back to a desktop tab (#470).
+    /// </summary>
+    public bool IsBusyForHandoff
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return !_disposed
+                    && (_isTurnActive
+                        || _queuedPrompts.Count > 0
+                        || _connectTask is { IsCompleted: false }
+                        || _state is AcpStates.Working or AcpStates.Waiting);
+            }
         }
     }
 
@@ -156,6 +183,17 @@ public sealed partial class HeadlessAcpConversation
             permissionOverride: Blank(permissionOverride));
     }
 
+    public bool IsAwaitingIdle
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _session is { IsAwaitingIdle: true };
+            }
+        }
+    }
+
     public void CancelActiveTurn() => _ = CancelTurnAsync();
 
     public Task<bool> DeliverCollabPromptAsync(
@@ -184,6 +222,16 @@ public sealed partial class HeadlessAcpConversation
         if (cancellationToken.IsCancellationRequested || string.IsNullOrWhiteSpace(request.PromptText))
         {
             return Task.FromResult(false);
+        }
+        if (request.RequireIdle)
+        {
+            lock (_gate)
+            {
+                if (_isTurnActive || _queuedPrompts.Count > 0 || _session is { IsAwaitingIdle: true })
+                {
+                    return Task.FromResult(false);
+                }
+            }
         }
         if (request.ShouldCommit is not null && !request.ShouldCommit())
         {

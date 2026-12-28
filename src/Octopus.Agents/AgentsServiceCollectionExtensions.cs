@@ -25,8 +25,36 @@ public static class AgentsServiceCollectionExtensions
     {
         services.AddSingleton<IAgentCatalog, AgentCatalog>();
         services.AddSingleton<IAgentDefinitionStore, AgentDefinitionStore>();
-        services.AddSingleton<IAgentScanner, AgentScanner>();
-        services.AddSingleton<IAgentInstaller, AgentInstaller>();
+        services.AddSingleton<IAgentScanner>(sp =>
+        {
+            var settings = sp.GetService<ISettingsStore>();
+            return new AgentScanner(
+                sp.GetRequiredService<IAgentCatalog>(),
+                sp.GetRequiredService<IExecutableLocator>(),
+                sp.GetRequiredService<IProcessRunner>(),
+                sp.GetRequiredService<ILoginEnvironment>(),
+                sp.GetRequiredService<IAppPaths>(),
+                preferredPath: id => settings?.Current.Agents.ProfileOf(id).PreferredPath);
+        });
+        services.TryAddSingleton(sp => new AgentReleaseClient(clock: sp.GetService<TimeProvider>()));
+        services.TryAddSingleton(sp =>
+        {
+            var settings = sp.GetService<ISettingsStore>();
+            return new ManagedNodeRuntime(
+                sp.GetRequiredService<IAppPaths>(), () => settings?.Current.Agents.NpmRegistry, sp.GetService<TimeProvider>());
+        });
+        services.AddSingleton<IAgentInstaller>(sp =>
+        {
+            var settings = sp.GetService<ISettingsStore>();
+            return new AgentInstaller(
+                sp.GetRequiredService<IProcessRunner>(),
+                sp.GetRequiredService<IExecutableLocator>(),
+                sp.GetRequiredService<ILoginEnvironment>(),
+                sp.GetRequiredService<IAppPaths>(),
+                sp.GetRequiredService<AgentReleaseClient>(),
+                () => settings?.Current.Agents.NpmRegistry,
+                sp.GetRequiredService<ManagedNodeRuntime>());
+        });
         services.AddSingleton<IAgentCommandCompiler, AgentCommandCompiler>();
         services.AddSingleton<IModelDiscovery, ModelDiscovery>();
         services.AddSingleton<ISystemProxy, SystemProxy>();
@@ -45,17 +73,30 @@ public static class AgentsServiceCollectionExtensions
             sp.GetRequiredService<ISecretStore>(),
             coworkFactory: () => sp.GetService<ICoWorkProviderBridge>(),
             teamBridgeFactory: () => sp.GetService<ITeamProviderBridge>()));
+        services.AddSingleton<ILocalInferenceScanner, LocalInferenceScanner>();
+        services.AddSingleton<IProviderDiagnosticsService>(sp => new ProviderDiagnosticsService(
+            sp.GetRequiredService<IModelProviderService>(),
+            coworkFactory: () => sp.GetService<ICoWorkProviderBridge>(),
+            teamBridgeFactory: () => sp.GetService<ITeamProviderBridge>()));
         services.AddSingleton<IInlineAiClient>(sp => new InlineAiClient(
             sp.GetRequiredService<IModelProviderService>(),
             budgetGuard: sp.GetService<IUsageBudgetGuard>(),
             coworkFactory: () => sp.GetService<ICoWorkProviderBridge>()));
+        services.AddSingleton<ProviderGateway>(sp => new ProviderGateway(
+            sp.GetRequiredService<IModelProviderService>(),
+            coworkFactory: () => sp.GetService<ICoWorkProviderBridge>(),
+            teamBridgeFactory: () => sp.GetService<ITeamProviderBridge>()));
+        services.AddSingleton<AgentTakeoverService>();
         services.AddSingleton<IAgentBackendResolver>(sp => new AgentBackendResolver(
             sp.GetRequiredService<IModelProviderService>(),
             sp.GetRequiredService<ProviderMaterializer>(),
             sp.GetService<IAgentAccountService>(),
             sp.GetService<ICoWorkProviderBridge>(),
             sp.GetService<ITeamProviderBridge>(),
-            sp.GetService<Octopus.Core.Projects.ITeamConfigService>()));
+            sp.GetService<Octopus.Core.Projects.ITeamConfigService>(),
+            sp.GetRequiredService<ProviderGateway>(),
+            sp.GetRequiredService<AgentTakeoverService>()));
+        services.AddSingleton<AgentKeySetupService>();
         services.AddSingleton<IAgentAccountDiscovery>(sp => new AgentAccountDiscovery(
             sp.GetRequiredService<ISignalHub>(),
             sp.GetRequiredService<IAgentCatalog>(),

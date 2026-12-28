@@ -155,6 +155,11 @@ public sealed class AcpLaunchResolver(
             protectedKeys.Add(k);
         }
 
+        if (accountEnv is ManagedClientEnvironment managed)
+        {
+            managed.Apply(env, unsetEnv);
+            if (unsetEnv is not null) protectedKeys.ExceptWith(unsetEnv);
+        }
         var effectiveUnsets = new List<string>();
         if (unsetEnv is not null)
         {
@@ -381,6 +386,7 @@ public sealed class AcpLaunchResolver(
 
         // Ensure the directory of the resolved binary is on PATH (nvm/fnm/volta scripts using #!/usr/bin/env node).
         EnsureDirectoryOnPath(env, Path.GetDirectoryName(executable));
+        if (ManagedNodeRuntime.PathFor(executable, env.GetValueOrDefault("PATH")) is { } managedPath) env["PATH"] = managedPath;
 
         return new AcpLaunchPlan(
             executable,
