@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -413,6 +414,9 @@ public sealed class AwAgentTurnBridge : IDisposable
 
     /// <summary>Raised when the ACP session reports a new conversation title.</summary>
     public event EventHandler<string>? TitleUpdated;
+
+    /// <summary>Raised when the user edits a custom ACP config option (e.g. Codex <c>collaboration_mode</c>) (#551).</summary>
+    public event EventHandler<AwCustomConfigOption>? CustomConfigOptionChanged;
 
     /// <summary>Attaches catalog metadata so ACP permission/mode folding matches the agent definition.</summary>
     public void SetAgentDefinition(AgentDefinition? definition) => _agentDefinition = definition;
@@ -2400,6 +2404,7 @@ public sealed class AwAgentTurnBridge : IDisposable
         _pendingHiddenToolDiffs.Clear();
         _impactedStatsDirtyWhileHidden = false;
         _spilledToolOutputIds.Clear();
+        ClearCustomConfigOptionsOnUi();
         foreach (var stream in _ownedStreams)
         {
             stream.Dispose();
@@ -3301,6 +3306,22 @@ public sealed class AwAgentTurnBridge : IDisposable
                 if (!string.IsNullOrWhiteSpace(infoEvt.Info.Title))
                 {
                     TitleUpdated?.Invoke(this, infoEvt.Info.Title.Trim());
+                }
+
+                // pi-acp can continue running outside a user turn (spawning a streaming assistant item on a pending
+                // tool call) and signal completion via _meta.piAcp.running=false. Finalize any lingering streaming
+                // item when no user/autonomous turn is active, and ignore late notifications during an active turn.
+                if (!infoEvt.IsReplay
+                    && !IsTurnActive
+                    && _activeAssistantItem is { IsStreaming: true }
+                    && AcpProtocolParser.TryGetPiAcpRunningState(infoEvt.Info.Meta, out var piRunning)
+                    && !piRunning)
+                {
+                    CloseLingeringAssistantOnUi();
+                    if (!_state.Composer.IsTurnActive)
+                    {
+                        _state.StatusText = string.Empty;
+                    }
                 }
 
                 break;
@@ -4975,7 +4996,7 @@ public sealed class AwAgentTurnBridge : IDisposable
             }
 
             // 5. Remaining unmapped ACP config options -> CustomConfigOptions
-            _state.Composer.CustomConfigOptions.Clear();
+            ClearCustomConfigOptionsOnUi();
             foreach (var opt in configOptions)
             {
                 if (ReferenceEquals(opt, permOpt)
@@ -5012,12 +5033,37 @@ public sealed class AwAgentTurnBridge : IDisposable
                         IsSelected: string.Equals(choice.Value, opt.CurrentValue, StringComparison.Ordinal)));
                 }
 
+                item.PropertyChanged += HandleCustomConfigOptionPropertyChanged;
                 _state.Composer.CustomConfigOptions.Add(item);
             }
         }
         finally
         {
             _syncingComposer = false;
+        }
+    }
+
+    private void ClearCustomConfigOptionsOnUi()
+    {
+        foreach (var option in _state.Composer.CustomConfigOptions)
+        {
+            option.PropertyChanged -= HandleCustomConfigOptionPropertyChanged;
+        }
+
+        _state.Composer.CustomConfigOptions.Clear();
+    }
+
+    private void HandleCustomConfigOptionPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_syncingComposer || sender is not AwCustomConfigOption option)
+        {
+            return;
+        }
+
+        if ((option.IsBoolean && e.PropertyName == nameof(AwCustomConfigOption.BoolValue))
+            || (!option.IsBoolean && e.PropertyName == nameof(AwCustomConfigOption.SelectedChoiceId)))
+        {
+            CustomConfigOptionChanged?.Invoke(this, option);
         }
     }
 

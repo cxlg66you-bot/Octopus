@@ -831,7 +831,8 @@ public sealed class ProvidersTests : IDisposable
         Assert.Equal(secret, kimi.Environment[ProviderMaterializer.ProviderKeyEnvName]);
 
         // 2. Pi & omp (PI_CODING_AGENT_DIR/models.json + octopus/ model prefix)
-        foreach (var id in new[] { "pi", "omp" })
+        // Pi (>= 1.x) expands $ENV_VAR in models.json, while omp reads the bare env var name directly.
+        foreach (var (id, expectedApiKey) in new[] { ("pi", "$OCTOPUS_PROVIDER_KEY"), ("omp", "OCTOPUS_PROVIDER_KEY") })
         {
             var res = _materializer.Materialize(_catalog.Find(id)!, provider, secret);
             Assert.Equal("octopus/", res.ModelPrefix);
@@ -841,9 +842,16 @@ public sealed class ProvidersTests : IDisposable
             using var doc = JsonDocument.Parse(text);
             var oct = doc.RootElement.GetProperty("providers").GetProperty("octopus");
             Assert.Equal("openai-completions", oct.GetProperty("api").GetString());
-            Assert.Equal("OCTOPUS_PROVIDER_KEY", oct.GetProperty("apiKey").GetString());
+            Assert.Equal(expectedApiKey, oct.GetProperty("apiKey").GetString());
             Assert.Equal("https://gw.example/v1", oct.GetProperty("baseUrl").GetString());
         }
+
+        // Verify Pi catalog uses the current @earendil-works package and fast ACP adapter startup hints.
+        var piDef = _catalog.Find("pi")!;
+        Assert.Contains("@earendil-works/pi-coding-agent", Assert.Single(piDef.Detect.InstallHints).Command);
+        Assert.Equal("1", piDef.Acp?.Env["PI_SKIP_VERSION_CHECK"]);
+        Assert.Equal("PI_ACP_PI_COMMAND", piDef.Acp?.Adapter?.NativeExecutableEnvVar);
+        Assert.False(piDef.Acp?.Adapter?.ResolveWindowsBatchShim);
 
         // 3. Mistral Vibe
         var vibe = _materializer.Materialize(_catalog.Find("vibe")!, provider, secret);
@@ -946,11 +954,13 @@ public sealed class ProvidersTests : IDisposable
 
         var modelsPath = Path.Combine(agentDir!, "models.json");
         var text = File.ReadAllText(modelsPath);
-        Assert.DoesNotContain("sk-rpi-secret", text);
         using var doc = JsonDocument.Parse(text);
         var oct = doc.RootElement.GetProperty("providers").GetProperty("octopus");
         Assert.Equal("openai-completions", oct.GetProperty("api").GetString());
-        Assert.Equal("$OCTOPUS_PROVIDER_KEY", oct.GetProperty("apiKey").GetString());
+        // Host mode (Unix only): the credential is written to the private file because the shared Host daemon
+        // keeps the first session's environment for every later session. Windows keeps the env reference.
+        var expectedApiKey = OperatingSystem.IsWindows() ? "$OCTOPUS_PROVIDER_KEY" : "sk-rpi-secret";
+        Assert.Equal(expectedApiKey, oct.GetProperty("apiKey").GetString());
         Assert.Equal("https://gw.example/v1", oct.GetProperty("baseUrl").GetString());
 
         var models = oct.GetProperty("models").EnumerateArray().ToDictionary(m => m.GetProperty("id").GetString()!, StringComparer.Ordinal);

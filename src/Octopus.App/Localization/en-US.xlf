@@ -567,6 +567,7 @@
     <unit id="UpdatePublished"><segment><source>released {0}</source></segment></unit>
     <unit id="UpdateNotes"><segment><source>Release notes</source></segment></unit>
     <unit id="UpdateNotesTitle"><segment><source>What's new in {0}</source></segment></unit>
+    <unit id="UpdateNotesHeading"><segment><source>What's new</source></segment></unit>
     <unit id="AgentWaitingToast"><segment><source>{0} is waiting for you</source></segment></unit>
     <unit id="AgentWaitingView"><segment><source>View</source></segment></unit>
     <unit id="ItemWaitingTip"><segment><source>Waiting for your reply</source></segment></unit>
@@ -743,6 +744,7 @@
     <unit id="SettingsModifiedAgent"><segment><source>Modified</source></segment></unit>
     <unit id="SettingsPluginAgent"><segment><source>From {0}</source></segment></unit>
     <unit id="IconCategoryLine"><segment><source>Line</source></segment></unit>
+    <unit id="IconCategoryBloub"><segment><source>Bloub</source></segment></unit>
     <unit id="IconCategoryFun"><segment><source>Fun</source></segment></unit>
     <unit id="IconCategoryNature"><segment><source>Nature</source></segment></unit>
     <unit id="IconCategoryLife"><segment><source>Life</source></segment></unit>
@@ -1827,6 +1829,13 @@
     <unit id="BotAvatarResetImage"><segment><source>Use icon instead</source></segment></unit>
     <unit id="BotDialogUploadAvatar"><segment><source>Upload image</source></segment></unit>
     <unit id="BotDialogRemoveAvatar"><segment><source>Remove image</source></segment></unit>
+    <unit id="BotAvatarShapeLabel"><segment><source>Shape</source></segment></unit>
+    <unit id="BotAvatarMaterialLabel"><segment><source>Material</source></segment></unit>
+    <unit id="BotAvatarExpressionLabel"><segment><source>Expression</source></segment></unit>
+    <unit id="BotAvatarColorLabel"><segment><source>Color</source></segment></unit>
+    <unit id="BotAvatarCustomColorPlaceholder"><segment><source>#RRGGBB</source></segment></unit>
+    <unit id="BotAvatarRandomize"><segment><source>Randomize</source></segment></unit>
+    <unit id="BotAvatarInteractiveHint"><segment><source>Click to react · Drag to comb plush</source></segment></unit>
     <unit id="BotConnectorTransportLabel"><segment><source>Transport</source></segment></unit>
     <unit id="BotConnectorTokenLabel"><segment><source>Bearer Token (optional)</source></segment></unit>
     <unit id="BotConnectorTokenPlaceholder"><segment><source>Saved securely in OS keychain</source></segment></unit>
@@ -2379,6 +2388,11 @@
     <unit id="SettingsUiFontSize"><segment><source>Interface font size</source></segment></unit>
     <unit id="SettingsUiFontSizeHint"><segment><source>Adjust the base interface font size (8–24). Reset to follow the active layout style and theme default.</source></segment></unit>
     <unit id="SettingsTypographyReset"><segment><source>Reset</source></segment></unit>
+    <unit id="SettingsChatFont"><segment><source>Chat font</source></segment></unit>
+    <unit id="SettingsChatFontHint"><segment><source>Font family for chat messages and the composer input. Interface, sidebar, terminal and code editor fonts stay independent.</source></segment></unit>
+    <unit id="SettingsChatFontDefault"><segment><source>Follow default</source></segment></unit>
+    <unit id="SettingsChatFontSize"><segment><source>Chat font size</source></segment></unit>
+    <unit id="SettingsChatFontSizeHint"><segment><source>Adjust the chat message and composer input font size (8–24). Reset to follow the default.</source></segment></unit>
     <unit id="BotWorkItemNewButton"><segment><source>New item</source></segment></unit>
     <unit id="BotWorkItemEdit"><segment><source>Edit</source></segment></unit>
     <unit id="BotWorkItemDelete"><segment><source>Delete</source></segment></unit>
@@ -2623,6 +2637,7 @@
     <unit id="TabStripNoMatchingTabs"><segment><source>No matching tabs</source></segment></unit>
     <unit id="OpenInNewWindow"><segment><source>Open in New Window</source></segment></unit>
     <unit id="FocusDetachedWindow"><segment><source>Focus Window</source></segment></unit>
+    <unit id="MoveBackToMainWindow"><segment><source>Move to Main Window</source></segment></unit>
     <unit id="DetachedWindowBadge"><segment><source>Window</source></segment></unit>
     <unit id="DetachedPlaceholderTitle"><segment><source>Open in a separate window</source></segment></unit>
     <unit id="DetachedPlaceholderDescription"><segment><source>This session is running in its own window. Close that window to bring it back here.</source></segment></unit>
@@ -3956,5 +3971,6 @@
     <unit id="AgentManualUninstallTitle"><segment><source>Uninstall {0}</source></segment></unit>
     <unit id="AgentManualUninstallScriptBody"><segment><source>{0} was installed via an official script or standalone binary, so Octopus cannot run an automatic package manager uninstall. Open its folder to remove it manually.&#10;&#10;Path:&#10;{1}</source></segment></unit>
     <unit id="AgentManualUninstallUnknownBody"><segment><source>Octopus could not determine which package manager owns this copy of {0}. Open its folder in your file manager to remove it manually.&#10;&#10;Path:&#10;{1}</source></segment></unit>
+    <unit id="AgentGuiCodexCuaPipeChanged"><segment><source>Codex Computer Use (node_repl) pipe is unavailable or changed. Click Reconnect to reload the MCP child process without restarting Octopus.</source></segment></unit>
   </file>
 </xliff>
