@@ -1,0 +1,59 @@
+name: Build (rpi macOS Intel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version for the build (no leading v)
+        default: 1.1.1000-rpi.1
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  macos:
+    name: macOS (osx-x64)
+    # arm64 runner cross-compiling for x86_64: the Intel pool queues for hours; the arm64 pool is plentiful,
+    # and `dotnet publish -r osx-x64` only needs the x86_64 slice of the macOS SDK (no x86_64 runtime needed).
+    runs-on: macos-15
+    env:
+      SIGN_IDENTITY: "-"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Package
+        run: tools/package-macos.sh osx-x64 "${VERSION#v}" dist
+
+      - name: Verify x86_64 slice
+        run: |
+          set -euo pipefail
+          ZIP=$(ls dist/*.zip | head -1)
+          echo "artifact: $ZIP"
+          rm -rf verify && mkdir verify
+          ditto -x -k "$ZIP" verify
+          APP="verify/Octopus.app/Contents/MacOS/Octopus"
+          file "$APP"
+          ARCHS=$(lipo -archs "$APP")
+          echo "archs: $ARCHS"
+          echo "$ARCHS" | grep -qw x86_64
+          if echo "$ARCHS" | grep -qw arm64; then echo "unexpected arm64 slice"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: octopus-osx-x64
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
